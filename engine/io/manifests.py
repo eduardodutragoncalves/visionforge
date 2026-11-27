@@ -91,8 +91,12 @@ def _fetch_from_sqlite(path: Path) -> Optional[Dict[str, Any]]:
                 (doc_key,),
             ).fetchone()
     except Exception as exc:
-        logger.warning("SQLite manifest read failed for %s: %s", doc_key, exc)
-        return None
+        # Must propagate. Returning None here made a transient failure (e.g.
+        # "database is locked") indistinguishable from "no such document": callers
+        # then fell back to the stale legacy file and upserted it over the real row,
+        # or saved a fresh default (an empty version list) over existing data.
+        logger.error("SQLite manifest read failed for %s: %s", doc_key, exc)
+        raise
 
     if not row:
         return None
@@ -222,11 +226,14 @@ def delete_manifest(path: Path) -> None:
 
 def delete_manifests_under(root: Path) -> None:
     root_key = _json_doc_key(root)
-    like_key = f"{root_key}/%"
+    prefix = f"{root_key}/"
     with connect() as conn:
         _ensure_json_document_table(conn)
+        # Exact prefix compare, not LIKE: ids such as `run_ab12` contain `_`, which
+        # LIKE treats as a single-character wildcard (and LIKE ignores case), so a
+        # sweep of one directory could also delete a sibling's documents.
         conn.execute(
-            "DELETE FROM json_documents WHERE path = ? OR path LIKE ?",
-            (root_key, like_key),
+            "DELETE FROM json_documents WHERE path = ? OR substr(path, 1, ?) = ?",
+            (root_key, len(prefix), prefix),
         )
         conn.commit()

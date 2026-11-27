@@ -43,7 +43,10 @@ class DatasetVersionService:
             return self._default_manifest(project_id)
         try:
             data = manifests.load_manifest(manifest_path)
-        except Exception:
+        except (ValueError, TypeError):
+            # Only a corrupt payload falls back to the default. A database error
+            # must propagate: returning the default here meant the next save wrote
+            # an empty manifest over every stored entry.
             logger.exception("Failed to load dataset version manifest. Rebuilding default.")
             return self._default_manifest(project_id)
         if not isinstance(data, dict):

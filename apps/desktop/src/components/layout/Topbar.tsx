@@ -17,14 +17,12 @@ export const Topbar = () => {
 
         fetchState();
 
-        const handleMaximizeChange = (_event: unknown, value: boolean) => {
-            setIsMaximized(Boolean(value));
-        };
-
-        window.ipcRenderer?.on('window:maximize-changed', handleMaximizeChange);
+        const unsubscribe = window.ipcRenderer?.onMaximizeChanged?.((value) => {
+            if (mounted) setIsMaximized(value);
+        });
         return () => {
             mounted = false;
-            window.ipcRenderer?.off('window:maximize-changed', handleMaximizeChange);
+            unsubscribe?.();
         };
     }, []);
 

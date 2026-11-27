@@ -4,7 +4,8 @@ import os
 import sys
 from pathlib import Path
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from engine.api import endpoints, websocket, runs, run_actions, projects, datasets, variants, inference, settings
@@ -114,6 +115,12 @@ app.add_middleware(
 )
 
 # Include Routers
+@app.exception_handler(paths.InvalidPathSegmentError)
+async def _invalid_path_segment_handler(_request: Request, exc: paths.InvalidPathSegmentError):
+    # A malformed id is a client error; without this it surfaced as a 500.
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
 app.include_router(endpoints.router, tags=["System"])
 app.include_router(websocket.router, tags=["Realtime"])
 app.include_router(projects.router, tags=["Projects"])

@@ -34,11 +34,13 @@ class InferenceService:
             model.task = normalized_task
 
     def load_model(self, variant_path: Path):
-        if YOLO is None:
-            raise RuntimeError("Ultralytics is not installed in the engine environment.")
+        # Missing weights is checked first: it is the actionable error (HTTP 400)
+        # whether or not ultralytics happens to be installed.
         model_path = variant_path / "model.pt"
         if not model_path.exists():
             raise FileNotFoundError(f"Model weights not found at {model_path}")
+        if YOLO is None:
+            raise RuntimeError("Ultralytics is not installed in the engine environment.")
         
         # Load custom model
         logger.info(f"Loading model from {model_path}")

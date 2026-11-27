@@ -227,16 +227,19 @@ async def update_llm_settings(request: LlmSettingsInput):
             **current,
             **incoming
         }
-        if "providers" in incoming:
-            merged["providers"] = {
-                **current.get("providers", {}),
-                **incoming["providers"]
-            }
-        if "assignments" in incoming:
-            merged["assignments"] = {
-                **current.get("assignments", {}),
-                **incoming["assignments"]
-            }
+        # Merge each provider / assignment field by field. Replacing the whole entry
+        # meant `{"providers": {"openai": {"enabled": false}}}` erased the stored
+        # api_key. Omitted fields are absent (exclude_none), so they are kept.
+        for section in ("providers", "assignments"):
+            if section in incoming:
+                current_section = current.get(section, {}) or {}
+                merged[section] = {
+                    **current_section,
+                    **{
+                        key: {**(current_section.get(key) or {}), **(value or {})}
+                        for key, value in incoming[section].items()
+                    },
+                }
         settings = _save_settings(merged)
         return {
             "settings": settings,

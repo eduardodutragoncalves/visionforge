@@ -240,6 +240,11 @@ async def delete_deployment(project_id: str, variant_id: str, deployment_id: str
         except Exception:
             raise HTTPException(status_code=400, detail="Unsafe deployment path")
         shutil.rmtree(package_dir, ignore_errors=True)
+    # Drop the SQLite documents too (the deployment manifest lives there, not in
+    # the directory just removed).
+    manifests.delete_manifests_under(package_dir)
+    if package_dir != matched["package_dir"]:
+        manifests.delete_manifests_under(matched["package_dir"])
 
     zip_candidates = []
     package_zip_path = deployment.get("package_zip_path")

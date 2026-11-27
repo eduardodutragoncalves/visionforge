@@ -22,8 +22,13 @@ class BaseRepository:
 
     @contextlib.contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
-        with connect(self._db_path) as conn:
-            yield conn
+        # sqlite3's own context manager only commits/rolls back; it never closes.
+        conn = connect(self._db_path)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     @staticmethod
     def row_to_dict(row: sqlite3.Row | None) -> Dict[str, Any] | None:

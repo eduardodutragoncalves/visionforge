@@ -10,8 +10,9 @@ router = APIRouter()
 async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
     
-    # Send welcome message
-    await manager.broadcast("engine/online", {
+    # Welcome only the client that just connected (this used to be broadcast to
+    # every open socket on each new connection).
+    await manager.send_to(websocket, "engine/online", {
         "message": "VisionForge Engine Connected",
         "ready": True
     })

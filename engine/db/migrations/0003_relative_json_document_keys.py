@@ -20,9 +20,12 @@ def apply(conn: sqlite3.Connection) -> None:
     workspace_root = paths.get_workspace_root().resolve().as_posix()
     prefix = workspace_root.rstrip("/") + "/"
 
+    # An exact prefix compare, not LIKE: LIKE ignores ASCII case and treats `_` / `%`
+    # in the workspace path as wildcards, so it could match (and mangle) keys that
+    # belong to a different directory.
     rows = conn.execute(
-        "SELECT path FROM json_documents WHERE path LIKE ? ORDER BY path",
-        (prefix + "%",),
+        "SELECT path FROM json_documents WHERE substr(path, 1, ?) = ? ORDER BY path",
+        (len(prefix), prefix),
     ).fetchall()
 
     for row in rows:

@@ -9,7 +9,8 @@ from typing import List, Optional, Literal
 from engine.services.dataset_service import dataset_service
 from engine.services.dataset_autolabel_service import dataset_autolabel_service
 from engine.services.dataset_version_service import dataset_version_service
-from engine.io import paths
+from engine.io import manifests, paths
+from engine.core.tasks import spawn
 
 router = APIRouter()
 PRECLASSIFY_ENABLED = False
@@ -111,6 +112,10 @@ class CreateClassificationDatasetVersionRequest(BaseModel):
 
 @router.get("/projects/{project_id}/dataset")
 async def get_dataset(project_id: str):
+    # Checked here rather than in the service: the service lazily creates a dataset
+    # on first access, so a GET for an unknown id used to insert rows for it.
+    if not manifests.manifest_exists(paths.get_project_dir(project_id) / "project.json"):
+        raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
     try:
         return dataset_service.get_dataset(project_id)
     except Exception as e:
@@ -132,7 +137,7 @@ async def get_image_file(project_id: str, image_id: str):
             raise HTTPException(status_code=404, detail="Image not found on disk")
         dataset_dir = paths.get_project_dataset_dir(project_id).resolve()
         resolved_path = file_path.resolve()
-        if not str(resolved_path).startswith(str(dataset_dir)):
+        if not resolved_path.is_relative_to(dataset_dir):
             raise HTTPException(status_code=403, detail="Image path not allowed")
         media_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
         return FileResponse(str(file_path), media_type=media_type, filename=file_path.name)
@@ -410,7 +415,6 @@ async def scan_dataset(project_id: str, request: ScanDatasetRequest, background_
     # background_tasks.add_task(_sequence) # This might require _sequence to be sync or properly handled
     
     # Better to just schedule on event loop for this simple engine
-    import asyncio
-    asyncio.create_task(_sequence())
+    spawn(_sequence())
     
     return {"status": "scan_started", "message": "Progress will be sent via WebSocket"}

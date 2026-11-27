@@ -4,11 +4,15 @@ from typing import Any, Dict, List, Optional
 import uuid
 from datetime import datetime
 import asyncio
+import logging
 
 from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import paths, manifests
 from engine.core.events import manager
+from engine.core.tasks import spawn
 from engine.services.sqlite_cache_service import sqlite_cache_service
+
+logger = logging.getLogger("VisionForge.Projects")
 
 router = APIRouter()
 
@@ -201,7 +205,7 @@ async def delete_project(project_id: str):
     projects_root = paths.get_projects_root().resolve()
     if not project_dir.exists():
         raise HTTPException(status_code=404, detail="Project not found")
-    if not str(project_dir).startswith(str(projects_root)):
+    if not project_dir.is_relative_to(projects_root):
         raise HTTPException(status_code=403, detail="Invalid project path")
 
     async def _delete_with_progress():
@@ -250,7 +254,14 @@ async def delete_project(project_id: str):
         try:
             manifests.delete_manifests_under(project_dir)
         except Exception:
-            pass
+            logger.exception("Failed to delete manifests for project %s", project_id)
+        try:
+            # The relational dataset rows are not under the project directory, so the
+            # manifest sweep above does not reach them; without this they outlived the
+            # project forever.
+            dataset_repository.delete(project_id)
+        except Exception:
+            logger.exception("Failed to delete dataset rows for project %s", project_id)
 
         await manager.broadcast("project/delete_progress", {
             "project_id": project_id,
@@ -260,5 +271,5 @@ async def delete_project(project_id: str):
             "progress": 100
         })
 
-    asyncio.create_task(_delete_with_progress())
+    spawn(_delete_with_progress(), name=f"delete-project-{project_id}")
     return {"status": "delete_started", "project_id": project_id}

@@ -3,10 +3,8 @@ export {};
 declare global {
     interface Window {
         ipcRenderer?: {
-            on: (channel: string, listener: (...args: any[]) => void) => void;
-            off: (channel: string, listener: (...args: any[]) => void) => void;
-            send: (channel: string, ...args: any[]) => void;
-            invoke: (channel: string, ...args: any[]) => Promise<any>;
+            /** Subscribes to window maximize/unmaximize; returns the unsubscribe function. */
+            onMaximizeChanged: (callback: (isMaximized: boolean) => void) => () => void;
             openDirectory: () => Promise<string | null>;
             openFiles: () => Promise<string[]>;
             openVideo: () => Promise<string | null>;

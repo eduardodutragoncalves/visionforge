@@ -374,6 +374,34 @@ def _derive_expected_from_history_item(item: Dict[str, Any], variant_id: str) ->
     }
 
 
+def _load_inference_history(history_path: Path) -> Dict[str, Any]:
+    """Read the inference history document.
+
+    The history lives in SQLite (`json_documents`); `history.json` on disk is only
+    the empty marker written by `manifests._touch_marker`, so `json.loads` on it
+    always failed and every export shipped zero validation images. The plain JSON
+    read is kept as a fallback for legacy workspaces and standalone use.
+    """
+    repo_root = str(Path(__file__).resolve().parents[2])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from engine.io import manifests
+
+        data = manifests.load_manifest(history_path)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    try:
+        data = json.loads(history_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {"items": []}
+
+
 def _collect_validation_assets(project_id: str, variant_id: str, variant_path: Path, package_dir: Path) -> Dict[str, Any]:
     validation_dir = package_dir / "validation"
     validation_images_dir = validation_dir / "images"
@@ -407,10 +435,7 @@ def _collect_validation_assets(project_id: str, variant_id: str, variant_path: P
             "images_without_expected": 0
         }
 
-    try:
-        history_data = json.loads(history_path.read_text(encoding="utf-8"))
-    except Exception:
-        history_data = {"items": []}
+    history_data = _load_inference_history(history_path)
     items = history_data.get("items", [])
     if not isinstance(items, list):
         items = []

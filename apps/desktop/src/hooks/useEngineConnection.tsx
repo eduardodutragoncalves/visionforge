@@ -9,7 +9,14 @@ export const useEngineConnection = () => {
     const { addMetric, addLog, setStatus, startRun } = useTrainingStore();
 
     useEffect(() => {
+        // `disposed` + the timer handle stop a closed-on-unmount socket from scheduling
+        // a reconnect. Without them, StrictMode/HMR remounts leaked a second live
+        // socket and every train/metrics and train/logs event was applied twice.
+        let disposed = false;
+        let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
         const connect = () => {
+            if (disposed) return;
             const ws = new WebSocket(ENGINE_WS_URL);
             wsRef.current = ws;
 
@@ -20,8 +27,9 @@ export const useEngineConnection = () => {
 
             ws.onclose = () => {
                 setConnected(false);
+                if (disposed) return;
                 console.log("WS Disconnected, retrying in 3s...");
-                setTimeout(connect, 3000);
+                reconnectTimer = setTimeout(connect, 3000);
             };
 
             ws.onmessage = (event) => {
@@ -85,7 +93,10 @@ export const useEngineConnection = () => {
         connect();
 
         return () => {
+            disposed = true;
+            if (reconnectTimer !== null) clearTimeout(reconnectTimer);
             wsRef.current?.close();
+            wsRef.current = null;
         };
     }, []);
 };

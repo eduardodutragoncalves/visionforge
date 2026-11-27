@@ -14,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import manifests
+from engine.io import paths as vf_paths
 
 # Redirect stdout to ensure we catch everything, though we will print specifically for events
 # We need to ensure we don't mix up Ultralytics logs with our JSON events if possible
@@ -124,8 +125,10 @@ def main():
                 train_count = max(1, train_count - overflow)
         return train_count, val_count, test_count
 
-    def load_selected_image_ids(manifest_path: Path, version_id: str):
-        versions_manifest_path = manifest_path.parent / "dataset_versions.json"
+    def load_selected_image_ids(version_id: str):
+        # Resolved from the project id, not from `dataset.json`'s location: projects
+        # created after the relational migration never get a `dataset.json`.
+        versions_manifest_path = vf_paths.get_dataset_versions_manifest_path(args.project_id)
         if not manifests.manifest_exists(versions_manifest_path):
             raise ValueError(f"Dataset version {version_id} was selected but dataset_versions.json was not found")
         payload = manifests.load_manifest(versions_manifest_path)
@@ -394,7 +397,6 @@ def main():
         return output_dir, class_names
 
     selected_image_ids = None
-    manifest_path = Path(args.dataset_manifest) if args.dataset_manifest else None
 
     # Load the dataset from the relational tables. The `dataset.json` blob is a
     # frozen pre-migration snapshot and would silently train on stale labels.
@@ -402,9 +404,9 @@ def main():
 
     selected_version_id = str(args.dataset_version_id or "").strip()
     if selected_version_id:
-        if not manifest_path or not manifests.manifest_exists(manifest_path):
-            raise ValueError("Dataset version requires a valid dataset manifest")
-        selected_image_ids = load_selected_image_ids(manifest_path, selected_version_id)
+        if not project_dataset:
+            raise ValueError("Dataset version requires a dataset for this project")
+        selected_image_ids = load_selected_image_ids(selected_version_id)
 
     if task == "classify":
         classification_root = dataset_path
@@ -591,4 +593,14 @@ def main():
         sys.exit(1)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        # Dataset preparation runs before the training try/except inside main(); a
+        # failure there used to exit with only a traceback, so the UI never got a
+        # train/failed event explaining why.
+        traceback.print_exc()
+        emit_event("train/failed", {"error": str(e)})
+        sys.exit(1)

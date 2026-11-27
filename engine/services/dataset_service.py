@@ -79,7 +79,7 @@ class DatasetService:
     def get_or_create_thumbnail_path(self, project_id: str, image_id: str, size: int = THUMBNAIL_DEFAULT_SIZE) -> Path:
         image_path = Path(self.get_image_path(project_id, image_id)).resolve()
         dataset_dir = paths.get_project_dataset_dir(project_id).resolve()
-        if not str(image_path).startswith(str(dataset_dir)):
+        if not image_path.is_relative_to(dataset_dir):
             raise ValueError("Image path not allowed")
         if not image_path.exists():
             raise ValueError("Image file not found")
@@ -376,9 +376,19 @@ class DatasetService:
     def update_classes(self, project_id: str, classes: List[Dict[str, Any]]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
         existing = {c["name"]: c for c in dataset.get("classes", [])}
-        next_id = max([c["id"] for c in dataset.get("classes", [])] + [-1]) + 1
+        # Start fresh ids above both the stored ids and any id the client supplied, so
+        # an auto-assigned id can never collide with an explicit one later in the list.
+        supplied_ids = []
+        for item in classes:
+            try:
+                if item.get("id") is not None:
+                    supplied_ids.append(int(item["id"]))
+            except (TypeError, ValueError):
+                raise ValueError(f"Invalid class id: {item.get('id')!r}")
+        next_id = max([c["id"] for c in dataset.get("classes", [])] + supplied_ids + [-1]) + 1
 
         normalized = []
+        used_ids = set()
         for idx, item in enumerate(classes):
             name = item.get("name", "").strip()
             if not name:
@@ -390,6 +400,11 @@ class DatasetService:
             if class_id is None:
                 class_id = next_id
                 next_id += 1
+            class_id = int(class_id)
+            if class_id in used_ids:
+                # Previously reached SQLite as an IntegrityError (HTTP 500).
+                raise ValueError(f"Duplicate class id {class_id} ('{name}')")
+            used_ids.add(class_id)
             color = item.get("color") or (existing_class.get("color") if existing_class else None) or _assign_color(idx)
             normalized.append({"id": class_id, "name": name, "color": color})
 
@@ -701,7 +716,7 @@ class DatasetService:
                 continue
             image_path = Path(target["path"])
             resolved_path = image_path.resolve()
-            if str(resolved_path).startswith(str(dataset_dir)) and resolved_path.exists():
+            if resolved_path.is_relative_to(dataset_dir) and resolved_path.exists():
                 try:
                     resolved_path.unlink()
                 except OSError:
