@@ -29,6 +29,9 @@ ignore = [
 [tool.pytest.ini_options]
 testpaths = ["engine/tests"]
 asyncio_mode = "auto"
+markers = [
+    "slow: real model training/export (needs ultralytics + torch); deselect with -m \"not slow\"",
+]
 filterwarnings = [
     "ignore::DeprecationWarning:jsonschema.*",
 ]
