@@ -3,8 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "workspaces": [
-    "apps/*",
-    "shared/*"
+    "apps/*"
   ],
   "scripts": {
     "dev": "concurrently -k -n engine,desktop \"npm run dev:engine\" \"npm run dev:desktop\"",
@@ -16,7 +15,10 @@
     "autosync:status": "bash scripts/auto-commit-watch.sh status",
     "autosync:once": "bash scripts/auto-sync.sh",
     "build": "npm run build --workspaces",
-    "lint": "npm run lint --workspaces"
+    "lint": "npm run lint --workspaces",
+    "typecheck": "npm run typecheck --workspaces",
+    "lint:engine": "ruff check engine",
+    "test:engine": "pytest engine/tests"
   },
   "devDependencies": {
     "concurrently": "^8.2.2"

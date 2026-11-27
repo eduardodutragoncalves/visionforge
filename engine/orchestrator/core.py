@@ -5,12 +5,12 @@ import math
 import os
 import re
 import shutil
-import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
 from datetime import datetime
 
 from engine.core.events import manager
+from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import paths, manifests
 from engine.orchestrator.post_processor import handle_training_completion
 from engine.orchestrator.runtimes import RuntimeBuilder
@@ -261,14 +261,14 @@ class Orchestrator:
                  "segmentation": "segment",
              }
              dataset_manifest_path = paths.get_dataset_manifest_path(project_id)
-             if manifests.manifest_exists(dataset_manifest_path):
-                 try:
-                     dataset = manifests.load_manifest(dataset_manifest_path)
-                     raw_task = str(dataset.get("task") or dataset_task).strip().lower()
-                     dataset_task = task_aliases.get(raw_task, raw_task or dataset_task)
-                     dataset_path = dataset.get("root_path") or str(paths.get_project_dataset_dir(project_id))
-                 except Exception:
-                     dataset_path = None
+             # Read the dataset header from the relational tables, not the frozen
+             # `dataset.json` blob -- that blob stops being updated once a project
+             # is migrated, so trusting it here would train against a stale task.
+             dataset_meta = dataset_repository.get_meta(project_id)
+             if dataset_meta:
+                 raw_task = str(dataset_meta.get("task") or dataset_task).strip().lower()
+                 dataset_task = task_aliases.get(raw_task, raw_task or dataset_task)
+                 dataset_path = dataset_meta.get("root_path") or str(paths.get_project_dataset_dir(project_id))
 
              if manifests.manifest_exists(Path(project_json_path)):
                  p_data = manifests.load_manifest(Path(project_json_path))
@@ -732,7 +732,7 @@ class Orchestrator:
             return
 
         deployment_manifest_path = package_dir / "manifest.json"
-        if not deployment_manifest_path.exists():
+        if not manifests.manifest_exists(deployment_manifest_path):
             artifact_path = artifacts_dir / f"model.{export_format}"
             deployment_manifest = {
                 "id": f"deploy_{timestamp}",

@@ -1,5 +1,5 @@
 import logging
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple
 
 try:
     from ultralytics import YOLO
@@ -30,7 +30,7 @@ class PreclassifyService:
         if hasattr(probs, "top5") and hasattr(probs, "top5conf"):
             ids = list(probs.top5)[:k]
             confs = list(probs.top5conf)[:k]
-            for cls_id, conf in zip(ids, confs):
+            for cls_id, conf in zip(ids, confs, strict=False):
                 predictions.append({
                     "class_id": int(cls_id),
                     "class_name": results.names[int(cls_id)],

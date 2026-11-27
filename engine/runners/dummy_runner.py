@@ -1,5 +1,4 @@
 import time
-import sys
 import json
 import random
 import argparse

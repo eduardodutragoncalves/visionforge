@@ -1,7 +1,6 @@
 import os
 import asyncio
 import hashlib
-import json
 import logging
 import random
 import shutil
@@ -11,6 +10,7 @@ from typing import List, Dict, Any, Tuple, Optional
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from engine.core.events import manager
+from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import paths, manifests
 
 logger = logging.getLogger("VisionForge.Dataset")
@@ -128,30 +128,48 @@ class DatasetService:
         detection_done = bool(image.get("detection_done", False))
         return len(labels) > 0 or len(boxes) > 0 or detection_done
 
-    def _load_or_create_dataset(self, project_id: str, root_path: str = "") -> Dict[str, Any]:
+    def _adopt_legacy_blob(self, project_id: str) -> Optional[Dict[str, Any]]:
+        """Import a pre-relational `dataset.json` blob, if one is still around.
+
+        Migration 0005 backfills every blob that exists at upgrade time, so this
+        only fires for datasets written by an older engine after that migration ran
+        (or in tests). The blob row itself is left untouched as a rollback copy.
+        """
         manifest_path = paths.get_dataset_manifest_path(project_id)
-        if manifest_path.exists():
+        if not manifests.manifest_exists(manifest_path):
+            return None
+        try:
             dataset = manifests.load_manifest(manifest_path)
-            images = dataset.get("images", [])
-            changed = False
-            for image in images:
-                if "detection_done" not in image:
-                    image["detection_done"] = False
-                    changed = True
-                if "is_augmented" not in image:
-                    image["is_augmented"] = False
-                    changed = True
-                if "augmentation_source_id" not in image:
-                    image["augmentation_source_id"] = None
-                    changed = True
-            if changed:
-                dataset["updated_at"] = _now()
-                manifests.save_manifest(manifest_path, dataset, "dataset")
+        except Exception:
+            logger.exception("Unreadable legacy dataset blob for project %s", project_id)
+            return None
+        if not isinstance(dataset, dict):
+            return None
+        if not dataset.get("images") and not dataset.get("classes"):
+            # An empty blob carries no information the tables do not already have.
+            return None
+
+        for image in dataset.get("images") or []:
+            image.setdefault("detection_done", False)
+            image.setdefault("is_augmented", False)
+            image.setdefault("augmentation_source_id", None)
+
+        logger.info("Adopting legacy dataset blob for project %s into relational storage", project_id)
+        dataset_repository.replace(project_id, dataset)
+        return dataset_repository.load(project_id)
+
+    def _load_or_create_dataset(self, project_id: str, root_path: str = "") -> Dict[str, Any]:
+        dataset = dataset_repository.load(project_id)
+        if dataset is not None:
             return dataset
+
+        adopted = self._adopt_legacy_blob(project_id)
+        if adopted is not None:
+            return adopted
 
         project_manifest_path = paths.get_project_dir(project_id) / "project.json"
         analysis_type = DEFAULT_TASK
-        if project_manifest_path.exists():
+        if manifests.manifest_exists(project_manifest_path):
             try:
                 project = manifests.load_manifest(project_manifest_path)
                 analysis_type = project.get("analysis_type") or DEFAULT_TASK
@@ -170,8 +188,24 @@ class DatasetService:
             "classes": [],
             "images": []
         }
-        manifests.save_manifest(manifest_path, dataset, "dataset")
+        self._save_dataset(project_id, dataset)
         return dataset
+
+    def _save_dataset(self, project_id: str, dataset: Dict[str, Any]) -> None:
+        """Persist a whole dataset.
+
+        Bulk operations (ingest, augment, class edits) still reason about the
+        dataset as one object and route through here. Single-image edits use the
+        targeted repository methods so they stay O(1) instead of O(images).
+        """
+        dataset["updated_at"] = _now()
+        dataset_repository.replace(project_id, dataset)
+
+    def _ensure_dataset_exists(self, project_id: str) -> None:
+        """Cheap guard for the targeted paths: create/adopt without reading images."""
+        if dataset_repository.exists(project_id):
+            return
+        self._load_or_create_dataset(project_id)
 
     def get_dataset(self, project_id: str) -> Dict[str, Any]:
         return self._load_or_create_dataset(project_id)
@@ -200,7 +234,7 @@ class DatasetService:
         dataset["root_path"] = root_path
         dataset["images"] = images
         dataset["updated_at"] = _now()
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        self._save_dataset(project_id, dataset)
         return dataset
 
     def _ensure_dataset_dirs(self, project_id: str) -> Tuple[Path, Path, Path]:
@@ -261,7 +295,7 @@ class DatasetService:
         dataset["root_path"] = str(dataset_dir)
         dataset["updated_at"] = _now()
         self._register_source(dataset, source_type, source_path)
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        self._save_dataset(project_id, dataset)
         return {"added": added, "count": len(added), "dataset": dataset}
 
     def ingest_directories(self, project_id: str, directories: List[str]) -> Dict[str, Any]:
@@ -326,7 +360,7 @@ class DatasetService:
         dataset["root_path"] = str(dataset_dir)
         dataset["updated_at"] = _now()
         self._register_source(dataset, "video", video_path)
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        self._save_dataset(project_id, dataset)
         return {"added": added_entries, "count": saved_count, "dataset": dataset}
 
     def update_dataset_config(self, project_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -336,7 +370,7 @@ class DatasetService:
         if "format" in updates and updates["format"]:
             dataset["format"] = updates["format"]
         dataset["updated_at"] = _now()
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        self._save_dataset(project_id, dataset)
         return dataset
 
     def update_classes(self, project_id: str, classes: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -361,44 +395,35 @@ class DatasetService:
 
         dataset["classes"] = normalized
         dataset["updated_at"] = _now()
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        self._save_dataset(project_id, dataset)
         return dataset
 
+    # --- hot paths -----------------------------------------------------------
+    # These used to load, mutate and rewrite the entire dataset. On a real
+    # 10.8k-image project that was ~455 ms per label click and ~19.6 s to resolve
+    # the paths behind a 500-thumbnail grid. They now touch only the affected rows.
+
     def list_images(self, project_id: str, limit: int = 200, offset: int = 0) -> List[Dict[str, Any]]:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
-        return images[offset:offset + limit]
+        self._ensure_dataset_exists(project_id)
+        return dataset_repository.list_images(project_id, limit=limit, offset=offset)
 
     def get_image_path(self, project_id: str, image_id: str) -> str:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
-        for image in images:
-            if image["id"] == image_id:
-                return image["path"]
-        raise ValueError("Image not found")
+        self._ensure_dataset_exists(project_id)
+        path = dataset_repository.get_image_path(project_id, image_id)
+        if path is None:
+            raise ValueError("Image not found")
+        return path
 
     def update_image_labels(self, project_id: str, image_id: str, labels: List[int]) -> Dict[str, Any]:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
-        for image in images:
-            if image["id"] == image_id:
-                image["labels"] = sorted(set(labels))
-                dataset["updated_at"] = _now()
-                manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
-                return image
-        raise ValueError("Image not found")
+        self._ensure_dataset_exists(project_id)
+        image = dataset_repository.set_image_labels(project_id, image_id, labels)
+        if image is None:
+            raise ValueError("Image not found")
+        return image
 
     def update_images_labels(self, project_id: str, image_ids: List[str], labels: List[int]) -> Dict[str, Any]:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
-        updated = 0
-        for image in images:
-            if image["id"] in image_ids:
-                image["labels"] = sorted(set(labels))
-                updated += 1
-        if updated:
-            dataset["updated_at"] = _now()
-            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        self._ensure_dataset_exists(project_id)
+        updated = dataset_repository.set_images_labels(project_id, image_ids, labels)
         return {"updated": updated}
 
     def apply_classification_assignments(self, project_id: str, assignments: Dict[str, int]) -> Dict[str, Any]:
@@ -434,7 +459,7 @@ class DatasetService:
 
         if updated_ids:
             dataset["updated_at"] = _now()
-            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+            self._save_dataset(project_id, dataset)
 
         return {
             "updated": len(updated_ids),
@@ -444,40 +469,33 @@ class DatasetService:
         }
 
     def update_image_boxes(self, project_id: str, image_id: str, boxes: List[Dict[str, Any]]) -> Dict[str, Any]:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
+        self._ensure_dataset_exists(project_id)
 
         def _clamp(value: float) -> float:
             return max(0.0, min(1.0, value))
 
-        normalized_boxes = []
-        for box in boxes:
-            normalized_boxes.append({
+        normalized_boxes = [
+            {
                 "class_id": int(box["class_id"]),
                 "x": _clamp(float(box["x"])),
                 "y": _clamp(float(box["y"])),
                 "w": _clamp(float(box["w"])),
                 "h": _clamp(float(box["h"]))
-            })
+            }
+            for box in boxes
+        ]
 
-        for image in images:
-            if image["id"] == image_id:
-                image["boxes"] = normalized_boxes
-                dataset["updated_at"] = _now()
-                manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
-                return image
-        raise ValueError("Image not found")
+        image = dataset_repository.set_image_boxes(project_id, image_id, normalized_boxes)
+        if image is None:
+            raise ValueError("Image not found")
+        return image
 
     def update_image_detection_status(self, project_id: str, image_id: str, detection_done: bool) -> Dict[str, Any]:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
-        for image in images:
-            if image["id"] == image_id:
-                image["detection_done"] = bool(detection_done)
-                dataset["updated_at"] = _now()
-                manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
-                return image
-        raise ValueError("Image not found")
+        self._ensure_dataset_exists(project_id)
+        image = dataset_repository.set_image_detection_done(project_id, image_id, bool(detection_done))
+        if image is None:
+            raise ValueError("Image not found")
+        return image
 
     async def augment_classification_images(
         self,
@@ -636,7 +654,7 @@ class DatasetService:
         if generated_images:
             dataset["images"].extend(generated_images)
             dataset["updated_at"] = _now()
-            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+            self._save_dataset(project_id, dataset)
 
         result = {
             "added": len(generated_images),
@@ -694,7 +712,7 @@ class DatasetService:
         if deleted_ids:
             dataset["images"] = [img for img in images if img["id"] not in set(deleted_ids)]
             dataset["updated_at"] = _now()
-            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+            self._save_dataset(project_id, dataset)
 
         return {
             "deleted": len(deleted_ids),

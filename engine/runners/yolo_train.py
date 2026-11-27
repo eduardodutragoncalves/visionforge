@@ -7,12 +7,12 @@ import yaml
 import traceback
 import shutil
 from pathlib import Path
-from datetime import datetime
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import manifests
 
 # Redirect stdout to ensure we catch everything, though we will print specifically for events
@@ -152,10 +152,9 @@ def main():
             return image_ids
         raise ValueError(f"Dataset version {version_id} not found")
 
-    def build_classification_dataset(manifest_path: Path, output_dir: Path, selected_image_ids=None) -> Path:
-        if not manifests.manifest_exists(manifest_path):
+    def build_classification_dataset(dataset: dict, output_dir: Path, selected_image_ids=None) -> Path:
+        if not dataset:
             raise ValueError("Dataset manifest not found for classification")
-        dataset = manifests.load_manifest(manifest_path)
         classes = dataset.get("classes", [])
         images = dataset.get("images", [])
         if selected_image_ids:
@@ -205,10 +204,9 @@ def main():
                     shutil.copy2(source_path, target_path)
         return output_dir
 
-    def build_detection_dataset(manifest_path: Path, output_dir: Path, selected_image_ids=None):
-        if not manifests.manifest_exists(manifest_path):
+    def build_detection_dataset(dataset: dict, output_dir: Path, selected_image_ids=None):
+        if not dataset:
             raise ValueError("Dataset manifest not found for detection")
-        dataset = manifests.load_manifest(manifest_path)
 
         classes = dataset.get("classes", [])
         images = dataset.get("images", [])
@@ -397,6 +395,11 @@ def main():
 
     selected_image_ids = None
     manifest_path = Path(args.dataset_manifest) if args.dataset_manifest else None
+
+    # Load the dataset from the relational tables. The `dataset.json` blob is a
+    # frozen pre-migration snapshot and would silently train on stale labels.
+    project_dataset = dataset_repository.load(args.project_id)
+
     selected_version_id = str(args.dataset_version_id or "").strip()
     if selected_version_id:
         if not manifest_path or not manifests.manifest_exists(manifest_path):
@@ -407,10 +410,10 @@ def main():
         classification_root = dataset_path
         train_dir = classification_root / "train"
         if selected_image_ids or not train_dir.exists():
-            if not manifest_path:
-                raise ValueError("Dataset manifest is required to build a versioned classification dataset")
+            if not project_dataset:
+                raise ValueError("Dataset is required to build a versioned classification dataset")
             classification_root = build_classification_dataset(
-                manifest_path,
+                project_dataset,
                 run_dir / "cls_dataset",
                 selected_image_ids=selected_image_ids
             )
@@ -423,9 +426,9 @@ def main():
         val_path = detection_root / "valid" / "images"
         test_path = detection_root / "test" / "images"
 
-        if manifest_path and manifests.manifest_exists(manifest_path):
+        if project_dataset:
             detection_root, detection_class_names = build_detection_dataset(
-                manifest_path,
+                project_dataset,
                 run_dir / "det_dataset",
                 selected_image_ids=selected_image_ids
             )
@@ -445,7 +448,7 @@ def main():
             classes_file = detection_root / "classes.txt"
             if classes_file.exists():
                 with open(classes_file, "r") as f:
-                    lines = [l.strip() for l in f.readlines() if l.strip()]
+                    lines = [line.strip() for line in f.readlines() if line.strip()]
                     if lines:
                         detection_class_names = lines
 
@@ -485,7 +488,6 @@ def main():
 
     def on_train_epoch_end(trainer):
         """Called at end of training epoch"""
-        metrics = trainer.metrics
         epoch = trainer.epoch + 1
         
         # Extract relevant metrics
@@ -537,7 +539,7 @@ def main():
                 "level": "INFO",
                 "message": f"Normalizing loaded model task from '{model_task_raw}' to '{model_task_normalized}'."
             })
-            setattr(model, "task", model_task_normalized)
+            model.task = model_task_normalized
         
         # Register hooks
         model.add_callback("on_train_epoch_end", on_train_epoch_end)

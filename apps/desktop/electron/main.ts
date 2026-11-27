@@ -137,7 +137,7 @@ const stopEngine = () => {
     } else {
         try {
             process.kill(-pid, 'SIGTERM')
-        } catch (err) {
+        } catch {
             try {
                 process.kill(pid, 'SIGTERM')
             } catch {

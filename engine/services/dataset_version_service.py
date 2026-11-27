@@ -39,7 +39,7 @@ class DatasetVersionService:
 
     def _load_manifest(self, project_id: str) -> Dict[str, Any]:
         manifest_path = self._manifest_path(project_id)
-        if not manifest_path.exists():
+        if not manifests.manifest_exists(manifest_path):
             return self._default_manifest(project_id)
         try:
             data = manifests.load_manifest(manifest_path)

@@ -31,7 +31,7 @@ class InferenceService:
         normalized_task = TASK_ALIASES.get(raw_task, raw_task)
         if normalized_task != raw_task:
             logger.info("Normalizing model task alias from '%s' to '%s' for inference", raw_task, normalized_task)
-            setattr(model, "task", normalized_task)
+            model.task = normalized_task
 
     def load_model(self, variant_path: Path):
         if YOLO is None:
@@ -131,7 +131,7 @@ class InferenceService:
                 task = "classify"
                 probs = results.probs
                 if hasattr(probs, "top5") and hasattr(probs, "top5conf"):
-                    for cls_id, conf in zip(probs.top5, probs.top5conf):
+                    for cls_id, conf in zip(probs.top5, probs.top5conf, strict=False):
                         predictions.append({
                             "confidence": float(conf),
                             "class_id": int(cls_id),

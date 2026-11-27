@@ -81,7 +81,7 @@ def handle_training_completion(project_id: str, run_id: str, final_metrics: dict
     project_dir = paths.get_project_dir(project_id)
     project_manifest = project_dir / "project.json"
     
-    if project_manifest.exists():
+    if manifests.manifest_exists(project_manifest):
         project = manifests.load_manifest(project_manifest)
         
         task = _resolve_task(config, final_metrics)

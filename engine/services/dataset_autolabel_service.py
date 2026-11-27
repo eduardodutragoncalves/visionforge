@@ -81,7 +81,7 @@ class DatasetAutoLabelService:
         if not variant_dir.exists():
             raise ValueError(f"Variant {variant_id} not found in project {project_id}")
         manifest_path = variant_dir / "variant.json"
-        if not manifest_path.exists():
+        if not manifests.manifest_exists(manifest_path):
             raise ValueError("Variant manifest not found")
         data = manifests.load_manifest(manifest_path)
         if not isinstance(data, dict):
@@ -98,7 +98,7 @@ class DatasetAutoLabelService:
                 continue
             model_path = variant_dir / "model.pt"
             manifest_path = variant_dir / "variant.json"
-            if not model_path.exists() or not manifest_path.exists():
+            if not model_path.exists() or not manifests.manifest_exists(manifest_path):
                 continue
             try:
                 variant = manifests.load_manifest(manifest_path)

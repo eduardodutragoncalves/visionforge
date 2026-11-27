@@ -1,0 +1,8 @@
+-r requirements.txt
+
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+# httpx 0.28 dropped the `app=` shortcut that starlette 0.35 (pinned via
+# fastapi 0.109) still uses in TestClient. Upgrading requires bumping fastapi.
+httpx>=0.26.0,<0.28
+ruff>=0.6.0

@@ -2,7 +2,6 @@ from fastapi import APIRouter, UploadFile, File, HTTPException, Form
 from fastapi.responses import FileResponse
 from typing import Optional
 import mimetypes
-from pathlib import Path
 from pydantic import BaseModel
 from typing import List
 from engine.io import paths

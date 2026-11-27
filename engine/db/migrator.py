@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import logging
 import sqlite3
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from engine.db.connection import connect, get_db_path, transaction
 
 logger = logging.getLogger("VisionForge.DBMigrator")
 
-_MIGRATION_FILENAME_RE = r"^(\d{4})_(.+)\.sql$"
+_MIGRATION_FILENAME_RE = r"^(\d{4})_(.+)\.(sql|py)$"
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,12 @@ def _compute_checksum(path: Path) -> str:
 
 
 def discover_migrations(migrations_dir: Path | None = None) -> List[Migration]:
+    """Collect numbered migrations, both `.sql` and `.py`.
+
+    Python migrations exist for data reshaping that SQL cannot express on its own --
+    e.g. rewriting document keys relative to a workspace root only known at runtime.
+    Each `.py` migration must expose `apply(conn)`.
+    """
     import re
 
     root = migrations_dir or _migrations_dir()
@@ -41,7 +48,7 @@ def discover_migrations(migrations_dir: Path | None = None) -> List[Migration]:
 
     parsed: List[Migration] = []
     seen_versions = set()
-    for path in sorted(root.glob("*.sql")):
+    for path in sorted(root.iterdir()):
         match = re.match(_MIGRATION_FILENAME_RE, path.name)
         if not match:
             continue
@@ -108,16 +115,36 @@ def _split_sql_statements(sql_script: str) -> List[str]:
     return statements
 
 
-def _apply_single_migration(conn: sqlite3.Connection, migration: Migration) -> None:
-    sql_script = migration.path.read_text(encoding="utf-8")
-    statements = _split_sql_statements(sql_script)
+def _load_python_migration(migration: Migration):
+    module_name = f"engine.db.migrations.{migration.path.stem}"
+    spec = importlib.util.spec_from_file_location(module_name, migration.path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"Migration {migration.path.name} could not be loaded.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    apply_fn = getattr(module, "apply", None)
+    if not callable(apply_fn):
+        raise ValueError(f"Migration {migration.path.name} must define `apply(conn)`.")
+    return apply_fn
+
+
+def _run_migration_body(conn: sqlite3.Connection, migration: Migration) -> None:
+    if migration.path.suffix == ".py":
+        _load_python_migration(migration)(conn)
+        return
+
+    statements = _split_sql_statements(migration.path.read_text(encoding="utf-8"))
     if not statements:
         raise ValueError(f"Migration {migration.path.name} has no executable statements.")
+    for statement in statements:
+        conn.execute(statement)
 
+
+def _apply_single_migration(conn: sqlite3.Connection, migration: Migration) -> None:
     applied_at = datetime.utcnow().isoformat()
     with transaction(conn):
-        for statement in statements:
-            conn.execute(statement)
+        _run_migration_body(conn, migration)
         conn.execute(
             """
             INSERT INTO schema_migrations (version, name, applied_at, checksum)

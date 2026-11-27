@@ -10,7 +10,15 @@ from engine.db.connection import connect, resolve_db_path
 
 class BaseRepository:
     def __init__(self, db_path: str | Path | None = None):
-        self._db_path = resolve_db_path(db_path)
+        # Kept unresolved on purpose. Repositories are module-level singletons, so
+        # resolving here would freeze the database location at import time and
+        # ignore any later VISIONFORGE_DB_PATH / workspace change (which is exactly
+        # what made the cache service point at the wrong file).
+        self._db_path = db_path
+
+    @property
+    def db_path(self) -> Path:
+        return resolve_db_path(self._db_path)
 
     @contextlib.contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:

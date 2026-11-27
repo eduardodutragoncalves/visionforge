@@ -43,7 +43,7 @@ async def create_run(project_id: str, request: CreateRunRequest):
     run_id = f"run_{uuid.uuid4().hex[:8]}"
     project_name = project_id
     project_manifest = paths.get_project_dir(project_id) / "project.json"
-    if project_manifest.exists():
+    if manifests.manifest_exists(project_manifest):
         try:
             project_data = manifests.load_manifest(project_manifest)
             project_name = project_data.get("name") or project_name
@@ -139,7 +139,7 @@ async def delete_run(project_id: str, run_id: str):
             if not var_dir.is_dir():
                 continue
             manifest_path = var_dir / "variant.json"
-            if not manifest_path.exists():
+            if not manifests.manifest_exists(manifest_path):
                 continue
             try:
                 variant = manifests.load_manifest(manifest_path)
@@ -154,7 +154,7 @@ async def delete_run(project_id: str, run_id: str):
     manifests.delete_manifests_under(Path(run_dir))
 
     project_manifest = paths.get_project_dir(project_id) / "project.json"
-    if project_manifest.exists():
+    if manifests.manifest_exists(project_manifest):
         try:
             project = manifests.load_manifest(project_manifest)
             current_primary = project.get("primaryVariantId")
@@ -165,7 +165,7 @@ async def delete_run(project_id: str, run_id: str):
                         if not var_dir.is_dir():
                             continue
                         candidate_manifest = var_dir / "variant.json"
-                        if not candidate_manifest.exists():
+                        if not manifests.manifest_exists(candidate_manifest):
                             continue
                         try:
                             candidate = manifests.load_manifest(candidate_manifest)

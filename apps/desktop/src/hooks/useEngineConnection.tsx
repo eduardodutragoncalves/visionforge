@@ -76,7 +76,7 @@ export const useEngineConnection = () => {
                     } else if (msg.event === 'export/failed') {
                         window.dispatchEvent(new CustomEvent('vf-export-failed', { detail: msg.data }));
                     }
-                } catch (e) {
+                } catch {
                     console.error("Failed to parse WS msg", event.data);
                 }
             };
