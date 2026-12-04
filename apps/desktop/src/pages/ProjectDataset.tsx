@@ -2298,11 +2298,11 @@ export const ProjectDataset = () => {
             setDatasetError('Desktop file dialog is unavailable. Restart the app and try again.');
             return;
         }
-        const path = await window.ipcRenderer?.openVideo?.();
-        if (!path) return;
         setIngesting(true);
         setDatasetError(null);
         try {
+            const path = await window.ipcRenderer.openVideo();
+            if (!path) return;
             const response = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/ingest/video`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -3376,7 +3376,7 @@ export const ProjectDataset = () => {
                             </Button>
                             <Button variant="secondary" onClick={handleIngestFiles} disabled={ingesting}>
                                 <Image size={16} />
-                                Add files
+                                Add images
                             </Button>
                             <Button variant="secondary" onClick={handleIngestVideo} disabled={ingesting}>
                                 <Film size={16} />

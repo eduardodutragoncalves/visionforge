@@ -1,4 +1,4 @@
-import { app, BrowserWindow, shell, ipcMain, dialog } from 'electron'
+import { app, BrowserWindow, shell, ipcMain, dialog, type OpenDialogOptions } from 'electron'
 import path from 'node:path'
 import { release } from 'node:os'
 import http from 'node:http'
@@ -169,15 +169,29 @@ async function handleOpenFiles() {
     return filePaths
 }
 
+const VIDEO_EXTENSIONS = ['mp4', 'mov', 'avi', 'mkv', 'm4v', 'webm', 'mpg', 'mpeg', 'mts', 'm2ts', 'ts', '3gp', 'wmv', 'flv']
+
 async function handleOpenVideo() {
-    const { canceled, filePaths } = await dialog.showOpenDialog({
+    const options: OpenDialogOptions = {
+        title: 'Select a video to import',
         properties: ['openFile'],
-        filters: [{ name: 'Videos', extensions: ['mp4', 'mov', 'avi', 'mkv'] }]
-    })
-    if (canceled) {
-        return null
     }
-    return filePaths[0]
+    // Do not let the macOS native type filter disable local videos. Validate
+    // the selected filename ourselves, then let the engine validate decoding.
+    if (process.platform !== 'darwin') {
+        options.filters = [{ name: 'Videos', extensions: VIDEO_EXTENSIONS }]
+    }
+    const { canceled, filePaths } = win
+        ? await dialog.showOpenDialog(win, options)
+        : await dialog.showOpenDialog(options)
+    const selectedPath = filePaths[0]
+    if (canceled || !selectedPath) return null
+
+    const extension = path.extname(selectedPath).slice(1).toLowerCase()
+    if (!VIDEO_EXTENSIONS.includes(extension)) {
+        throw new Error('Select a video file such as MP4, MOV, M4V, WebM, MKV or AVI.')
+    }
+    return selectedPath
 }
 
 async function handleOpenPath(targetPath: string) {
