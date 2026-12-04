@@ -30,12 +30,6 @@ interface ResizeDragState {
     sourceBox: BoundingBox;
 }
 
-interface PreclassifyPrediction {
-    class_id: number;
-    class_name: string;
-    confidence: number;
-}
-
 interface DatasetImage {
     id: string;
     path: string;
@@ -96,6 +90,7 @@ interface AutoLabelModelOption {
     id: string;
     name: string;
     base_model?: string;
+    builtin?: boolean;
     run_id?: string;
     created_at?: string;
 }
@@ -199,7 +194,8 @@ const CLASSIFICATION_INITIAL_RENDER = 120;
 const CLASSIFICATION_RENDER_CHUNK = 80;
 const DETECTION_INITIAL_RENDER = 90;
 const DETECTION_RENDER_CHUNK = 60;
-const PRECLASSIFY_ENABLED = false;
+const DATASET_TABS = ['ingest', 'labeling'] as const;
+type DatasetTab = (typeof DATASET_TABS)[number];
 type SaveStatus = 'idle' | 'saving' | 'pending' | 'saved';
 type PendingSave =
     | { type: 'labels'; imageId: string; labels: number[]; updatedAt: number }
@@ -320,6 +316,8 @@ const readErrorMessage = async (response: Response, fallback: string) => {
 export const ProjectDataset = () => {
     const navigate = useNavigate();
     const { projectId } = useParams();
+    const [datasetTab, setDatasetTab] = useState<DatasetTab>('ingest');
+    const isLabeling = datasetTab === 'labeling';
     const [dataset, setDataset] = useState<Dataset | null>(null);
     const [images, setImages] = useState<DatasetImage[]>([]);
     const [loading, setLoading] = useState(true);
@@ -362,11 +360,6 @@ export const ProjectDataset = () => {
     const [imageTotal, setImageTotal] = useState(0);
     const [classificationRenderCount, setClassificationRenderCount] = useState(CLASSIFICATION_INITIAL_RENDER);
     const [detectionRenderCount, setDetectionRenderCount] = useState(DETECTION_INITIAL_RENDER);
-    const [isPreclassifying, setIsPreclassifying] = useState(false);
-    const [preclassifyModel, setPreclassifyModel] = useState('yolov8n-cls.pt');
-    const [preclassifyTopK, setPreclassifyTopK] = useState(3);
-    const [preclassifyError, setPreclassifyError] = useState<string | null>(null);
-    const [preclassifyResults, setPreclassifyResults] = useState<Record<string, PreclassifyPrediction[]>>({});
     const [autoLabelModels, setAutoLabelModels] = useState<AutoLabelModelOption[]>([]);
     const [autoLabelModelId, setAutoLabelModelId] = useState('');
     const [autoLabelSuggestionsByImage, setAutoLabelSuggestionsByImage] = useState<Record<string, AutoLabelSuggestion>>({});
@@ -731,6 +724,21 @@ export const ProjectDataset = () => {
         () => images.filter((image) => !image.detection_done),
         [images]
     );
+    const isClassification = dataset?.task === 'classification';
+    const preAnnotationScope = useMemo(() => {
+        const eligible = isClassification
+            ? pageUnlabeledImages
+            : detectionUnlabeledImages.filter((image) => image.boxes.length === 0);
+        const selected = eligible.filter((image) => selectedIds.has(image.id));
+        const usesSelection = selected.length > 0;
+        return { imageIds: (usesSelection ? selected : eligible).map((image) => image.id), usesSelection };
+    }, [detectionUnlabeledImages, isClassification, pageUnlabeledImages, selectedIds]);
+    const isImagePagePartial = images.length < imageTotal;
+    const usesBuiltinClassifier = autoLabelModels.some((model) => model.id === autoLabelModelId && model.builtin);
+    const preAnnotationTargetCount = preAnnotationScope.imageIds.length;
+    const preAnnotationPending = isClassification ? pendingSuggestionCount : pendingDetectionSuggestionCount;
+    const preAnnotationError = isClassification ? autoLabelError : detectionError;
+    const preAnnotationNotice = isClassification ? autoLabelNotice : detectionNotice;
     const filteredDetectionLabeledImages = useMemo(() => {
         if (detectionLabeledClassFilters.length === 0) return detectionLabeledImages;
         const classFilterSet = new Set(detectionLabeledClassFilters);
@@ -865,6 +873,7 @@ export const ProjectDataset = () => {
     }, [detectionTab, detectionLabeledClassFilters, imageOffset, images.length]);
 
     useEffect(() => {
+        if (!isLabeling) return;
         const root = classificationGridRef.current;
         const sentinel = classificationSentinelRef.current;
         if (!root || !sentinel) return;
@@ -882,9 +891,10 @@ export const ProjectDataset = () => {
 
         observer.observe(sentinel);
         return () => observer.disconnect();
-    }, [canLoadMoreClassification, visibleImages.length]);
+    }, [isLabeling, canLoadMoreClassification, visibleImages.length]);
 
     useEffect(() => {
+        if (!isLabeling) return;
         const root = detectionGridRef.current;
         const sentinel = detectionSentinelRef.current;
         if (!root || !sentinel) return;
@@ -902,7 +912,7 @@ export const ProjectDataset = () => {
 
         observer.observe(sentinel);
         return () => observer.disconnect();
-    }, [canLoadMoreDetection, detectionVisibleImages.length]);
+    }, [isLabeling, canLoadMoreDetection, detectionVisibleImages.length]);
 
     useEffect(() => () => {
         if (aspectUpdateRafRef.current !== null) {
@@ -1265,13 +1275,7 @@ export const ProjectDataset = () => {
 
     const runAutoLabelClassification = useCallback(async () => {
         if (!projectId || !autoLabelModelId) return;
-        const selectedUnlabeledIds = Array.from(selectedIds).filter((imageId) => {
-            const image = images.find((item) => item.id === imageId);
-            return Boolean(image) && (image?.labels?.length || 0) === 0;
-        });
-        const targetIds = selectedUnlabeledIds.length > 0
-            ? selectedUnlabeledIds
-            : images.filter((image) => (image.labels?.length || 0) === 0).map((image) => image.id);
+        const targetIds = preAnnotationScope.imageIds;
         if (targetIds.length === 0) {
             setAutoLabelNotice('No unlabeled images available for auto-classification.');
             return;
@@ -1316,7 +1320,7 @@ export const ProjectDataset = () => {
         } finally {
             setAutoLabelRunning(false);
         }
-    }, [autoLabelMinConfidence, autoLabelModelId, fetchAutoLabelSuggestions, images, projectId, selectedIds]);
+    }, [autoLabelMinConfidence, autoLabelModelId, fetchAutoLabelSuggestions, preAnnotationScope, projectId]);
 
     const handleApplyAutoLabelAction = useCallback(async (action: 'accept' | 'reject' | 'clear') => {
         if (!projectId || !autoLabelModelId) return;
@@ -1526,13 +1530,7 @@ export const ProjectDataset = () => {
 
     const runDetectionAutoLabel = useCallback(async () => {
         if (!projectId || !detectionModelKey) return;
-        const selectedUnlabeledIds = Array.from(selectedIds).filter((imageId) => {
-            const image = images.find((item) => item.id === imageId);
-            return Boolean(image) && (image?.boxes?.length || 0) === 0 && !image?.detection_done;
-        });
-        const targetIds = selectedUnlabeledIds.length > 0
-            ? selectedUnlabeledIds
-            : images.filter((image) => (image.boxes?.length || 0) === 0 && !image.detection_done).map((image) => image.id);
+        const targetIds = preAnnotationScope.imageIds;
         if (targetIds.length === 0) {
             setDetectionNotice('No images without boxes available for pre-annotation.');
             return;
@@ -1584,7 +1582,7 @@ export const ProjectDataset = () => {
         } finally {
             setDetectionRunning(false);
         }
-    }, [detectionEngine, detectionMinConfidence, detectionModelKey, ensureDetectionModelDownloaded, fetchDetectionSuggestions, images, projectId, selectedIds]);
+    }, [detectionEngine, detectionMinConfidence, detectionModelKey, ensureDetectionModelDownloaded, fetchDetectionSuggestions, preAnnotationScope, projectId]);
 
     const handleApplyDetectionAction = useCallback(async (action: 'accept' | 'reject' | 'clear') => {
         if (!projectId || !detectionModelKey) return;
@@ -1750,50 +1748,6 @@ export const ProjectDataset = () => {
         }
     }, [detectionAddingFootballClasses, ensureClassId, fetchDataset, projectId]);
 
-    const runPreclassify = async () => {
-        if (!projectId) return;
-        const targetIds = selectedIds.size > 0
-            ? Array.from(selectedIds)
-            : visibleImages.map((image) => image.id);
-        if (targetIds.length === 0) return;
-        setIsPreclassifying(true);
-        setPreclassifyError(null);
-        try {
-            const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/preclassify`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    image_ids: targetIds,
-                    model: preclassifyModel,
-                    topk: preclassifyTopK
-                })
-            });
-            if (!res.ok) {
-                throw new Error('Pre-classification failed');
-            }
-            const data = await res.json();
-            const results = data?.results || {};
-            setPreclassifyResults((prev) => {
-                const next = { ...prev };
-                Object.entries(results).forEach(([imageId, payload]) => {
-                    const predictions = (payload as any).predictions || [];
-                    next[imageId] = predictions;
-                });
-                return next;
-            });
-        } catch (err: any) {
-            setPreclassifyError(err?.message || 'Pre-classification failed');
-        } finally {
-            setIsPreclassifying(false);
-        }
-    };
-
-    const handleAcceptPrelabel = async (imageId: string, prediction: PreclassifyPrediction) => {
-        const classId = await ensureClassId(prediction.class_name);
-        if (classId === null) return;
-        await handleAssignClassSingle(imageId, classId);
-    };
-
     const updateAugmentationConfig = <K extends keyof ClassificationAugmentationConfig>(
         key: K,
         value: ClassificationAugmentationConfig[K]
@@ -1881,6 +1835,7 @@ export const ProjectDataset = () => {
     };
 
     useEffect(() => {
+        setDatasetTab('ingest');
         pendingRef.current = [];
         setPendingCount(0);
         setSaveStatus('idle');
@@ -1895,7 +1850,6 @@ export const ProjectDataset = () => {
         setIsResolvingDuplicates(false);
         setImageOffset(0);
         setImageTotal(0);
-        setPreclassifyResults({});
         setImageMetadataById({});
         setIsAugmentationModalOpen(false);
         setIsAugmenting(false);
@@ -2080,7 +2034,7 @@ export const ProjectDataset = () => {
     }, [activeImageId]);
 
     useEffect(() => {
-        if (!selectedImageId || !selectedImageSrc) return;
+        if (!isLabeling || dataset?.task !== 'detection' || !selectedImageId || !selectedImageSrc) return;
         if (typeof selectedImageMetadata?.fileSizeBytes !== 'undefined') return;
         let cancelled = false;
         const loadFileSize = async () => {
@@ -2116,7 +2070,7 @@ export const ProjectDataset = () => {
         return () => {
             cancelled = true;
         };
-    }, [selectedImageId, selectedImageSrc, selectedImageMetadata?.fileSizeBytes]);
+    }, [dataset?.task, isLabeling, selectedImageId, selectedImageSrc, selectedImageMetadata?.fileSizeBytes]);
 
     useEffect(() => {
         const handleMessage = (event: MessageEvent) => {
@@ -2186,14 +2140,8 @@ export const ProjectDataset = () => {
                     };
                     if (String(data.task || '') === 'detection') {
                         setDetectionProgress(nextProgress);
-                        if (nextStatus === 'completed' || nextStatus === 'error') {
-                            setDetectionRunning(false);
-                        }
                     } else {
                         setAutoLabelProgress(nextProgress);
-                        if (nextStatus === 'completed' || nextStatus === 'error') {
-                            setAutoLabelRunning(false);
-                        }
                     }
                 }
             } catch {
@@ -2455,6 +2403,8 @@ export const ProjectDataset = () => {
             body: JSON.stringify({ image_ids: imageIds })
         });
         if (!res.ok) return false;
+        const { deleted } = await res.json();
+        setImageTotal((total) => Math.max(0, total - deleted));
         setImages((prev) => prev.filter((image) => !imageIds.includes(image.id)));
         if (pendingRef.current.length > 0) {
             const remaining = pendingRef.current.filter((item) => !imageIds.includes(item.imageId));
@@ -2889,10 +2839,11 @@ export const ProjectDataset = () => {
     };
 
     useEffect(() => {
+        if (!isLabeling) return;
         if (selectedImage) {
             drawBoxes(selectedImage.boxes, draftBox);
         }
-    }, [selectedImage, draftBox, editingBoxIndex, editingBoxDraft, classColorMap, classMap, isDetectionPreviewOpen, canvasSuggestionBoxes]);
+    }, [isLabeling, selectedImage, draftBox, editingBoxIndex, editingBoxDraft, classColorMap, classMap, isDetectionPreviewOpen, canvasSuggestionBoxes]);
 
     const getRelativePoint = (event: React.MouseEvent<HTMLDivElement, MouseEvent>, clampToImage = false) => {
         const { image: img } = getDrawingSurface();
@@ -3145,6 +3096,7 @@ export const ProjectDataset = () => {
     const totalSelected = selectedIds.size;
 
     useEffect(() => {
+        if (!isLabeling) return;
         if (!previewImageId) return;
         const handleKey = (event: KeyboardEvent) => {
             if (isEditableTarget(event.target)) return;
@@ -3179,6 +3131,7 @@ export const ProjectDataset = () => {
         window.addEventListener('keydown', handleKey);
         return () => window.removeEventListener('keydown', handleKey);
     }, [
+        isLabeling,
         dataset?.task,
         goToNextDetectionPreviewImage,
         goToNextPreviewImage,
@@ -3188,6 +3141,7 @@ export const ProjectDataset = () => {
     ]);
 
     useEffect(() => {
+        if (!isLabeling) return;
         if (dataset?.task !== 'classification' || classes.length === 0) return;
         const handleShortcut = (event: KeyboardEvent) => {
             if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -3208,9 +3162,10 @@ export const ProjectDataset = () => {
         };
         window.addEventListener('keydown', handleShortcut);
         return () => window.removeEventListener('keydown', handleShortcut);
-    }, [dataset?.task, classes, previewImageId, selectedIds, handleAssignClass, handleAssignClassFromPreview]);
+    }, [isLabeling, dataset?.task, classes, previewImageId, selectedIds, handleAssignClass, handleAssignClassFromPreview]);
 
     useEffect(() => {
+        if (!isLabeling) return;
         if (dataset?.task !== 'classification') return;
         const handleUndo = (event: KeyboardEvent) => {
             if (event.defaultPrevented || event.altKey || event.shiftKey) return;
@@ -3226,9 +3181,10 @@ export const ProjectDataset = () => {
         };
         window.addEventListener('keydown', handleUndo);
         return () => window.removeEventListener('keydown', handleUndo);
-    }, [dataset?.task, applyUndo]);
+    }, [isLabeling, dataset?.task, applyUndo]);
 
     useEffect(() => {
+        if (!isLabeling) return;
         if (dataset?.task !== 'classification') return;
         const handleDeleteShortcut = (event: KeyboardEvent) => {
             if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -3240,9 +3196,10 @@ export const ProjectDataset = () => {
         };
         window.addEventListener('keydown', handleDeleteShortcut);
         return () => window.removeEventListener('keydown', handleDeleteShortcut);
-    }, [dataset?.task, selectedIds, handleDeleteImages]);
+    }, [isLabeling, dataset?.task, selectedIds, handleDeleteImages]);
 
     useEffect(() => {
+        if (!isLabeling) return;
         if (dataset?.task !== 'detection') return;
         const handleArrowNav = (event: KeyboardEvent) => {
             if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -3258,9 +3215,10 @@ export const ProjectDataset = () => {
         };
         window.addEventListener('keydown', handleArrowNav);
         return () => window.removeEventListener('keydown', handleArrowNav);
-    }, [dataset?.task, goToPreviousDetectionImage, goToNextDetectionImage, previewImageId]);
+    }, [isLabeling, dataset?.task, goToPreviousDetectionImage, goToNextDetectionImage, previewImageId]);
 
     useEffect(() => {
+        if (!isLabeling) return;
         if (dataset?.task !== 'detection') return;
         const handleSaveDetectionShortcut = (event: KeyboardEvent) => {
             if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -3271,9 +3229,10 @@ export const ProjectDataset = () => {
         };
         window.addEventListener('keydown', handleSaveDetectionShortcut);
         return () => window.removeEventListener('keydown', handleSaveDetectionShortcut);
-    }, [dataset?.task, handleSaveDetectionDone]);
+    }, [isLabeling, dataset?.task, handleSaveDetectionDone]);
 
     useEffect(() => {
+        if (!isLabeling) return;
         if (dataset?.task !== 'detection' || classes.length === 0) return;
         const handleDetectionClassShortcut = (event: KeyboardEvent) => {
             if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -3287,9 +3246,10 @@ export const ProjectDataset = () => {
         };
         window.addEventListener('keydown', handleDetectionClassShortcut);
         return () => window.removeEventListener('keydown', handleDetectionClassShortcut);
-    }, [dataset?.task, classes]);
+    }, [isLabeling, dataset?.task, classes]);
 
     useEffect(() => {
+        if (!isLabeling) return;
         if (dataset?.task !== 'detection') return;
         const handleDeleteDetection = (event: KeyboardEvent) => {
             if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -3309,7 +3269,7 @@ export const ProjectDataset = () => {
         };
         window.addEventListener('keydown', handleDeleteDetection);
         return () => window.removeEventListener('keydown', handleDeleteDetection);
-    }, [dataset?.task, selectedImage, editingBoxIndex, handleDeleteImage, handleRemoveBox]);
+    }, [isLabeling, dataset?.task, selectedImage, editingBoxIndex, handleDeleteImage, handleRemoveBox]);
 
     useEffect(() => {
         setSelectedIds(new Set());
@@ -3347,314 +3307,73 @@ export const ProjectDataset = () => {
 
     return (
         <div className="animate-fade-in space-y-6">
-            <header className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
-                <div>
-                    <div className="text-xs uppercase tracking-[0.6em] text-haze">Dataset</div>
-                    <h2 className="text-3xl font-semibold">Build and Label</h2>
-                    <p className="text-secondary text-sm mt-2">
-                        Import directories, files, or video frames, then label for {dataset?.task || 'classification'}.
+            <header>
+                <div className="text-xs uppercase tracking-[0.6em] text-haze">Dataset</div>
+                <h2 className="text-3xl font-semibold">Build and label</h2>
+                {dataset && (
+                    <p className="mt-2 text-sm text-secondary">
+                        {dataset.task === 'detection' ? 'Object detection' : 'Image classification'}
                     </p>
-                </div>
-                <div className="flex items-center gap-3">
-                    <Button variant="secondary" onClick={handleValidate} disabled={isValidating}>
-                        {isValidating ? 'Validating...' : 'Validate dataset'}
-                    </Button>
-                </div>
+                )}
             </header>
 
-            <div className="grid gap-6 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)]">
-                <Card className="space-y-4">
-                    <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-                        <div>
-                            <h3 className="text-lg font-semibold">Ingestion</h3>
-                            <p className="text-secondary text-sm">Bring data into the project workspace.</p>
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                            <Button variant="secondary" onClick={handleIngestDirectories} disabled={ingesting}>
-                                <FolderOpen size={16} />
-                                Add folder
-                            </Button>
-                            <Button variant="secondary" onClick={handleIngestFiles} disabled={ingesting}>
-                                <Image size={16} />
-                                Add images
-                            </Button>
-                            <Button variant="secondary" onClick={handleIngestVideo} disabled={ingesting}>
-                                <Film size={16} />
-                                Add video
-                            </Button>
-                        </div>
-                    </div>
-
-                    <div className="grid gap-3">
-                        <Input
-                            label="Frame interval (video)"
-                            type="number"
-                            value={frameInterval}
-                            onChange={(e) => {
-                                const parsed = Number(e.target.value);
-                                if (!Number.isFinite(parsed)) return;
-                                setFrameInterval(Math.max(1, Math.trunc(parsed)));
+            <div className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-graphite-700/70 bg-graphite-950/95 py-3 backdrop-blur">
+                <div className="flex flex-wrap gap-2" role="tablist" aria-label="Dataset">
+                    {DATASET_TABS.map((tab, index) => (
+                        <button
+                            key={tab}
+                            type="button"
+                            id={`dataset-tab-${tab}`}
+                            role="tab"
+                            aria-controls={`dataset-panel-${tab}`}
+                            aria-selected={datasetTab === tab}
+                            tabIndex={datasetTab === tab ? 0 : -1}
+                            className={clsx('tab-button', datasetTab === tab && 'tab-button-active')}
+                            onClick={() => setDatasetTab(tab)}
+                            onKeyDown={(event) => {
+                                const { key } = event;
+                                if (!['Home', 'End', 'ArrowLeft', 'ArrowRight'].includes(key)) return;
+                                const targetIndex = key === 'Home' ? 0 : key === 'End' ? 1 : 1 - index;
+                                const targetTab = DATASET_TABS[targetIndex];
+                                event.preventDefault();
+                                setDatasetTab(targetTab);
+                                document.getElementById(`dataset-tab-${targetTab}`)?.focus();
                             }}
-                        />
-                        <div className="rounded-lg border border-graphite-700/70 bg-graphite-900 px-3 py-2 text-xs text-secondary">
-                            Annotation format will be resolved during training based on the selected framework/model.
-                        </div>
-                    </div>
-
-                    <div className="flex flex-wrap gap-4 text-xs uppercase tracking-[0.3em] text-haze">
-                        <span>Images: {imageTotal || images.length}</span>
-                        <span>Classes: {dataset?.classes.length || 0}</span>
-                    </div>
-                    {imageTotal > IMAGE_PAGE_SIZE && images.length < imageTotal && (
-                        <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-secondary">
-                            <span>
-                                Showing {Math.min(imageOffset + 1, imageTotal)}-
-                                {Math.min(imageOffset + images.length, imageTotal)} of {imageTotal}
-                            </span>
-                            <div className="flex items-center gap-2">
-                                <Button
-                                    size="sm"
-                                    variant="ghost"
-                                    onClick={() => loadImages(Math.max(imageOffset - IMAGE_PAGE_SIZE, 0))}
-                                    disabled={imageOffset === 0}
-                                >
-                                    Earlier
-                                </Button>
-                                <Button
-                                    size="sm"
-                                    variant="ghost"
-                                    onClick={() => loadImages(Math.max(imageTotal - IMAGE_PAGE_SIZE, 0))}
-                                    disabled={imageOffset + images.length >= imageTotal}
-                                >
-                                    Latest
-                                </Button>
-                            </div>
-                        </div>
-                    )}
-                </Card>
-
-                <Card className="space-y-4">
-                    <div className="flex items-center justify-between">
-                        <div>
-                            <h3 className="text-lg font-semibold">Classes</h3>
-                            <p className="text-secondary text-sm">Create labels used during training.</p>
-                        </div>
-                    </div>
-
-                    <div className="flex gap-2">
-                        <Input
-                            placeholder="Add class name"
-                            value={newClassName}
-                            onChange={(e) => setNewClassName(e.target.value)}
-                        />
-                        <Button variant="primary" onClick={handleAddClass}>
-                            <Plus size={16} />
+                        >
+                            {tab === 'ingest' ? 'Ingest' : 'Labeling'}
+                        </button>
+                    ))}
+                </div>
+                {dataset && (
+                    <div className="flex flex-wrap items-center gap-3">
+                        <span className="text-xs text-secondary">
+                            {dataset.task === 'detection' ? detectionDone : pageLabeledImages.length}/{images.length} labeled
+                            {isImagePagePartial && ' on this page'}
+                        </span>
+                        <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={loading || saveStatus === 'saving'}
+                            onClick={async () => {
+                                if (pendingRef.current.length > 0) await flushPending();
+                                if (pendingRef.current.length === 0) navigate(`/projects/${projectId}/train/setup`);
+                            }}
+                        >
+                            Open Training Setup
                         </Button>
                     </div>
-
-                    <div className="flex flex-wrap gap-2">
-                        {classes.map((cls) => (
-                            <span
-                                key={cls.id}
-                                className="flex items-center gap-2 border-2 border-graphite-700 px-3 py-1 text-xs uppercase tracking-[0.3em]"
-                            >
-                                <span className="h-2 w-2 rounded-full" style={{ background: cls.color || '#2fb8ff' }} />
-                                {cls.name}
-                                <button onClick={() => handleRemoveClass(cls.id)} aria-label="Remove class">
-                                    <X size={12} />
-                                </button>
-                            </span>
-                        ))}
-                    </div>
-                </Card>
+                )}
             </div>
 
-            {isValidating && (
-                <Card>
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex items-center gap-2">
-                            <Loader2 size={16} className="animate-spin text-accent-primary" />
-                            <h3 className="uppercase tracking-[0.28em] text-sm">Validation in progress</h3>
-                        </div>
-                        <div className="text-[11px] uppercase tracking-[0.3em] text-secondary">
-                            Elapsed {formatElapsedSeconds(validationElapsedSec)}
-                        </div>
-                    </div>
-                    <div className="mt-4 space-y-3">
-                        <div className="text-[11px] uppercase tracking-[0.3em] text-secondary">
-                            {validationPhaseLabel}
-                        </div>
-                        <div className="text-sm text-secondary">
-                            {validationMessage}
-                        </div>
-                        <div className="text-xs text-secondary">
-                            {validationTotal > 0
-                                ? `Processed ${validationProcessed} / ${validationTotal} files`
-                                : `Processed ${validationProcessed} files`}
-                            {' '}· last update {validationStaleSeconds}s ago
-                        </div>
-                        <div className="h-2 bg-graphite-700 rounded overflow-hidden">
-                            {validationProgress > 0 ? (
-                                <div
-                                    className="h-full bg-accent-primary transition-all duration-300"
-                                    style={{ width: `${validationProgress}%` }}
-                                />
-                            ) : (
-                                <div className="h-full w-1/3 bg-accent-primary/80 animate-pulse" />
-                            )}
-                        </div>
-                    </div>
-                </Card>
+            {saveError && (
+                <div role="alert" className="text-xs text-error">{saveError}</div>
             )}
-
-            {validationReport && (
-                <div className="grid gap-6 md:grid-cols-3">
-                    <Card glass>
-                        <h3 className="mb-4 text-accent-success">Validation passed</h3>
-                        <div className="text-4xl font-bold">
-                            {validationReport.valid_count}{' '}
-                            <span className="text-base text-secondary font-normal">images</span>
-                        </div>
-                        <div className="mt-4 text-xs text-secondary font-mono break-all">
-                            Hash: {validationReport.dataset_hash}
-                        </div>
-                    </Card>
-                    <Card glass>
-                        <h3 className="mb-4 text-accent-error">Issues found</h3>
-                        <div className="text-4xl font-bold">
-                            {validationReport.corrupted_count}{' '}
-                            <span className="text-base text-secondary font-normal">corrupted</span>
-                        </div>
-                        <div className="mt-4 max-h-32 overflow-y-auto">
-                            {validationReport.corrupted_files.map((f, i) => (
-                                <div key={i} className="text-xs text-error font-mono">{f}</div>
-                            ))}
-                        </div>
-                    </Card>
-                    <Card glass>
-                        <h3 className="mb-4 text-accent-warning">Duplicates</h3>
-                        <div className="text-4xl font-bold">
-                            {validationReport.duplicate_groups_count}{' '}
-                            <span className="text-base text-secondary font-normal">groups</span>
-                        </div>
-                        <div className="mt-3 text-xs text-secondary">
-                            {validationReport.duplicate_files_count} images in duplicate groups.
-                        </div>
-                        {validationReport.duplicate_groups_count > 0 && (
-                            <div className="mt-4">
-                                <Button size="sm" variant="secondary" onClick={() => setIsDuplicateModalOpen(true)}>
-                                    <Copy size={14} />
-                                    Resolve duplicates
-                                </Button>
-                            </div>
-                        )}
-                    </Card>
-                </div>
-            )}
-
-            {isDuplicateModalOpen && validationReport && validationReport.duplicate_groups_count > 0 && (
-                <div className="modal-backdrop" role="dialog" aria-modal="true">
-                    <div className="modal-card max-w-[760px] max-h-[90vh] overflow-y-auto">
-                        <div className="modal-header">
-                            <div>
-                                <div className="text-xs uppercase tracking-[0.4em] text-haze">Validate images</div>
-                                <div className="text-lg font-semibold">Duplicate images found</div>
-                                <div className="mt-1 text-xs text-secondary">
-                                    {validationReport.duplicate_groups_count} groups and {validationReport.duplicate_files_count} duplicate images.
-                                </div>
-                            </div>
-                            <button
-                                type="button"
-                                className="window-button"
-                                onClick={() => handleResolveDuplicates('ignore')}
-                                aria-label="Close"
-                                disabled={isResolvingDuplicates}
-                            >
-                                <X size={14} />
-                            </button>
-                        </div>
-
-                        {duplicateResolutionError && (
-                            <div className="mt-3 text-xs text-error">{duplicateResolutionError}</div>
-                        )}
-
-                        <div className="mt-4 space-y-3">
-                            {duplicateGroupsPreview.map((group, groupIndex) => (
-                                <div
-                                    key={`${group.content_hash}-${groupIndex}`}
-                                    className="rounded-xl border border-graphite-700/70 bg-graphite-900/60 p-3"
-                                >
-                                    <div className="text-[11px] uppercase tracking-[0.3em] text-secondary">
-                                        Group {groupIndex + 1} · {group.count} images
-                                    </div>
-                                    <div className="mt-2 space-y-1.5">
-                                        {group.images.slice(0, 6).map((image, imageIndex) => (
-                                            <div
-                                                key={`${group.content_hash}-${image.id || image.path}-${imageIndex}`}
-                                                className="flex flex-wrap items-center gap-2 text-xs text-secondary"
-                                                >
-                                                    <span className="font-mono text-bone">{getFileNameFromPath(image.path)}</span>
-                                                    <span className="rounded-full border border-graphite-700/70 bg-graphite-900 px-2 py-0.5 text-[10px] uppercase tracking-[0.3em]">
-                                                    {image.annotated ? 'Labeled' : 'Unlabeled'}
-                                                </span>
-                                                {!image.id && (
-                                                    <span className="text-[10px] uppercase tracking-[0.3em] text-accent-warning">
-                                                        not linked to dataset
-                                                    </span>
-                                                )}
-                                            </div>
-                                        ))}
-                                        {group.images.length > 6 && (
-                                            <div className="text-[10px] uppercase tracking-[0.3em] text-secondary">
-                                                +{group.images.length - 6} images in this group
-                                            </div>
-                                        )}
-                                    </div>
-                                </div>
-                            ))}
-                            {hiddenDuplicateGroupsCount > 0 && (
-                                <div className="text-[10px] uppercase tracking-[0.3em] text-secondary">
-                                    +{hiddenDuplicateGroupsCount} groups not shown
-                                </div>
-                            )}
-                        </div>
-
-                        <div className="modal-actions mt-5">
-                            <Button
-                                size="sm"
-                                variant="secondary"
-                                onClick={() => handleResolveDuplicates('ignore')}
-                                disabled={isResolvingDuplicates}
-                            >
-                                Ignore
-                            </Button>
-                            <Button
-                                size="sm"
-                                variant="primary"
-                                onClick={() => handleResolveDuplicates('delete_keep_one')}
-                                disabled={isResolvingDuplicates}
-                            >
-                                {isResolvingDuplicates ? 'Applying...' : 'Delete and keep 1'}
-                            </Button>
-                            <Button
-                                size="sm"
-                                variant="secondary"
-                                className="border-accent-error/60 text-accent-error hover:text-white"
-                                onClick={() => handleResolveDuplicates('delete_all')}
-                                disabled={isResolvingDuplicates}
-                            >
-                                {isResolvingDuplicates ? 'Applying...' : 'Delete all'}
-                            </Button>
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {loading ? (
+            {loading && (
                 <Card>
                     <div className="text-secondary">Loading dataset...</div>
                 </Card>
-            ) : datasetError ? (
+            )}
+            {datasetError && (!dataset || !isLabeling) && (
                 <Card className="space-y-3">
                     <div className="text-error text-sm">{datasetError}</div>
                     <div className="text-secondary text-xs">Check backend connectivity and try loading this project again.</div>
@@ -3667,10 +3386,523 @@ export const ProjectDataset = () => {
                         </Button>
                     </div>
                 </Card>
-            ) : (
-                <>
-                    {dataset && dataset.task === 'classification' && (
-                        <Card className="space-y-4 flex flex-col h-[calc(100vh-320px)] max-h-[calc(100vh-320px)] min-h-[480px] overflow-hidden">
+            )}
+
+            <section id="dataset-panel-ingest" role="tabpanel" aria-labelledby="dataset-tab-ingest" hidden={isLabeling} className="space-y-6">
+                {!isLabeling && dataset && (
+                    <>
+                        <Card className="space-y-4">
+                            <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+                                <div>
+                                    <h3 className="text-lg font-semibold">Import images</h3>
+                                    <p className="text-secondary text-sm">Add a folder, individual images, or frames from a video.</p>
+                                </div>
+                                <div className="flex flex-wrap gap-2">
+                                    <Button variant="secondary" onClick={handleIngestDirectories} disabled={ingesting}>
+                                        <FolderOpen size={16} />
+                                        Add folder
+                                    </Button>
+                                    <Button variant="secondary" onClick={handleIngestFiles} disabled={ingesting}>
+                                        <Image size={16} />
+                                        Add images
+                                    </Button>
+                                    <Button variant="secondary" onClick={handleIngestVideo} disabled={ingesting}>
+                                        <Film size={16} />
+                                        Add video
+                                    </Button>
+                                </div>
+                            </div>
+
+                            <div className="max-w-xs">
+                                <Input
+                                    label="Frame interval (video)"
+                                    type="number"
+                                    min={1}
+                                    aria-label="Frame interval (video)"
+                                    value={frameInterval}
+                                    onChange={(e) => {
+                                        const parsed = Number(e.target.value);
+                                        if (!Number.isFinite(parsed)) return;
+                                        setFrameInterval(Math.max(1, Math.trunc(parsed)));
+                                    }}
+                                />
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                                <span role="status" className="text-xs text-secondary">
+                                    {ingesting ? 'Importing images...' : `${imageTotal} ${imageTotal === 1 ? 'image' : 'images'} in dataset`}
+                                </span>
+                                <Button size="sm" variant="secondary" onClick={handleValidate} disabled={isValidating || ingesting}>
+                                    {isValidating ? 'Validating...' : 'Validate dataset'}
+                                </Button>
+                            </div>
+                        </Card>
+
+                        <Card className="space-y-4">
+                            <div>
+                                <h3 className="text-lg font-semibold">Pre-annotation</h3>
+                                <p className="text-sm text-secondary">
+                                    Generate suggestions for eligible images and review them in Labeling.
+                                </p>
+                            </div>
+                            {dataset.task === 'classification' ? (
+                                <>
+                                    <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+                                        <div className="grid w-full items-end gap-3 md:grid-cols-[minmax(0,1fr)_minmax(8rem,12rem)_auto]">
+                                            <Select
+                                                label="Pre-annotation model"
+                                                aria-label="Pre-annotation model"
+                                                options={autoLabelModelOptions.length > 0
+                                                    ? autoLabelModelOptions
+                                                    : [{ value: '', label: autoLabelLoadingModels ? 'Loading models...' : 'No classification model available' }]}
+                                                value={autoLabelModelId}
+                                                onChange={(e) => setAutoLabelModelId(e.target.value)}
+                                                disabled={autoLabelLoadingModels || autoLabelModels.length === 0 || autoLabelRunning}
+                                            />
+                                            <Input
+                                                label="Min confidence (0-1)"
+                                                aria-label="Min confidence"
+                                                type="number"
+                                                step="0.01"
+                                                min="0"
+                                                max="1"
+                                                value={autoLabelMinConfidence}
+                                                onChange={(e) => {
+                                                    const parsed = Number(e.target.value);
+                                                    if (!Number.isFinite(parsed)) return;
+                                                    setAutoLabelMinConfidence(Math.max(0, Math.min(1, parsed)));
+                                                }}
+                                                disabled={autoLabelModels.length === 0 || autoLabelRunning}
+                                            />
+                                            <div className="flex items-center gap-2">
+                                                <Button
+                                                    size="sm"
+                                                    variant="secondary"
+                                                    onClick={runAutoLabelClassification}
+                                                    disabled={ingesting || autoLabelLoadingModels || !autoLabelModelId || autoLabelRunning || preAnnotationTargetCount === 0 || (usesBuiltinClassifier && classes.length === 0)}
+                                                >
+                                                    {autoLabelRunning ? 'Classifying...' : 'Classify unlabeled images'}
+                                                </Button>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    {(autoLabelRunning || autoLabelProgress.status === 'running' || autoLabelProgress.status === 'starting') && (
+                                        <div className="mt-3 space-y-2 rounded-lg border border-graphite-700/70 bg-graphite-900/70 px-3 py-2">
+                                            <div className="flex items-center justify-between text-[10px] uppercase tracking-[0.3em] text-secondary">
+                                                <span>{autoLabelProgress.message || 'Auto-classification in progress...'}</span>
+                                                <span>{autoLabelProgress.processed}/{autoLabelProgress.total || 0}</span>
+                                            </div>
+                                            <div className="h-2 rounded-full bg-graphite-700/80 overflow-hidden">
+                                                <div
+                                                    className="h-full bg-accent-primary transition-all duration-300"
+                                                    style={{ width: `${Math.max(0, Math.min(100, autoLabelProgress.progress || 0))}%` }}
+                                                />
+                                            </div>
+                                        </div>
+                                    )}
+                                    {usesBuiltinClassifier && (
+                                        <p className="text-xs text-secondary">
+                                            {classes.length > 0
+                                                ? 'YOLO classification matches ImageNet predictions to dataset classes by name.'
+                                                : 'Add classes in Labeling to match predictions from the standard YOLO model.'}
+                                        </p>
+                                    )}
+                                </>
+                            ) : (
+                                <>
+                                    <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+                                        <div className="flex-1 grid gap-3 md:grid-cols-3">
+                                            <Select
+                                                label="Pre-annotation engine"
+                                                aria-label="Pre-annotation engine"
+                                                options={[
+                                                    { value: 'yolo', label: 'YOLO (COCO classes)' },
+                                                    { value: 'football', label: 'Football detector' }
+                                                ]}
+                                                value={detectionEngine}
+                                                onChange={(e) => void handleDetectionEngineChange(e.target.value as 'yolo' | 'football')}
+                                                disabled={detectionLoadingModels || detectionDownloading || detectionRunning}
+                                            />
+                                            {detectionEngine === 'yolo' ? (
+                                                <Select
+                                                    label="Pre-annotation model"
+                                                    aria-label="Pre-annotation model"
+                                                    options={detectionModelOptions.length > 0
+                                                        ? detectionModelOptions
+                                                        : [{ value: '', label: detectionLoadingModels ? 'Loading models...' : 'No YOLO model available' }]}
+                                                    value={detectionModelSize}
+                                                    onChange={(e) => void handleDetectionModelChange(e.target.value)}
+                                                    disabled={detectionLoadingModels || detectionDownloading || detectionRunning}
+                                                />
+                                            ) : (
+                                                <div>
+                                                    <div className="text-[11px] uppercase tracking-[0.28em] text-secondary">Football model</div>
+                                                    <div className="mt-1 text-sm text-bone">
+                                                        {footballModel
+                                                            ? `${footballModel.label} · ${footballModel.download_size_mb} MB${footballModel.downloaded ? ' · downloaded' : ' · not downloaded'}`
+                                                            : 'Football detector · 38.7 MB'}
+                                                    </div>
+                                                    <div className="text-[11px] text-secondary">
+                                                        {footballModel?.source || 'Hugging Face — cdqqqqqq/yolo-football-player-detection'}
+                                                        {footballModel?.license ? ` · License: ${footballModel.license}` : ''}
+                                                    </div>
+                                                </div>
+                                            )}
+                                            <Input
+                                                label="Min confidence (0-1)"
+                                                aria-label="Min confidence"
+                                                type="number"
+                                                step="0.01"
+                                                min="0"
+                                                max="1"
+                                                value={detectionMinConfidence}
+                                                onChange={(e) => {
+                                                    const parsed = Number(e.target.value);
+                                                    if (!Number.isFinite(parsed)) return;
+                                                    setDetectionMinConfidence(Math.max(0, Math.min(1, parsed)));
+                                                }}
+                                                disabled={detectionRunning}
+                                            />
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                            <Button
+                                                size="sm"
+                                                variant="secondary"
+                                                onClick={runDetectionAutoLabel}
+                                                disabled={ingesting || detectionLoadingModels || !detectionModelKey || detectionRunning || detectionDownloading || preAnnotationTargetCount === 0}
+                                            >
+                                                {detectionRunning ? 'Suggesting...' : detectionDownloading ? 'Downloading model...' : 'Suggest boxes'}
+                                            </Button>
+                                        </div>
+                                    </div>
+                                    {detectionDevice && (
+                                        <div className="mt-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
+                                            Running on {detectionDevice === 'cuda' ? 'GPU (CUDA)' : 'CPU'}
+                                        </div>
+                                    )}
+
+                                    {(detectionRunning || detectionProgress.status === 'running' || detectionProgress.status === 'starting') && (
+                                        <div className="mt-3 space-y-2 rounded-lg border border-graphite-700/70 bg-graphite-900/70 px-3 py-2">
+                                            <div className="flex items-center justify-between text-[10px] uppercase tracking-[0.3em] text-secondary">
+                                                <span>{detectionProgress.message || 'Suggesting boxes...'}</span>
+                                                <span>{detectionProgress.processed}/{detectionProgress.total || 0}</span>
+                                            </div>
+                                            <div className="h-2 rounded-full bg-graphite-700/80 overflow-hidden">
+                                                <div
+                                                    className="h-full bg-accent-primary transition-all duration-300"
+                                                    style={{ width: `${Math.max(0, Math.min(100, detectionProgress.progress || 0))}%` }}
+                                                />
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {detectionEngine === 'yolo' ? (
+                                        <div className="mt-2 text-[11px] text-secondary">
+                                            YOLOv8 knows the 80 COCO classes (person, car, dog…). Objects outside COCO get no suggestion.
+                                            Suggested boxes are only saved after you accept them.
+                                        </div>
+                                    ) : (
+                                        <div className="mt-2 space-y-2">
+                                            <div className="text-[11px] text-secondary">
+                                                Football detector: ball, goalkeeper, player, referee. The model downloads on first use (about 38.7 MB, AGPL-3.0 — {footballModel?.source || 'Hugging Face — cdqqqqqq/yolo-football-player-detection'}).
+                                                Suggested boxes are only saved after you accept them.
+                                            </div>
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <Button
+                                                    size="sm"
+                                                    variant="ghost"
+                                                    onClick={() => void handleAddFootballClasses()}
+                                                    disabled={detectionAddingFootballClasses || detectionRunning}
+                                                >
+                                                    {detectionAddingFootballClasses ? 'Adding classes...' : 'Add football classes'}
+                                                </Button>
+                                                <span className="text-[11px] text-secondary">
+                                                    Classes: {footballClasses.join(', ')}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    )}
+                                </>
+                            )}
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-secondary">
+                                <span role="status">
+                                    {preAnnotationTargetCount} {preAnnotationScope.usesSelection ? 'selected' : 'eligible'}{' '}
+                                    {preAnnotationTargetCount === 1 ? 'image' : 'images'}
+                                    {isImagePagePartial && ' on this page'}
+                                </span>
+                                {preAnnotationPending > 0 && (
+                                    <Button
+                                        size="sm"
+                                        variant="ghost"
+                                        onClick={() => {
+                                            setClassificationTab('unlabeled');
+                                            setDetectionTab('unlabeled');
+                                            setUnlabeledSuggestionFilter(null);
+                                            setClassificationAugmentedFilter('all');
+                                            setDatasetTab('labeling');
+                                            document.getElementById('dataset-tab-labeling')?.focus();
+                                        }}
+                                    >
+                                        Review suggestions ({preAnnotationPending})
+                                    </Button>
+                                )}
+                            </div>
+                            {preAnnotationError && <div role="alert" className="text-xs text-error">{preAnnotationError}</div>}
+                            {preAnnotationNotice && <div role="status" className="text-xs text-accent-success">{preAnnotationNotice}</div>}
+                        </Card>
+                        {isValidating && (
+                            <Card>
+                                <div className="flex flex-wrap items-center justify-between gap-3">
+                                    <div className="flex items-center gap-2">
+                                        <Loader2 size={16} className="animate-spin text-accent-primary" />
+                                        <h3 className="uppercase tracking-[0.28em] text-sm">Validation in progress</h3>
+                                    </div>
+                                    <div className="text-[11px] uppercase tracking-[0.3em] text-secondary">
+                                        Elapsed {formatElapsedSeconds(validationElapsedSec)}
+                                    </div>
+                                </div>
+                                <div className="mt-4 space-y-3">
+                                    <div className="text-[11px] uppercase tracking-[0.3em] text-secondary">
+                                        {validationPhaseLabel}
+                                    </div>
+                                    <div className="text-sm text-secondary">
+                                        {validationMessage}
+                                    </div>
+                                    <div className="text-xs text-secondary">
+                                        {validationTotal > 0
+                                            ? `Processed ${validationProcessed} / ${validationTotal} files`
+                                            : `Processed ${validationProcessed} files`}
+                                        {' '}· last update {validationStaleSeconds}s ago
+                                    </div>
+                                    <div className="h-2 bg-graphite-700 rounded overflow-hidden">
+                                        {validationProgress > 0 ? (
+                                            <div
+                                                className="h-full bg-accent-primary transition-all duration-300"
+                                                style={{ width: `${validationProgress}%` }}
+                                            />
+                                        ) : (
+                                            <div className="h-full w-1/3 bg-accent-primary/80 animate-pulse" />
+                                        )}
+                                    </div>
+                                </div>
+                            </Card>
+                        )}
+
+                        {validationReport && (
+                            <div className="grid gap-6 md:grid-cols-3">
+                                <Card glass>
+                                    <h3 className="mb-4 text-accent-success">Validation passed</h3>
+                                    <div className="text-4xl font-bold">
+                                        {validationReport.valid_count}{' '}
+                                        <span className="text-base text-secondary font-normal">images</span>
+                                    </div>
+                                    <div className="mt-4 text-xs text-secondary font-mono break-all">
+                                        Hash: {validationReport.dataset_hash}
+                                    </div>
+                                </Card>
+                                <Card glass>
+                                    <h3 className="mb-4 text-accent-error">Issues found</h3>
+                                    <div className="text-4xl font-bold">
+                                        {validationReport.corrupted_count}{' '}
+                                        <span className="text-base text-secondary font-normal">corrupted</span>
+                                    </div>
+                                    <div className="mt-4 max-h-32 overflow-y-auto">
+                                        {validationReport.corrupted_files.map((f, i) => (
+                                            <div key={i} className="text-xs text-error font-mono">{f}</div>
+                                        ))}
+                                    </div>
+                                </Card>
+                                <Card glass>
+                                    <h3 className="mb-4 text-accent-warning">Duplicates</h3>
+                                    <div className="text-4xl font-bold">
+                                        {validationReport.duplicate_groups_count}{' '}
+                                        <span className="text-base text-secondary font-normal">groups</span>
+                                    </div>
+                                    <div className="mt-3 text-xs text-secondary">
+                                        {validationReport.duplicate_files_count} images in duplicate groups.
+                                    </div>
+                                    {validationReport.duplicate_groups_count > 0 && (
+                                        <div className="mt-4">
+                                            <Button size="sm" variant="secondary" onClick={() => setIsDuplicateModalOpen(true)}>
+                                                <Copy size={14} />
+                                                Resolve duplicates
+                                            </Button>
+                                        </div>
+                                    )}
+                                </Card>
+                            </div>
+                        )}
+
+                        {isDuplicateModalOpen && validationReport && validationReport.duplicate_groups_count > 0 && (
+                            <div className="modal-backdrop" role="dialog" aria-modal="true">
+                                <div className="modal-card max-w-[760px] max-h-[90vh] overflow-y-auto">
+                                    <div className="modal-header">
+                                        <div>
+                                            <div className="text-xs uppercase tracking-[0.4em] text-haze">Validate images</div>
+                                            <div className="text-lg font-semibold">Duplicate images found</div>
+                                            <div className="mt-1 text-xs text-secondary">
+                                                {validationReport.duplicate_groups_count} groups and {validationReport.duplicate_files_count} duplicate images.
+                                            </div>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            className="window-button"
+                                            onClick={() => handleResolveDuplicates('ignore')}
+                                            aria-label="Close"
+                                            disabled={isResolvingDuplicates}
+                                        >
+                                            <X size={14} />
+                                        </button>
+                                    </div>
+
+                                    {duplicateResolutionError && (
+                                        <div className="mt-3 text-xs text-error">{duplicateResolutionError}</div>
+                                    )}
+
+                                    <div className="mt-4 space-y-3">
+                                        {duplicateGroupsPreview.map((group, groupIndex) => (
+                                            <div
+                                                key={`${group.content_hash}-${groupIndex}`}
+                                                className="rounded-xl border border-graphite-700/70 bg-graphite-900/60 p-3"
+                                            >
+                                                <div className="text-[11px] uppercase tracking-[0.3em] text-secondary">
+                                                    Group {groupIndex + 1} · {group.count} images
+                                                </div>
+                                                <div className="mt-2 space-y-1.5">
+                                                    {group.images.slice(0, 6).map((image, imageIndex) => (
+                                                        <div
+                                                            key={`${group.content_hash}-${image.id || image.path}-${imageIndex}`}
+                                                            className="flex flex-wrap items-center gap-2 text-xs text-secondary"
+                                                            >
+                                                                <span className="font-mono text-bone">{getFileNameFromPath(image.path)}</span>
+                                                                <span className="rounded-full border border-graphite-700/70 bg-graphite-900 px-2 py-0.5 text-[10px] uppercase tracking-[0.3em]">
+                                                                {image.annotated ? 'Labeled' : 'Unlabeled'}
+                                                            </span>
+                                                            {!image.id && (
+                                                                <span className="text-[10px] uppercase tracking-[0.3em] text-accent-warning">
+                                                                    not linked to dataset
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                    ))}
+                                                    {group.images.length > 6 && (
+                                                        <div className="text-[10px] uppercase tracking-[0.3em] text-secondary">
+                                                            +{group.images.length - 6} images in this group
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        ))}
+                                        {hiddenDuplicateGroupsCount > 0 && (
+                                            <div className="text-[10px] uppercase tracking-[0.3em] text-secondary">
+                                                +{hiddenDuplicateGroupsCount} groups not shown
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    <div className="modal-actions mt-5">
+                                        <Button
+                                            size="sm"
+                                            variant="secondary"
+                                            onClick={() => handleResolveDuplicates('ignore')}
+                                            disabled={isResolvingDuplicates}
+                                        >
+                                            Ignore
+                                        </Button>
+                                        <Button
+                                            size="sm"
+                                            variant="primary"
+                                            onClick={() => handleResolveDuplicates('delete_keep_one')}
+                                            disabled={isResolvingDuplicates}
+                                        >
+                                            {isResolvingDuplicates ? 'Applying...' : 'Delete and keep 1'}
+                                        </Button>
+                                        <Button
+                                            size="sm"
+                                            variant="secondary"
+                                            className="border-accent-error/60 text-accent-error hover:text-white"
+                                            onClick={() => handleResolveDuplicates('delete_all')}
+                                            disabled={isResolvingDuplicates}
+                                        >
+                                            {isResolvingDuplicates ? 'Applying...' : 'Delete all'}
+                                        </Button>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+                    </>
+                )}
+            </section>
+
+            <section id="dataset-panel-labeling" role="tabpanel" aria-labelledby="dataset-tab-labeling" hidden={!isLabeling} className="space-y-6">
+                {isLabeling && dataset && <>
+                    <Card className="space-y-4">
+                        <div className="flex items-center justify-between">
+                            <div>
+                                <h3 className="text-lg font-semibold">Classes</h3>
+                                <p className="text-secondary text-sm">Create labels used during training.</p>
+                            </div>
+                        </div>
+
+                        <div className="flex gap-2">
+                            <Input
+                                aria-label="Class name"
+                                placeholder="Add class name"
+                                value={newClassName}
+                                onChange={(e) => setNewClassName(e.target.value)}
+                            />
+                            <Button variant="primary" onClick={handleAddClass} aria-label="Add class">
+                                <Plus size={16} />
+                            </Button>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2">
+                            {classes.map((cls) => (
+                                <span
+                                    key={cls.id}
+                                    className="flex items-center gap-2 border-2 border-graphite-700 px-3 py-1 text-xs uppercase tracking-[0.3em]"
+                                >
+                                    <span className="h-2 w-2 rounded-full" style={{ background: cls.color || '#2fb8ff' }} />
+                                    {cls.name}
+                                    <button onClick={() => handleRemoveClass(cls.id)} aria-label="Remove class">
+                                        <X size={12} />
+                                    </button>
+                                </span>
+                            ))}
+                        </div>
+                    </Card>
+
+                    {isImagePagePartial && (
+                        <Card>
+                                <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-secondary">
+                                    <span>
+                                        Showing {Math.min(imageOffset + 1, imageTotal)}-
+                                        {Math.min(imageOffset + images.length, imageTotal)} of {imageTotal}
+                                    </span>
+                                    <div className="flex items-center gap-2">
+                                        <Button
+                                            size="sm"
+                                            variant="ghost"
+                                            onClick={() => loadImages(Math.max(imageOffset - IMAGE_PAGE_SIZE, 0))}
+                                            disabled={imageOffset === 0}
+                                        >
+                                            Earlier
+                                        </Button>
+                                        <Button
+                                            size="sm"
+                                            variant="ghost"
+                                            onClick={() => loadImages(Math.max(imageTotal - IMAGE_PAGE_SIZE, 0))}
+                                            disabled={imageOffset + images.length >= imageTotal}
+                                        >
+                                            Latest
+                                        </Button>
+                                    </div>
+                                </div>
+                        </Card>
+                    )}
+                    {dataset.task === 'classification' && (
+                        <Card className="space-y-4">
                             <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
                                 <div>
                                     <h3 className="text-lg font-semibold">Classification labeling</h3>
@@ -3683,9 +3915,6 @@ export const ProjectDataset = () => {
                                     <span className="text-secondary">{saveStatusLabel}</span>
                                 </div>
                             </div>
-                            {saveError && (
-                                <div className="text-xs text-error">{saveError}</div>
-                            )}
                             {augmentationError && (
                                 <div className="text-xs text-error">{augmentationError}</div>
                             )}
@@ -3711,9 +3940,6 @@ export const ProjectDataset = () => {
                                     </div>
                                 </div>
                             )}
-                            {PRECLASSIFY_ENABLED && preclassifyError && (
-                                <div className="text-xs text-error">{preclassifyError}</div>
-                            )}
                             {autoLabelError && (
                                 <div className="text-xs text-error">{autoLabelError}</div>
                             )}
@@ -3722,62 +3948,9 @@ export const ProjectDataset = () => {
                             )}
 
                             <div className="rounded-xl border border-graphite-700/70 bg-graphite-900/50 p-3">
-                                <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
-                                    <div className="flex-1 grid gap-3 md:grid-cols-3">
-                                        <Select
-                                            label="Auto-label model"
-                                            options={autoLabelModelOptions.length > 0
-                                                ? autoLabelModelOptions
-                                                : [{ value: '', label: autoLabelLoadingModels ? 'Loading models...' : 'No trained classification model' }]}
-                                            value={autoLabelModelId}
-                                            onChange={(e) => setAutoLabelModelId(e.target.value)}
-                                            disabled={autoLabelLoadingModels || autoLabelModels.length === 0}
-                                        />
-                                        <Input
-                                            label="Min confidence (0-1)"
-                                            type="number"
-                                            step="0.01"
-                                            min="0"
-                                            max="1"
-                                            value={autoLabelMinConfidence}
-                                            onChange={(e) => {
-                                                const parsed = Number(e.target.value);
-                                                if (!Number.isFinite(parsed)) return;
-                                                setAutoLabelMinConfidence(Math.max(0, Math.min(1, parsed)));
-                                            }}
-                                            disabled={autoLabelModels.length === 0 || autoLabelRunning}
-                                        />
-                                        <div className="flex items-center gap-2">
-                                            <Button
-                                                size="sm"
-                                                variant="secondary"
-                                                onClick={runAutoLabelClassification}
-                                                disabled={autoLabelModels.length === 0 || !autoLabelModelId || autoLabelRunning}
-                                            >
-                                                {autoLabelRunning ? 'Classifying...' : 'Classify unlabeled images'}
-                                            </Button>
-                                        </div>
-                                    </div>
-                                    <div className="text-[11px] uppercase tracking-[0.28em] text-secondary">
-                                        Suggestions: {pendingSuggestionCount} · Selected: {selectedSuggestionCount}
-                                    </div>
+                                <div className="text-[11px] uppercase tracking-[0.28em] text-secondary">
+                                    {pendingSuggestionCount} pending suggestions · {selectedSuggestionCount} selected
                                 </div>
-
-                                {(autoLabelRunning || autoLabelProgress.status === 'running' || autoLabelProgress.status === 'starting') && (
-                                    <div className="mt-3 space-y-2 rounded-lg border border-graphite-700/70 bg-graphite-900/70 px-3 py-2">
-                                        <div className="flex items-center justify-between text-[10px] uppercase tracking-[0.3em] text-secondary">
-                                            <span>{autoLabelProgress.message || 'Auto-classification in progress...'}</span>
-                                            <span>{autoLabelProgress.processed}/{autoLabelProgress.total || 0}</span>
-                                        </div>
-                                        <div className="h-2 rounded-full bg-graphite-700/80 overflow-hidden">
-                                            <div
-                                                className="h-full bg-accent-primary transition-all duration-300"
-                                                style={{ width: `${Math.max(0, Math.min(100, autoLabelProgress.progress || 0))}%` }}
-                                            />
-                                        </div>
-                                    </div>
-                                )}
-
                                 <div className="mt-3 flex flex-wrap gap-2">
                                     <Button
                                         size="sm"
@@ -3806,18 +3979,6 @@ export const ProjectDataset = () => {
                                 </div>
                                 <div className="mt-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
                                     Tip: double-click an image with suggestion to accept it instantly.
-                                </div>
-                                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-graphite-700/70 bg-graphite-900/60 px-3 py-2 text-[11px] text-secondary">
-                                    <span>
-                                        Dataset versions (sampling, balancing, orientation, resolution) are configured in Training Setup.
-                                    </span>
-                                    <Button
-                                        size="sm"
-                                        variant="ghost"
-                                        onClick={() => navigate(`/projects/${projectId}/train/setup`)}
-                                    >
-                                        Open Training Setup
-                                    </Button>
                                 </div>
                             </div>
 
@@ -3865,41 +4026,6 @@ export const ProjectDataset = () => {
                                     Data Augmentation
                                 </Button>
                             </div>
-
-                            {PRECLASSIFY_ENABLED && (
-                                <div className="flex flex-wrap items-end gap-3">
-                                    <Select
-                                        label="Pre-classify model"
-                                        options={[
-                                            { value: 'yolov8n-cls.pt', label: 'YOLOv8 Nano (cls)' },
-                                            { value: 'yolov8s-cls.pt', label: 'YOLOv8 Small (cls)' },
-                                            { value: 'yolov8m-cls.pt', label: 'YOLOv8 Medium (cls)' }
-                                        ]}
-                                        value={preclassifyModel}
-                                        onChange={(e) => setPreclassifyModel(e.target.value)}
-                                    />
-                                    <Input
-                                        label="Top K"
-                                        type="number"
-                                        value={preclassifyTopK}
-                                        onChange={(e) => {
-                                            const parsed = Number(e.target.value);
-                                            if (!Number.isFinite(parsed)) return;
-                                            setPreclassifyTopK(Math.max(1, Math.trunc(parsed)));
-                                        }}
-                                    />
-                                    <Button
-                                        variant="secondary"
-                                        onClick={runPreclassify}
-                                        disabled={isPreclassifying}
-                                    >
-                                        {isPreclassifying ? 'Pre-classifying...' : 'Pre-classify images'}
-                                    </Button>
-                                    <div className="text-xs text-secondary">
-                                        Uses selected images or the current list.
-                                    </div>
-                                </div>
-                            )}
 
                             <div className="flex flex-wrap items-center justify-between gap-3">
                                 <div className="flex flex-wrap gap-2">
@@ -4080,7 +4206,7 @@ export const ProjectDataset = () => {
 
                             <div
                                 ref={classificationGridRef}
-                                className={clsx('image-grid', `image-grid-${thumbSize}`, 'flex-1 min-h-0')}
+                                className={clsx('image-grid', `image-grid-${thumbSize}`, 'max-h-[55vh]')}
                                 style={
                                     {
                                         gridTemplateColumns: `repeat(auto-fill, minmax(${thumbSettings.min}px, 1fr))`,
@@ -4181,23 +4307,6 @@ export const ProjectDataset = () => {
                                                 </span>
                                             </div>
                                         )}
-                                        {PRECLASSIFY_ENABLED && preclassifyResults[image.id]?.length ? (
-                                            <div className="mt-2 flex flex-wrap gap-2 text-[10px] uppercase tracking-[0.3em] text-secondary">
-                                                {preclassifyResults[image.id].map((prediction) => (
-                                                    <button
-                                                        key={`${image.id}-${prediction.class_id}`}
-                                                        type="button"
-                                                        className="border border-graphite-700/70 bg-graphite-900 px-2 py-1 hover:border-accent-primary"
-                                                        onClick={(event) => {
-                                                            event.stopPropagation();
-                                                            void handleAcceptPrelabel(image.id, prediction);
-                                                        }}
-                                                    >
-                                                        {prediction.class_name} {(prediction.confidence * 100).toFixed(0)}%
-                                                    </button>
-                                                ))}
-                                            </div>
-                                        ) : null}
                                     </div>
                                 );
                                 })}
@@ -4490,20 +4599,6 @@ export const ProjectDataset = () => {
                                         <ChevronRight size={18} />
                                     </button>
                                 </div>
-                                {PRECLASSIFY_ENABLED && preclassifyResults[previewImage.id]?.length ? (
-                                    <div className="modal-labels">
-                                        {preclassifyResults[previewImage.id].map((prediction) => (
-                                            <Button
-                                                key={`preview-${prediction.class_id}`}
-                                                size="sm"
-                                                variant="secondary"
-                                                onClick={() => handleAcceptPrelabel(previewImage.id, prediction)}
-                                            >
-                                                {prediction.class_name} {(prediction.confidence * 100).toFixed(0)}%
-                                            </Button>
-                                        ))}
-                                    </div>
-                                ) : null}
                                 <div className="modal-labels">
                                     {classes.map((cls, index) => (
                                         <Button
@@ -4757,7 +4852,7 @@ export const ProjectDataset = () => {
                         </div>
                     )}
 
-                    {dataset && dataset.task === 'detection' && (
+                    {dataset.task === 'detection' && (
                         <Card className="space-y-4">
                             <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
                                 <div>
@@ -4778,9 +4873,6 @@ export const ProjectDataset = () => {
                                     />
                                 </div>
                             </div>
-                            {saveError && (
-                                <div className="text-xs text-error">{saveError}</div>
-                            )}
                             {detectionError && (
                                 <div className="text-xs text-error">{detectionError}</div>
                             )}
@@ -4789,92 +4881,9 @@ export const ProjectDataset = () => {
                             )}
 
                             <div className="rounded-xl border border-graphite-700/70 bg-graphite-900/50 p-3">
-                                <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
-                                    <div className="flex-1 grid gap-3 md:grid-cols-3">
-                                        <Select
-                                            label="Pre-annotation engine"
-                                            options={[
-                                                { value: 'yolo', label: 'YOLO (COCO classes)' },
-                                                { value: 'football', label: 'Football detector' }
-                                            ]}
-                                            value={detectionEngine}
-                                            onChange={(e) => void handleDetectionEngineChange(e.target.value as 'yolo' | 'football')}
-                                            disabled={detectionLoadingModels || detectionRunning}
-                                        />
-                                        {detectionEngine === 'yolo' ? (
-                                            <Select
-                                                label="Pre-annotation model"
-                                                options={detectionModelOptions.length > 0
-                                                    ? detectionModelOptions
-                                                    : [{ value: '', label: detectionLoadingModels ? 'Loading models...' : 'No YOLO model available' }]}
-                                                value={detectionModelSize}
-                                                onChange={(e) => void handleDetectionModelChange(e.target.value)}
-                                                disabled={detectionLoadingModels || detectionRunning}
-                                            />
-                                        ) : (
-                                            <div>
-                                                <div className="text-[11px] uppercase tracking-[0.28em] text-secondary">Football model</div>
-                                                <div className="mt-1 text-sm text-bone">
-                                                    {footballModel
-                                                        ? `${footballModel.label} · ${footballModel.download_size_mb} MB${footballModel.downloaded ? ' · downloaded' : ' · not downloaded'}`
-                                                        : 'Football detector · 38.7 MB'}
-                                                </div>
-                                                <div className="text-[11px] text-secondary">
-                                                    {footballModel?.source || 'Hugging Face — cdqqqqqq/yolo-football-player-detection'}
-                                                    {footballModel?.license ? ` · License: ${footballModel.license}` : ''}
-                                                </div>
-                                            </div>
-                                        )}
-                                        <Input
-                                            label="Min confidence (0-1)"
-                                            type="number"
-                                            step="0.01"
-                                            min="0"
-                                            max="1"
-                                            value={detectionMinConfidence}
-                                            onChange={(e) => {
-                                                const parsed = Number(e.target.value);
-                                                if (!Number.isFinite(parsed)) return;
-                                                setDetectionMinConfidence(Math.max(0, Math.min(1, parsed)));
-                                            }}
-                                            disabled={detectionRunning}
-                                        />
-                                    </div>
-                                    <div className="flex items-center gap-2">
-                                        <Button
-                                            size="sm"
-                                            variant="secondary"
-                                            onClick={runDetectionAutoLabel}
-                                            disabled={!detectionModelKey || detectionRunning || detectionDownloading}
-                                        >
-                                            {detectionRunning ? 'Suggesting...' : detectionDownloading ? 'Downloading model...' : 'Suggest boxes'}
-                                        </Button>
-                                    </div>
-                                    <div className="text-[11px] uppercase tracking-[0.28em] text-secondary">
-                                        Suggestions: {pendingDetectionSuggestionCount} · Selected: {selectedDetectionSuggestionCount}
-                                    </div>
+                                <div className="text-[11px] uppercase tracking-[0.28em] text-secondary">
+                                    {pendingDetectionSuggestionCount} pending suggestions · {selectedDetectionSuggestionCount} selected
                                 </div>
-                                {detectionDevice && (
-                                    <div className="mt-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
-                                        Running on {detectionDevice === 'cuda' ? 'GPU (CUDA)' : 'CPU'}
-                                    </div>
-                                )}
-
-                                {(detectionRunning || detectionProgress.status === 'running' || detectionProgress.status === 'starting') && (
-                                    <div className="mt-3 space-y-2 rounded-lg border border-graphite-700/70 bg-graphite-900/70 px-3 py-2">
-                                        <div className="flex items-center justify-between text-[10px] uppercase tracking-[0.3em] text-secondary">
-                                            <span>{detectionProgress.message || 'Suggesting boxes...'}</span>
-                                            <span>{detectionProgress.processed}/{detectionProgress.total || 0}</span>
-                                        </div>
-                                        <div className="h-2 rounded-full bg-graphite-700/80 overflow-hidden">
-                                            <div
-                                                className="h-full bg-accent-primary transition-all duration-300"
-                                                style={{ width: `${Math.max(0, Math.min(100, detectionProgress.progress || 0))}%` }}
-                                            />
-                                        </div>
-                                    </div>
-                                )}
-
                                 <div className="mt-3 flex flex-wrap gap-2">
                                     <Button
                                         size="sm"
@@ -4931,32 +4940,6 @@ export const ProjectDataset = () => {
                                 <div className="mt-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
                                     Tip: click a dashed box to keep it, then resize it with the handles like any other box.
                                 </div>
-                                {detectionEngine === 'yolo' ? (
-                                    <div className="mt-2 text-[11px] text-secondary">
-                                        YOLOv8 knows the 80 COCO classes (person, car, dog…). Objects outside COCO get no suggestion.
-                                        Suggested boxes are only saved after you accept them.
-                                    </div>
-                                ) : (
-                                    <div className="mt-2 space-y-2">
-                                        <div className="text-[11px] text-secondary">
-                                            Football detector: ball, goalkeeper, player, referee. The model downloads on first use (about 38.7 MB, AGPL-3.0 — {footballModel?.source || 'Hugging Face — cdqqqqqq/yolo-football-player-detection'}).
-                                            Suggested boxes are only saved after you accept them.
-                                        </div>
-                                        <div className="flex flex-wrap items-center gap-2">
-                                            <Button
-                                                size="sm"
-                                                variant="ghost"
-                                                onClick={() => void handleAddFootballClasses()}
-                                                disabled={detectionAddingFootballClasses || detectionRunning}
-                                            >
-                                                {detectionAddingFootballClasses ? 'Adding classes...' : 'Add football classes'}
-                                            </Button>
-                                            <span className="text-[11px] text-secondary">
-                                                Classes: {footballClasses.join(', ')}
-                                            </span>
-                                        </div>
-                                    </div>
-                                )}
                             </div>
 
                             <div
@@ -5433,21 +5416,8 @@ export const ProjectDataset = () => {
                             </div>
                         </Card>
                     )}
-                    {!dataset && (
-                        <Card className="space-y-3">
-                            <div className="text-secondary text-sm">No dataset metadata available for this project.</div>
-                            <div className="flex gap-2">
-                                <Button variant="secondary" onClick={fetchDataset}>
-                                    Retry
-                                </Button>
-                                <Button variant="ghost" onClick={() => navigate('/projects')}>
-                                    Back to Projects
-                                </Button>
-                            </div>
-                        </Card>
-                    )}
-                </>
-            )}
+                </>}
+            </section>
         </div>
     );
 };

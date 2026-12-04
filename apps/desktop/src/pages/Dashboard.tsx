@@ -256,7 +256,6 @@ export const Dashboard = () => {
         [projects]
     );
 
-    const firstProject = projects[0];
     const pendingSections = Number(!projectsReady) + Number(!capabilitiesReady);
     const waitingForData = loading || refreshing || !projectsReady || !capabilitiesReady;
     const waitingForProjects = (loading && projects.length === 0) || (!projectsReady && projects.length === 0);

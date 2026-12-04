@@ -149,6 +149,7 @@ async def list_images(project_id: str, limit: int = 200, offset: int = 0):
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.get("/projects/{project_id}/dataset/images/{image_id}/file")
+@router.head("/projects/{project_id}/dataset/images/{image_id}/file", include_in_schema=False)
 async def get_image_file(project_id: str, image_id: str):
     try:
         image_path = dataset_service.get_image_path(project_id, image_id)
