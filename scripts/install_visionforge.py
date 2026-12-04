@@ -195,6 +195,8 @@ def main(argv=None):
                           "NODE_PATH", "NODE_OPTIONS", "NPM_CONFIG_GLOBAL", "NPM_CONFIG_PREFIX"}:
             env.pop(key)
     env["PYTHONNOUSERSITE"] = "1"
+    env["npm_config_cache"] = str(STATE / "npm-cache")
+    env["electron_config_cache"] = str(STATE / "electron-cache")
     node, npm = ensure_node(tag, filename, checksum, windows)
     actual = run(node, "--version", env=env, capture=True).strip()
     if actual != f"v{NODE_VERSION}":
@@ -207,7 +209,7 @@ def main(argv=None):
     key = fingerprint(inputs, f"{tag}|{run(node, npm, '--version', env=env, capture=True).strip()}")
     if not same_marker(marker, key):
         print("Installing JavaScript dependencies into the project (npm ci)...", flush=True)
-        run(node, npm, "ci", "--include=dev", "--no-global", env=env)
+        run(node, npm, "ci", "--include=dev", "--no-global", "--cache", STATE / "npm-cache", env=env)
         marker.write_text(key + "\n", encoding="utf-8")
     if not args.setup_only:
         env["VISIONFORGE_PYTHON"] = str(exe)
