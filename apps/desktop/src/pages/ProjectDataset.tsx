@@ -2516,7 +2516,7 @@ export const ProjectDataset = () => {
 
     const handleDeleteImages = async (
         imageIds: string[],
-        options?: { skipConfirmation?: boolean }
+        options?: { skipConfirmation?: boolean; onCleanupWarning?: (message: string) => void }
     ) => {
         if (!projectId || imageIds.length === 0) return false;
         if (!options?.skipConfirmation) {
@@ -2530,6 +2530,14 @@ export const ProjectDataset = () => {
                 body: JSON.stringify({ image_ids: imageIds })
             });
             if (!res.ok) return false;
+            if (options?.onCleanupWarning) {
+                const result = await res.json().catch(() => null);
+                if (result?.cleanup_deferred) {
+                    options.onCleanupWarning('Images were removed from the dataset. File cleanup was skipped; local files were kept.');
+                } else if (Array.isArray(result?.cleanup_failed_ids) && result.cleanup_failed_ids.length > 0) {
+                    options.onCleanupWarning('Images were removed from the dataset, but some local files could not be deleted.');
+                }
+            }
         } catch {
             return false;
         }
@@ -2574,7 +2582,10 @@ export const ProjectDataset = () => {
         setDetectionBulkDeleting(true);
         setDetectionBulkDeleteError(null);
         try {
-            if (await handleDeleteImages(ids, { skipConfirmation: true })) {
+            if (await handleDeleteImages(ids, {
+                skipConfirmation: true,
+                onCleanupWarning: setDetectionBulkDeleteError
+            })) {
                 setDetectionDeleteSelection((previous) => {
                     const next = new Set(previous);
                     ids.forEach((id) => next.delete(id));

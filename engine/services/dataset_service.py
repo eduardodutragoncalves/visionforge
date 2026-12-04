@@ -756,37 +756,65 @@ class DatasetService:
         dataset = self._load_or_create_dataset(project_id)
         images = dataset.get("images", [])
         images_by_id = {image["id"]: image for image in images}
-        dataset_dir = paths.get_project_dataset_dir(project_id).resolve()
-
-        deleted_ids = []
-        missing_ids = []
-
-        for image_id in dict.fromkeys(image_ids):
-            target = images_by_id.get(image_id)
-            if not target:
-                missing_ids.append(image_id)
-                continue
-            image_path = Path(target["path"])
-            resolved_path = image_path.resolve()
-            if resolved_path.is_relative_to(dataset_dir) and resolved_path.is_file():
-                try:
-                    resolved_path.unlink()
-                except OSError:
-                    logger.warning("Unable to delete image file: %s", resolved_path)
-            self._cleanup_thumbnail_cache(project_id, image_id)
-            deleted_ids.append(image_id)
+        requested_ids = list(dict.fromkeys(image_ids))
+        deleted_ids = [image_id for image_id in requested_ids if image_id in images_by_id]
+        missing_ids = [image_id for image_id in requested_ids if image_id not in images_by_id]
+        cleanup_deferred = False
+        cleanup_failed_ids = []
 
         if deleted_ids:
             deleted_set = set(deleted_ids)
-            dataset["images"] = [img for img in images if img["id"] not in deleted_set]
+            remaining = [image for image in images if image["id"] not in deleted_set]
+            dataset_dir = paths.get_project_dataset_dir(project_id).resolve()
+            kept_paths = {Path(image["path"]).resolve() for image in remaining}
+            cleanup = {
+                image_id: Path(images_by_id[image_id]["path"]).resolve() for image_id in deleted_ids
+            }
+            dataset["images"] = remaining
             dataset["updated_at"] = _now()
-            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+            manifest_path = paths.get_dataset_manifest_path(project_id)
+            try:
+                # Never remove bytes that still belong to an uncommitted manifest.
+                manifests.save_manifest(manifest_path, dataset, "dataset")
+            except Exception:
+                # SQLite may have committed before the filesystem marker failed.
+                # Confirm the durable result; prefer leaving bytes on disk to
+                # deleting them when the outcome of persistence is ambiguous.
+                try:
+                    saved = manifests.load_manifest(manifest_path)
+                except Exception:
+                    logger.warning("Could not verify dataset deletion after a save error", exc_info=True)
+                    raise
+                if any(image["id"] in deleted_set for image in saved.get("images", [])):
+                    raise
+                cleanup_deferred = True
+                logger.warning("Dataset deletion committed; file cleanup was skipped after a save error", exc_info=True)
+
+            if not cleanup_deferred:
+                failed_paths = set()
+                for image_path in set(cleanup.values()):
+                    if image_path in kept_paths or not image_path.is_relative_to(dataset_dir):
+                        continue
+                    try:
+                        if image_path.is_file():
+                            image_path.unlink(missing_ok=True)
+                    except OSError:
+                        failed_paths.add(image_path)
+                        logger.warning("Unable to delete image file: %s", image_path, exc_info=True)
+                cleanup_failed_ids = [image_id for image_id, path in cleanup.items() if path in failed_paths]
+                for image_id in deleted_ids:
+                    try:
+                        self._cleanup_thumbnail_cache(project_id, image_id)
+                    except OSError:
+                        logger.warning("Unable to clean thumbnail for deleted image %s", image_id, exc_info=True)
 
         return {
             "deleted": len(deleted_ids),
             "missing": len(missing_ids),
             "deleted_ids": deleted_ids,
-            "missing_ids": missing_ids
+            "missing_ids": missing_ids,
+            "cleanup_deferred": cleanup_deferred,
+            "cleanup_failed_ids": cleanup_failed_ids,
         }
 
     async def validate_current_dataset(self, project_id: str):
