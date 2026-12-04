@@ -33,6 +33,15 @@ class DatasetClassInput(BaseModel):
 class UpdateClassesRequest(BaseModel):
     classes: List[DatasetClassInput]
 
+class ExistingClassReference(BaseModel):
+    id: int
+    name: str
+
+class ReplaceWithModelClassesRequest(BaseModel):
+    engine: Literal["yolo", "football"]
+    model_size: str
+    expected_classes: List[ExistingClassReference]
+
 class UpdateLabelsRequest(BaseModel):
     labels: List[int]
 
@@ -124,6 +133,8 @@ class DetectionAutoLabelApplyRequest(BaseModel):
     # When set, only this box of the image's suggestion is accepted
     # (used when the user clicks a single dashed box on the canvas).
     box_index: Optional[int] = None
+    override_class_id: Optional[int] = None
+    expected_suggestion_updated_at: Optional[str] = None
 
 
 class CreateClassificationDatasetVersionRequest(BaseModel):
@@ -217,6 +228,22 @@ async def update_dataset_classes(project_id: str, request: UpdateClassesRequest)
     try:
         payload = [cls.dict(exclude_none=True) for cls in request.classes]
         return dataset_service.update_classes(project_id, payload)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@router.post("/projects/{project_id}/dataset/classes/use-model")
+async def use_detection_model_classes(project_id: str, request: ReplaceWithModelClassesRequest):
+    try:
+        model = next((
+            entry for entry in dataset_autolabel_detection_service.list_models()
+            if entry["engine"] == request.engine and entry["id"] == request.model_size
+        ), None)
+        if not model or not model.get("classes"):
+            raise ValueError("This model does not have a verified class list.")
+        return dataset_service.replace_detection_model_classes(
+            project_id, model["classes"],
+            [{"id": cls.id, "name": cls.name} for cls in request.expected_classes],
+        )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -462,6 +489,8 @@ async def apply_autolabel_detection(project_id: str, request: DetectionAutoLabel
             image_ids=request.image_ids,
             action=request.action,
             box_index=request.box_index,
+            override_class_id=request.override_class_id,
+            expected_suggestion_updated_at=request.expected_suggestion_updated_at,
             engine=request.engine,
         )
     except Exception as e:

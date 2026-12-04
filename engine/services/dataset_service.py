@@ -342,7 +342,7 @@ class DatasetService:
     def update_classes(self, project_id: str, classes: List[Dict[str, Any]]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
         existing = {c["name"]: c for c in dataset.get("classes", [])}
-        next_id = max([c["id"] for c in dataset.get("classes", [])] + [-1]) + 1
+        next_id = self._next_dataset_class_id(dataset)
 
         normalized = []
         for idx, item in enumerate(classes):
@@ -360,6 +360,91 @@ class DatasetService:
             normalized.append({"id": class_id, "name": name, "color": color})
 
         dataset["classes"] = normalized
+        dataset["next_class_id"] = max([next_id, *(cls["id"] + 1 for cls in normalized)])
+        dataset["updated_at"] = _now()
+        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        return dataset
+
+    @staticmethod
+    def _next_dataset_class_id(dataset: Dict[str, Any]) -> int:
+        return max([
+            dataset.get("next_class_id", 0),
+            *(cls["id"] + 1 for cls in dataset.get("classes", [])),
+        ])
+
+    def replace_detection_model_classes(
+        self, project_id: str, model_names: List[str], expected_classes: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Replace the list, never reinterpreting or rewriting saved annotations."""
+        dataset = self._load_or_create_dataset(project_id)
+        if dataset.get("task") != "detection":
+            raise ValueError("Model classes can only replace classes in a detection dataset.")
+
+        current = dataset.get("classes", [])
+        snapshot = [{"id": cls["id"], "name": cls["name"]} for cls in current]
+        if snapshot != expected_classes:
+            raise ValueError("Dataset classes changed while you were reviewing them. Reload and try again.")
+
+        native_names = [name.strip() for name in model_names]
+        native_keys = {name.lower() for name in native_names}
+        if not native_names or "" in native_keys or len(native_keys) != len(native_names):
+            raise ValueError("This model does not have a verified, unambiguous class list.")
+
+        used = set()
+        for image in dataset.get("images", []):
+            used.update(image.get("labels") or [])
+            used.update(box["class_id"] for box in (image.get("boxes") or []))
+
+        by_id = {cls["id"]: cls for cls in current}
+        if len(by_id) != len(current):
+            raise ValueError("Dataset classes contain duplicate IDs. Fix them before replacing the class list.")
+        used_groups: Dict[str, List[int]] = {}
+        incompatible = []
+        for class_id in used:
+            if class_id not in by_id:
+                incompatible.append(f"unknown class ID {class_id}")
+                continue
+            cls = by_id[class_id]
+            key = cls["name"].strip().lower()
+            if key not in native_keys:
+                incompatible.append(cls["name"])
+            else:
+                used_groups.setdefault(key, []).append(class_id)
+        for key, ids in used_groups.items():
+            if len(ids) > 1:
+                incompatible.append(f"{key} (multiple IDs)")
+        if incompatible:
+            names = ", ".join(sorted(set(incompatible), key=str.lower))
+            raise ValueError(
+                f"Cannot replace classes: saved annotations use {names}. "
+                "Keep the existing classes, or reclassify those annotations before replacing the list."
+            )
+
+        by_name: Dict[str, Dict[str, Any]] = {}
+        for cls in current:
+            by_name.setdefault(cls["name"].strip().lower(), cls)
+        for key, ids in used_groups.items():
+            by_name[key] = by_id[ids[0]]
+
+        next_id = self._next_dataset_class_id(dataset)
+        replacement = []
+        for index, name in enumerate(native_names):
+            existing = by_name.get(name.lower())
+            if existing is not None:
+                class_id = existing["id"]
+            else:
+                class_id = next_id
+                next_id += 1
+            replacement.append({
+                "id": class_id,
+                "name": name,
+                "color": (existing or {}).get("color") or _assign_color(index),
+            })
+
+        if replacement == current:
+            return dataset
+        dataset["classes"] = replacement
+        dataset["next_class_id"] = next_id
         dataset["updated_at"] = _now()
         manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
         return dataset
@@ -676,14 +761,14 @@ class DatasetService:
         deleted_ids = []
         missing_ids = []
 
-        for image_id in image_ids:
+        for image_id in dict.fromkeys(image_ids):
             target = images_by_id.get(image_id)
             if not target:
                 missing_ids.append(image_id)
                 continue
             image_path = Path(target["path"])
             resolved_path = image_path.resolve()
-            if str(resolved_path).startswith(str(dataset_dir)) and resolved_path.exists():
+            if resolved_path.is_relative_to(dataset_dir) and resolved_path.is_file():
                 try:
                     resolved_path.unlink()
                 except OSError:
@@ -692,7 +777,8 @@ class DatasetService:
             deleted_ids.append(image_id)
 
         if deleted_ids:
-            dataset["images"] = [img for img in images if img["id"] not in set(deleted_ids)]
+            deleted_set = set(deleted_ids)
+            dataset["images"] = [img for img in images if img["id"] not in deleted_set]
             dataset["updated_at"] = _now()
             manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
 

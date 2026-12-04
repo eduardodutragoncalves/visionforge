@@ -240,6 +240,7 @@ class DatasetAutoLabelDetectionService:
                 "description": str(info["description"]),
                 "downloaded": model_path.exists(),
                 "loaded": size_id in self._loaded_models,
+                "classes": list(COCO_NAMES),
             })
         football_path = self._football_model_path()
         models.append({
@@ -944,7 +945,16 @@ class DatasetAutoLabelDetectionService:
                 # suggested boxes left (e.g. after accepting a single box).
                 if only_unlabeled and image.get("detection_done"):
                     continue
-                filtered[str(image_id)] = item
+                # Model predictions remain valid; the dataset taxonomy may have
+                # changed since inference, so do not expose cached class IDs.
+                boxes = self._map_to_dataset_classes(
+                    item.get("boxes") or [], dataset.get("classes") or []
+                )
+                filtered[str(image_id)] = {
+                    **item,
+                    "boxes": boxes,
+                    "unmapped_boxes": sum(not box["has_dataset_class"] for box in boxes),
+                }
             return filtered
 
     async def apply_detection_suggestions(
@@ -955,6 +965,8 @@ class DatasetAutoLabelDetectionService:
         action: str,
         box_index: Optional[int] = None,
         engine: str = "yolo",
+        override_class_id: Optional[int] = None,
+        expected_suggestion_updated_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         valid_actions = {"accept", "reject", "clear"}
         if action not in valid_actions:
@@ -980,6 +992,11 @@ class DatasetAutoLabelDetectionService:
                 seen.add(normalized)
                 target_ids.append(normalized)
 
+            if override_class_id is not None and (
+                action != "accept" or box_index is None or len(target_ids) != 1
+            ):
+                raise ValueError("Class override requires accepting one suggested box")
+
             changed = 0
             missing = 0
             boxes_accepted = 0
@@ -987,6 +1004,11 @@ class DatasetAutoLabelDetectionService:
 
             if action == "accept":
                 dataset = dataset_service.get_dataset(project_id)
+                if override_class_id is not None and not any(
+                    entry.get("id") == override_class_id
+                    for entry in (dataset.get("classes") or [])
+                ):
+                    raise ValueError("That class no longer exists in this dataset")
                 images_by_id = {
                     str(image.get("id") or ""): image
                     for image in (dataset.get("images") or [])
@@ -1001,8 +1023,15 @@ class DatasetAutoLabelDetectionService:
                     if not image:
                         missing += 1
                         continue
-                    all_boxes = list(item.get("boxes") or [])
+                    all_boxes = self._map_to_dataset_classes(
+                        list(item.get("boxes") or []), dataset.get("classes") or []
+                    )
                     if box_index is not None:
+                        if item.get("status") != "pending" or (
+                            expected_suggestion_updated_at is not None
+                            and item.get("updated_at") != expected_suggestion_updated_at
+                        ):
+                            raise ValueError("Suggestions changed. Refresh and choose the box again.")
                         # Accept a single suggested box (clicked on the canvas).
                         if box_index < 0 or box_index >= len(all_boxes):
                             missing += 1
@@ -1015,14 +1044,14 @@ class DatasetAutoLabelDetectionService:
                     # invalid class_id.
                     new_boxes = [
                         {
-                            "class_id": int(box["dataset_class_id"]),
+                            "class_id": override_class_id if override_class_id is not None else int(box["dataset_class_id"]),
                             "x": float(box["x"]),
                             "y": float(box["y"]),
                             "w": float(box["w"]),
                             "h": float(box["h"]),
                         }
                         for box in candidate_boxes
-                        if box.get("dataset_class_id") is not None
+                        if override_class_id is not None or box.get("dataset_class_id") is not None
                     ]
                     boxes_skipped_unmapped += len(candidate_boxes) - len(new_boxes)
                     if not new_boxes:
