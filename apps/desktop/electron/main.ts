@@ -5,6 +5,8 @@ import http from 'node:http'
 import fs from 'node:fs'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 
+app.setName('VisionForge')
+
 if (release().startsWith('6.1')) {
     app.disableHardwareAcceleration()
 }
@@ -20,7 +22,6 @@ process.env.DIST_ELECTRON = DIST_ELECTRON
 process.env.DIST = DIST
 process.env.PUBLIC = PUBLIC
 
-const VITE_DEV_SERVER_URL = process.env['VITE_DEV_SERVER_URL']
 const DEFAULT_DEV_SERVER_URL = 'http://127.0.0.1:5173/'
 const isDev = !app.isPackaged
 
@@ -222,6 +223,7 @@ async function handleReadTextFile(targetPath: string) {
 function createWindow() {
     win = new BrowserWindow({
         icon: path.join(PUBLIC, 'branding', 'ai-brain-icon-256.png'),
+        title: 'VisionForge',
         width: 1200,
         height: 800,
         frame: false,
@@ -259,6 +261,7 @@ function createWindow() {
     win.once('ready-to-show', () => {
         win?.maximize()
         win?.show()
+        console.log('[VisionForge] Desktop window opened.')
         if (process.env.VITE_OPEN_DEVTOOLS === '1') {
             win?.webContents.openDevTools({ mode: 'detach' })
         }
@@ -271,9 +274,10 @@ function createWindow() {
     win.on('maximize', notifyMaximize)
     win.on('unmaximize', notifyMaximize)
 
-    const devServerUrl = VITE_DEV_SERVER_URL || (isDev ? DEFAULT_DEV_SERVER_URL : '')
-    if (devServerUrl) {
-        win.loadURL(devServerUrl).catch((err) => {
+    if (isDev) {
+        // The Vite plugin can advertise localhost even when it only binds IPv4.
+        // Keep the renderer on the exact interface used by this project's Vite.
+        win.loadURL(DEFAULT_DEV_SERVER_URL).catch((err) => {
             console.error('[renderer] failed to load dev server', err)
         })
     } else {

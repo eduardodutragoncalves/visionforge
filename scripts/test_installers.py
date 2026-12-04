@@ -33,6 +33,25 @@ class PlatformTests(unittest.TestCase):
             ensure_node.assert_not_called()
             ensure_python.assert_not_called()
 
+    def test_scopes_trust_and_electron_to_the_project(self):
+        inherited = {
+            "NODE_OPTIONS": "--require /unrelated/hook.js",
+            "NODE_TLS_REJECT_UNAUTHORIZED": "0",
+            "NPM_CONFIG_STRICT_SSL": "false",
+            "ELECTRON_OVERRIDE_DIST_PATH": "/unrelated/app",
+            "ELECTRON_SKIP_BINARY_DOWNLOAD": "1",
+            "ELECTRON_RUN_AS_NODE": "1",
+            "VITE_DEV_SERVER_URL": "http://localhost:8888",
+            "NODE_EXTRA_CA_CERTS": "/approved/company.pem",
+        }
+        env = install.installer_env(inherited)
+        for key in set(inherited) - {"NODE_EXTRA_CA_CERTS"}:
+            self.assertNotIn(key, env)
+        self.assertEqual(env["NODE_USE_SYSTEM_CA"], "1")
+        self.assertEqual(env["npm_config_strict_ssl"], "true")
+        self.assertEqual(env["NODE_EXTRA_CA_CERTS"], inherited["NODE_EXTRA_CA_CERTS"])
+        self.assertEqual(inherited["NODE_TLS_REJECT_UNAUTHORIZED"], "0")
+
     def test_node_archive_path(self):
         root = Path("/staging")
         self.assertEqual(install.safe_member("node-v24/bin/node", root, "node-v24"), root / "node-v24/bin/node")

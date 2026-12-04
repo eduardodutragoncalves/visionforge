@@ -172,6 +172,34 @@ def ensure_python(windows, env, cpu):
     return exe
 
 
+def installer_env(source):
+    env = source.copy()
+    for key in tuple(env):
+        if key.upper() in {"PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE", "VIRTUAL_ENV",
+                          "NODE_PATH", "NODE_OPTIONS", "NODE_USE_SYSTEM_CA", "NODE_TLS_REJECT_UNAUTHORIZED",
+                          "NPM_CONFIG_GLOBAL", "NPM_CONFIG_PREFIX", "NPM_CONFIG_STRICT_SSL",
+                          "ELECTRON_OVERRIDE_DIST_PATH", "ELECTRON_SKIP_BINARY_DOWNLOAD",
+                          "ELECTRON_RUN_AS_NODE", "VITE_DEV_SERVER_URL"}:
+            env.pop(key)
+    env["PYTHONNOUSERSITE"] = "1"
+    env["npm_config_cache"] = str(STATE / "npm-cache")
+    env["electron_config_cache"] = str(STATE / "electron-cache")
+    # Node 24.11 reads the OS trust store in addition to the bundled roots.
+    # Leave an explicitly provided NODE_EXTRA_CA_CERTS bundle available.
+    env["NODE_USE_SYSTEM_CA"] = "1"
+    env["npm_config_strict_ssl"] = "true"
+    return env
+
+
+def electron_ready(node, env):
+    result = subprocess.run(
+        [str(node), "-e", "const fs=require('node:fs');"
+         "process.exit(fs.statSync(require('electron')).isFile() ? 0 : 1)"],
+        cwd=ROOT / "apps/desktop", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -189,14 +217,7 @@ def main(argv=None):
         print("Configuration check only: no package changes, downloads or app launch.")
         return 0
     STATE.mkdir(exist_ok=True)
-    env = os.environ.copy()
-    for key in tuple(env):
-        if key.upper() in {"PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE", "VIRTUAL_ENV",
-                          "NODE_PATH", "NODE_OPTIONS", "NPM_CONFIG_GLOBAL", "NPM_CONFIG_PREFIX"}:
-            env.pop(key)
-    env["PYTHONNOUSERSITE"] = "1"
-    env["npm_config_cache"] = str(STATE / "npm-cache")
-    env["electron_config_cache"] = str(STATE / "electron-cache")
+    env = installer_env(os.environ)
     node, npm = ensure_node(tag, filename, checksum, windows)
     actual = run(node, "--version", env=env, capture=True).strip()
     if actual != f"v{NODE_VERSION}":
@@ -207,14 +228,27 @@ def main(argv=None):
     inputs = [ROOT / p for p in ("package.json", "package-lock.json", "apps/desktop/package.json")]
     inputs += sorted(ROOT.glob("shared/*/package.json"))
     key = fingerprint(inputs, f"{tag}|{run(node, npm, '--version', env=env, capture=True).strip()}")
-    if not same_marker(marker, key):
+    if not same_marker(marker, key) or not electron_ready(node, env):
         print("Installing JavaScript dependencies into the project (npm ci)...", flush=True)
-        run(node, npm, "ci", "--include=dev", "--no-global", "--cache", STATE / "npm-cache", env=env)
+        try:
+            run(node, npm, "ci", "--include=dev", "--no-global", "--ignore-scripts=false",
+                "--cache", STATE / "npm-cache", env=env)
+        except subprocess.CalledProcessError:
+            print("If the Electron download reports an untrusted certificate, check your network "
+                  "and OS trust store, or supply a trusted PEM via NODE_EXTRA_CA_CERTS. "
+                  "Do not disable TLS verification.", file=sys.stderr)
+            raise
+        if not electron_ready(node, env):
+            raise RuntimeError("npm finished but the project-local Electron executable is missing.")
         marker.write_text(key + "\n", encoding="utf-8")
     if not args.setup_only:
         env["VISIONFORGE_PYTHON"] = str(exe)
         env["VISIONFORGE_ENGINE_CWD"] = str(ROOT)
         env["VISIONFORGE_EXTERNAL_ENGINE"] = "1"
+        if system == "Linux" and os.geteuid() == 0:
+            print("Use a regular user in a graphical session to start VisionForge; "
+                  "--setup-only installs without opening a window.", file=sys.stderr)
+        print("Starting the VisionForge desktop window...", flush=True)
         run(node, npm, "run", "dev", env=env)
     return 0
 
