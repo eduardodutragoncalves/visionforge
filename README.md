@@ -78,25 +78,102 @@ Note: thumbnails are used only for interface performance. Training always uses o
 - Optional: Conda
 - Optional: Docker
 
-### Install
+## Instalação por sistema operacional
+
+Antes de instalar, você precisa de duas coisas em qualquer sistema: **Node.js 18 ou superior** e **Python 3.10 ou superior**. Depois disso, o passo a passo muda um pouco em cada sistema. Abra o terminal na pasta do projeto e siga só a parte do seu sistema.
+
+### Windows (PowerShell)
+
+1. Instale o Node.js pelo site [nodejs.org](https://nodejs.org). Na instalação, deixe marcada a opção de adicionar ao PATH.
+2. Instale o Python pelo site [python.org](https://python.org). Na instalação, deixe marcada a opção "Add Python to PATH".
+3. Confira se os dois foram instalados:
+   ```powershell
+   node -v
+   npm -v
+   python --version
+   ```
+4. Instale as dependências e crie o ambiente do engine:
+   ```powershell
+   npm install
+   py -m venv engine\venv
+   engine\venv\Scripts\activate
+   pip install -r engine\requirements.txt
+   ```
+   Se o comando `py` não funcionar, use `python` no lugar.
+5. Para rodar:
+   ```powershell
+   npm run dev
+   ```
+
+### macOS (Terminal)
+
+1. Instale o Node.js e o Python. O jeito mais simples é pelo Homebrew:
+   ```bash
+   brew install node python@3.11
+   ```
+   Sem Homebrew, baixe os dois nos sites [nodejs.org](https://nodejs.org) e [python.org](https://python.org).
+2. Confira se os dois foram instalados:
+   ```bash
+   node -v
+   npm -v
+   python3 --version
+   ```
+3. Instale as dependências e crie o ambiente do engine:
+   ```bash
+   npm install
+   python3 -m venv engine/venv
+   source engine/venv/bin/activate
+   pip install -r engine/requirements.txt
+   ```
+4. Para rodar:
+   ```bash
+   npm run dev
+   ```
+
+### Linux — Ubuntu / Debian (Terminal)
+
+1. Instale o Node.js, o npm e o Python:
+   ```bash
+   sudo apt update
+   sudo apt install -y nodejs npm python3 python3-venv python3-pip
+   ```
+2. Confira as versões. O Node.js precisa ser 18 ou superior:
+   ```bash
+   node -v
+   npm -v
+   python3 --version
+   ```
+   Se o `node -v` mostrar uma versão abaixo de 18, instale uma versão mais nova pelo [NodeSource](https://github.com/nodesource/distributions) ou pelo [nvm](https://github.com/nvm-sh/nvm).
+3. Instale as dependências e crie o ambiente do engine:
+   ```bash
+   npm install
+   python3 -m venv engine/venv
+   source engine/venv/bin/activate
+   pip install -r engine/requirements.txt
+   ```
+4. Para rodar:
+   ```bash
+   npm run dev
+   ```
+
+### Depois de instalar (todos os sistemas)
+
+O comando `npm run dev` inicia tudo junto:
+
+- Engine API em `http://127.0.0.1:8000`
+- Desktop (Vite/Electron)
+
+### Health Check
 
 ```bash
-npm install
-python -m venv engine/venv
-source engine/venv/bin/activate  # Windows: engine\\venv\\Scripts\\activate
-pip install -r engine/requirements.txt
+curl http://127.0.0.1:8000/health
 ```
 
-### Run (Desktop + Engine)
+Expected:
 
-```bash
-npm run dev
+```json
+{"status":"ok"}
 ```
-
-This starts:
-
-- Engine API on `http://127.0.0.1:8000`
-- Desktop renderer (Vite/Electron)
 
 ### Database Bootstrap (SQLite)
 
@@ -111,18 +188,6 @@ Manual migration command:
 
 ```bash
 python -m engine.db.migrator
-```
-
-### Health Check
-
-```bash
-curl http://127.0.0.1:8000/health
-```
-
-Expected:
-
-```json
-{"status":"ok"}
 ```
 
 ## Repository Structure
