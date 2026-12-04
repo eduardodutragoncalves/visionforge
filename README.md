@@ -82,6 +82,16 @@ Note: thumbnails are used only for interface performance. Training always uses o
 
 > You don't need to know what GitHub, npm, or Python are to install this. Just follow the steps below, one by one, in order. If you get stuck on a step, go back one step and check you did everything as written.
 
+### Automatic install (recommended)
+
+You don't need to type any commands. Run the installer for your system — it checks Node.js and Python, installs what is missing, sets up VisionForge, and starts it. If you run it again later, it skips everything that is already installed and just starts VisionForge.
+
+- **Windows:** double-click `install-windows.bat`.
+- **macOS:** open the Terminal in the project folder and run `./install-macos.sh` (if macOS refuses to run it, run `chmod +x install-macos.sh` first).
+- **Linux (Ubuntu / Debian / Fedora / Arch):** open the Terminal in the project folder and run `./install-linux.sh`.
+
+The first run may ask for your password to install Node.js or Python. If you prefer to do it by hand, follow the manual steps below.
+
 ### First, understand the 3 things you will do
 
 1. **Download VisionForge** — just download a folder with the program files.

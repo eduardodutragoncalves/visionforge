@@ -114,12 +114,19 @@ interface AutoLabelSuggestion {
 
 interface DetectionAutoLabelModelOption {
     id: string;
+    engine?: string;
     label: string;
     file: string;
     download_size_mb: number;
     description?: string;
     downloaded: boolean;
     loaded: boolean;
+    classes?: string[];
+    source?: string;
+    license?: string;
+    note?: string;
+    download_url?: string;
+    requires_user_file?: boolean;
 }
 
 interface DetectionAutoLabelBox {
@@ -377,6 +384,9 @@ export const ProjectDataset = () => {
     });
     const [detectionModels, setDetectionModels] = useState<DetectionAutoLabelModelOption[]>([]);
     const [detectionModelSize, setDetectionModelSize] = useState('nano');
+    const [detectionEngine, setDetectionEngine] = useState<'yolo' | 'football'>('yolo');
+    const [footballModel, setFootballModel] = useState<DetectionAutoLabelModelOption | null>(null);
+    const [detectionAddingFootballClasses, setDetectionAddingFootballClasses] = useState(false);
     const [detectionDevice, setDetectionDevice] = useState('');
     const [detectionSuggestionsByImage, setDetectionSuggestionsByImage] = useState<Record<string, DetectionAutoLabelSuggestion>>({});
     const [detectionLoadingModels, setDetectionLoadingModels] = useState(false);
@@ -650,6 +660,15 @@ export const ProjectDataset = () => {
             label: `${model.label} · ${model.download_size_mb} MB${model.downloaded ? ' · downloaded' : ''}`
         })),
         [detectionModels]
+    );
+    // Manifest key for the current engine: the YOLO size, or "football".
+    const detectionModelKey = useMemo(
+        () => (detectionEngine === 'football' ? 'football' : detectionModelSize),
+        [detectionEngine, detectionModelSize]
+    );
+    const footballClasses = useMemo(
+        () => footballModel?.classes ?? ['ball', 'goalkeeper', 'player', 'referee'],
+        [footballModel]
     );
     const selectedDetectionSuggestion = useMemo(
         () => (selectedImage ? detectionSuggestionsByImage[selectedImage.id] : undefined),
@@ -1387,11 +1406,13 @@ export const ProjectDataset = () => {
             }
             const payload = await res.json();
             const models: DetectionAutoLabelModelOption[] = Array.isArray(payload?.models) ? payload.models : [];
-            setDetectionModels(models);
+            setDetectionModels(models.filter((model) => (model.engine || 'yolo') === 'yolo'));
+            setFootballModel(models.find((model) => (model.engine || '') === 'football') || null);
             setDetectionDevice(typeof payload?.device?.device === 'string' ? payload.device.device : '');
             setDetectionModelSize((current) => {
-                if (current && models.some((model) => model.id === current)) return current;
-                return models[0]?.id || 'nano';
+                const yoloModels = models.filter((model) => (model.engine || 'yolo') === 'yolo');
+                if (current && yoloModels.some((model) => model.id === current)) return current;
+                return yoloModels[0]?.id || 'nano';
             });
             if (models.length === 0) {
                 setDetectionSuggestionsByImage({});
@@ -1405,8 +1426,31 @@ export const ProjectDataset = () => {
         }
     }, [projectId]);
 
-    const ensureDetectionModelDownloaded = useCallback(async (modelSize: string) => {
+    const ensureDetectionModelDownloaded = useCallback(async (modelSize: string, engine: 'yolo' | 'football' = detectionEngine) => {
         if (!projectId) return false;
+        if (engine === 'football') {
+            if (footballModel?.downloaded) return true;
+            setDetectionDownloading(true);
+            setDetectionError(null);
+            try {
+                const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/autolabel/detection/download`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ model_size: 'football', engine: 'football' })
+                });
+                if (!res.ok) {
+                    const text = await res.text();
+                    throw new Error(text || 'Failed to download football model');
+                }
+                await fetchDetectionModels();
+                return true;
+            } catch (error: any) {
+                setDetectionError(error?.message || 'Failed to download football model');
+                return false;
+            } finally {
+                setDetectionDownloading(false);
+            }
+        }
         const model = detectionModels.find((item) => item.id === modelSize);
         if (model?.downloaded) return true;
         setDetectionDownloading(true);
@@ -1415,7 +1459,7 @@ export const ProjectDataset = () => {
             const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/autolabel/detection/download`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ model_size: modelSize })
+                body: JSON.stringify({ model_size: modelSize, engine: 'yolo' })
             });
             if (!res.ok) {
                 const text = await res.text();
@@ -1429,18 +1473,28 @@ export const ProjectDataset = () => {
         } finally {
             setDetectionDownloading(false);
         }
-    }, [detectionModels, fetchDetectionModels, projectId]);
+    }, [detectionEngine, detectionModels, fetchDetectionModels, footballModel, projectId]);
 
     const handleDetectionModelChange = useCallback(async (modelSize: string) => {
         setDetectionModelSize(modelSize);
         setDetectionSuggestionsByImage({});
         setDetectionNotice(null);
-        await ensureDetectionModelDownloaded(modelSize);
+        await ensureDetectionModelDownloaded(modelSize, 'yolo');
     }, [ensureDetectionModelDownloaded]);
 
-    const fetchDetectionSuggestions = useCallback(async (modelSize?: string) => {
+    const handleDetectionEngineChange = useCallback(async (engine: 'yolo' | 'football') => {
+        setDetectionEngine(engine);
+        setDetectionSuggestionsByImage({});
+        setDetectionNotice(null);
+        setDetectionError(null);
+        if (engine === 'football' && !footballModel?.downloaded) {
+            setDetectionNotice('Football detector not downloaded yet — it downloads on first use (about 38.7 MB).');
+        }
+    }, [footballModel]);
+
+    const fetchDetectionSuggestions = useCallback(async (modelSize?: string, engine: 'yolo' | 'football' = detectionEngine) => {
         if (!projectId) return;
-        const resolvedSize = (modelSize || detectionModelSize || '').trim();
+        const resolvedSize = (modelSize || detectionModelKey || '').trim();
         if (!resolvedSize) {
             setDetectionSuggestionsByImage({});
             return;
@@ -1448,6 +1502,7 @@ export const ProjectDataset = () => {
         try {
             const qs = new URLSearchParams({
                 model_size: resolvedSize,
+                engine,
                 status: 'pending',
                 only_unlabeled: 'true'
             });
@@ -1467,10 +1522,10 @@ export const ProjectDataset = () => {
             setDetectionError(error?.message || 'Failed to load detection suggestions');
             setDetectionSuggestionsByImage({});
         }
-    }, [detectionModelSize, projectId]);
+    }, [detectionEngine, detectionModelKey, projectId]);
 
     const runDetectionAutoLabel = useCallback(async () => {
-        if (!projectId || !detectionModelSize) return;
+        if (!projectId || !detectionModelKey) return;
         const selectedUnlabeledIds = Array.from(selectedIds).filter((imageId) => {
             const image = images.find((item) => item.id === imageId);
             return Boolean(image) && (image?.boxes?.length || 0) === 0 && !image?.detection_done;
@@ -1482,7 +1537,7 @@ export const ProjectDataset = () => {
             setDetectionNotice('No images without boxes available for pre-annotation.');
             return;
         }
-        const downloaded = await ensureDetectionModelDownloaded(detectionModelSize);
+        const downloaded = await ensureDetectionModelDownloaded(detectionModelKey, detectionEngine);
         if (!downloaded) return;
         setDetectionRunning(true);
         setDetectionError(null);
@@ -1499,7 +1554,8 @@ export const ProjectDataset = () => {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    model_size: detectionModelSize,
+                    model_size: detectionModelKey,
+                    engine: detectionEngine,
                     image_ids: targetIds,
                     only_unlabeled: true,
                     min_confidence: Math.max(0, Math.min(1, detectionMinConfidence))
@@ -1517,7 +1573,7 @@ export const ProjectDataset = () => {
                     : '') +
                 `, ${payload?.errors ?? 0} error(s).`
             );
-            await fetchDetectionSuggestions(detectionModelSize);
+            await fetchDetectionSuggestions(detectionModelKey, detectionEngine);
         } catch (error: any) {
             setDetectionError(error?.message || 'Box suggestions failed');
             setDetectionProgress((prev) => ({
@@ -1528,10 +1584,10 @@ export const ProjectDataset = () => {
         } finally {
             setDetectionRunning(false);
         }
-    }, [detectionMinConfidence, detectionModelSize, ensureDetectionModelDownloaded, fetchDetectionSuggestions, images, projectId, selectedIds]);
+    }, [detectionEngine, detectionMinConfidence, detectionModelKey, ensureDetectionModelDownloaded, fetchDetectionSuggestions, images, projectId, selectedIds]);
 
     const handleApplyDetectionAction = useCallback(async (action: 'accept' | 'reject' | 'clear') => {
-        if (!projectId || !detectionModelSize) return;
+        if (!projectId || !detectionModelKey) return;
         if (selectedDetectionSuggestionIds.length === 0) {
             setDetectionNotice('Select images with suggestions before applying this action.');
             return;
@@ -1542,7 +1598,8 @@ export const ProjectDataset = () => {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    model_size: detectionModelSize,
+                    model_size: detectionModelKey,
+                    engine: detectionEngine,
                     image_ids: selectedDetectionSuggestionIds,
                     action
                 })
@@ -1555,7 +1612,7 @@ export const ProjectDataset = () => {
             if (action === 'accept') {
                 await fetchDataset();
             }
-            await fetchDetectionSuggestions(detectionModelSize);
+            await fetchDetectionSuggestions(detectionModelKey, detectionEngine);
             setSelectedIds((prev) => {
                 const next = new Set(prev);
                 selectedDetectionSuggestionIds.forEach((id) => next.delete(id));
@@ -1572,11 +1629,11 @@ export const ProjectDataset = () => {
         } catch (error: any) {
             setDetectionError(error?.message || 'Failed to apply detection action');
         }
-    }, [detectionModelSize, fetchDataset, fetchDetectionSuggestions, projectId, selectedDetectionSuggestionIds]);
+    }, [detectionEngine, detectionModelKey, fetchDataset, fetchDetectionSuggestions, projectId, selectedDetectionSuggestionIds]);
 
     const handleAcceptDetectionSuggestion = useCallback(async (imageId: string, modelSize?: string) => {
         if (!projectId) return false;
-        const resolvedSize = String(modelSize || detectionModelSize || '').trim();
+        const resolvedSize = String(modelSize || detectionModelKey || '').trim();
         if (!resolvedSize) return false;
         setDetectionError(null);
         try {
@@ -1585,6 +1642,7 @@ export const ProjectDataset = () => {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     model_size: resolvedSize,
+                    engine: detectionEngine,
                     image_ids: [imageId],
                     action: 'accept'
                 })
@@ -1595,7 +1653,7 @@ export const ProjectDataset = () => {
             }
             const payload = await res.json();
             await fetchDataset();
-            await fetchDetectionSuggestions(resolvedSize);
+            await fetchDetectionSuggestions(resolvedSize, detectionEngine);
             setSelectedIds((prev) => {
                 const next = new Set(prev);
                 next.delete(imageId);
@@ -1619,7 +1677,7 @@ export const ProjectDataset = () => {
             setDetectionError(error?.message || 'Failed to accept suggestion');
             return false;
         }
-    }, [detectionModelSize, fetchDataset, fetchDetectionSuggestions, projectId]);
+    }, [detectionEngine, detectionModelKey, fetchDataset, fetchDetectionSuggestions, projectId]);
 
     const handleAcceptSingleDetectionBox = useCallback(async (boxIndex: number) => {
         if (!projectId || !selectedImage) return false;
@@ -1631,7 +1689,8 @@ export const ProjectDataset = () => {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    model_size: detectionModelSize,
+                    model_size: detectionModelKey,
+                    engine: detectionEngine,
                     image_ids: [selectedImage.id],
                     action: 'accept',
                     box_index: boxIndex
@@ -1642,13 +1701,13 @@ export const ProjectDataset = () => {
                 throw new Error(text || 'Failed to accept suggested box');
             }
             await fetchDataset();
-            await fetchDetectionSuggestions(detectionModelSize);
+            await fetchDetectionSuggestions(detectionModelKey, detectionEngine);
             return true;
         } catch (error: any) {
             setDetectionError(error?.message || 'Failed to accept suggested box');
             return false;
         }
-    }, [detectionModelSize, detectionSuggestionsByImage, fetchDataset, fetchDetectionSuggestions, projectId, selectedImage]);
+    }, [detectionEngine, detectionModelKey, detectionSuggestionsByImage, fetchDataset, fetchDetectionSuggestions, projectId, selectedImage]);
 
     const ensureClassId = async (name: string) => {
         if (!projectId || !dataset) return null;
@@ -1671,6 +1730,25 @@ export const ProjectDataset = () => {
         );
         return created?.id ?? null;
     };
+
+    const handleAddFootballClasses = useCallback(async () => {
+        if (!projectId || detectionAddingFootballClasses) return;
+        setDetectionAddingFootballClasses(true);
+        setDetectionError(null);
+        try {
+            let ready = 0;
+            for (const name of ['ball', 'goalkeeper', 'player', 'referee']) {
+                const id = await ensureClassId(name);
+                if (id !== null) ready += 1;
+            }
+            await fetchDataset();
+            setDetectionNotice(`Football classes ready (${ready} of 4 present).`);
+        } catch (error: any) {
+            setDetectionError(error?.message || 'Failed to add football classes');
+        } finally {
+            setDetectionAddingFootballClasses(false);
+        }
+    }, [detectionAddingFootballClasses, ensureClassId, fetchDataset, projectId]);
 
     const runPreclassify = async () => {
         if (!projectId) return;
@@ -1897,12 +1975,12 @@ export const ProjectDataset = () => {
 
     useEffect(() => {
         if (dataset?.task !== 'detection') return;
-        if (!detectionModelSize) {
+        if (!detectionModelKey) {
             setDetectionSuggestionsByImage({});
             return;
         }
-        void fetchDetectionSuggestions(detectionModelSize);
-    }, [detectionModelSize, dataset?.task, fetchDetectionSuggestions]);
+        void fetchDetectionSuggestions(detectionModelKey, detectionEngine);
+    }, [detectionEngine, detectionModelKey, dataset?.task, fetchDetectionSuggestions]);
 
     useEffect(() => {
         if (dataset?.task !== 'classification') return;
@@ -4714,14 +4792,39 @@ export const ProjectDataset = () => {
                                 <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
                                     <div className="flex-1 grid gap-3 md:grid-cols-3">
                                         <Select
-                                            label="Pre-annotation model"
-                                            options={detectionModelOptions.length > 0
-                                                ? detectionModelOptions
-                                                : [{ value: '', label: detectionLoadingModels ? 'Loading models...' : 'No YOLO model available' }]}
-                                            value={detectionModelSize}
-                                            onChange={(e) => void handleDetectionModelChange(e.target.value)}
+                                            label="Pre-annotation engine"
+                                            options={[
+                                                { value: 'yolo', label: 'YOLO (COCO classes)' },
+                                                { value: 'football', label: 'Football detector' }
+                                            ]}
+                                            value={detectionEngine}
+                                            onChange={(e) => void handleDetectionEngineChange(e.target.value as 'yolo' | 'football')}
                                             disabled={detectionLoadingModels || detectionRunning}
                                         />
+                                        {detectionEngine === 'yolo' ? (
+                                            <Select
+                                                label="Pre-annotation model"
+                                                options={detectionModelOptions.length > 0
+                                                    ? detectionModelOptions
+                                                    : [{ value: '', label: detectionLoadingModels ? 'Loading models...' : 'No YOLO model available' }]}
+                                                value={detectionModelSize}
+                                                onChange={(e) => void handleDetectionModelChange(e.target.value)}
+                                                disabled={detectionLoadingModels || detectionRunning}
+                                            />
+                                        ) : (
+                                            <div>
+                                                <div className="text-[11px] uppercase tracking-[0.28em] text-secondary">Football model</div>
+                                                <div className="mt-1 text-sm text-bone">
+                                                    {footballModel
+                                                        ? `${footballModel.label} · ${footballModel.download_size_mb} MB${footballModel.downloaded ? ' · downloaded' : ' · not downloaded'}`
+                                                        : 'Football detector · 38.7 MB'}
+                                                </div>
+                                                <div className="text-[11px] text-secondary">
+                                                    {footballModel?.source || 'Hugging Face — cdqqqqqq/yolo-football-player-detection'}
+                                                    {footballModel?.license ? ` · License: ${footballModel.license}` : ''}
+                                                </div>
+                                            </div>
+                                        )}
                                         <Input
                                             label="Min confidence (0-1)"
                                             type="number"
@@ -4736,16 +4839,16 @@ export const ProjectDataset = () => {
                                             }}
                                             disabled={detectionRunning}
                                         />
-                                        <div className="flex items-center gap-2">
-                                            <Button
-                                                size="sm"
-                                                variant="secondary"
-                                                onClick={runDetectionAutoLabel}
-                                                disabled={!detectionModelSize || detectionRunning || detectionDownloading}
-                                            >
-                                                {detectionRunning ? 'Suggesting...' : detectionDownloading ? 'Downloading model...' : 'Suggest boxes'}
-                                            </Button>
-                                        </div>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        <Button
+                                            size="sm"
+                                            variant="secondary"
+                                            onClick={runDetectionAutoLabel}
+                                            disabled={!detectionModelKey || detectionRunning || detectionDownloading}
+                                        >
+                                            {detectionRunning ? 'Suggesting...' : detectionDownloading ? 'Downloading model...' : 'Suggest boxes'}
+                                        </Button>
                                     </div>
                                     <div className="text-[11px] uppercase tracking-[0.28em] text-secondary">
                                         Suggestions: {pendingDetectionSuggestionCount} · Selected: {selectedDetectionSuggestionCount}
@@ -4828,10 +4931,32 @@ export const ProjectDataset = () => {
                                 <div className="mt-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
                                     Tip: click a dashed box to keep it, then resize it with the handles like any other box.
                                 </div>
-                                <div className="mt-2 text-[11px] text-secondary">
-                                    YOLOv8 knows the 80 COCO classes (person, car, dog…). Objects outside COCO get no suggestion.
-                                    Suggested boxes are only saved after you accept them.
-                                </div>
+                                {detectionEngine === 'yolo' ? (
+                                    <div className="mt-2 text-[11px] text-secondary">
+                                        YOLOv8 knows the 80 COCO classes (person, car, dog…). Objects outside COCO get no suggestion.
+                                        Suggested boxes are only saved after you accept them.
+                                    </div>
+                                ) : (
+                                    <div className="mt-2 space-y-2">
+                                        <div className="text-[11px] text-secondary">
+                                            Football detector: ball, goalkeeper, player, referee. The model downloads on first use (about 38.7 MB, AGPL-3.0 — {footballModel?.source || 'Hugging Face — cdqqqqqq/yolo-football-player-detection'}).
+                                            Suggested boxes are only saved after you accept them.
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <Button
+                                                size="sm"
+                                                variant="ghost"
+                                                onClick={() => void handleAddFootballClasses()}
+                                                disabled={detectionAddingFootballClasses || detectionRunning}
+                                            >
+                                                {detectionAddingFootballClasses ? 'Adding classes...' : 'Add football classes'}
+                                            </Button>
+                                            <span className="text-[11px] text-secondary">
+                                                Classes: {footballClasses.join(', ')}
+                                            </span>
+                                        </div>
+                                    </div>
+                                )}
                             </div>
 
                             <div

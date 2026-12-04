@@ -104,6 +104,7 @@ class AutoLabelApplyRequest(BaseModel):
 
 class DetectionAutoLabelRunRequest(BaseModel):
     model_size: str = "nano"
+    engine: str = "yolo"
     image_ids: List[str] = Field(default_factory=list)
     only_unlabeled: bool = True
     min_confidence: float = 0.7
@@ -112,10 +113,12 @@ class DetectionAutoLabelRunRequest(BaseModel):
 
 class DetectionAutoLabelDownloadRequest(BaseModel):
     model_size: str = "nano"
+    engine: str = "yolo"
 
 
 class DetectionAutoLabelApplyRequest(BaseModel):
     model_size: str = "nano"
+    engine: str = "yolo"
     image_ids: List[str] = Field(default_factory=list)
     action: Literal["accept", "reject", "clear"] = "accept"
     # When set, only this box of the image's suggestion is accepted
@@ -389,11 +392,16 @@ async def list_autolabel_detection_models(project_id: str):
 
 @router.post("/projects/{project_id}/dataset/autolabel/detection/download")
 async def download_autolabel_detection_model(project_id: str, request: DetectionAutoLabelDownloadRequest):
-    """Download a YOLO model size on demand (triggered when the user picks it)."""
+    """Download a pre-annotation model on demand (triggered when the user picks it).
+
+    YOLO sizes come from the Ultralytics assets release; the football
+    detector downloads its .pt from Hugging Face (FOOTBALL_MODEL_URL).
+    """
     try:
         result = await asyncio.to_thread(
             dataset_autolabel_detection_service.ensure_model_downloaded,
             request.model_size,
+            request.engine,
         )
         return result
     except Exception as e:
@@ -410,6 +418,7 @@ async def run_autolabel_detection(project_id: str, request: DetectionAutoLabelRu
             only_unlabeled=request.only_unlabeled,
             min_confidence=request.min_confidence,
             iou=request.iou,
+            engine=request.engine,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -419,6 +428,7 @@ async def run_autolabel_detection(project_id: str, request: DetectionAutoLabelRu
 async def list_autolabel_detection_suggestions(
     project_id: str,
     model_size: str = "nano",
+    engine: str = "yolo",
     status: Optional[str] = "pending",
     only_unlabeled: bool = True
 ):
@@ -428,11 +438,12 @@ async def list_autolabel_detection_suggestions(
             model_size=model_size,
             status=status,
             only_unlabeled=only_unlabeled,
+            engine=engine,
         )
         return {
             "project_id": project_id,
             "model_size": model_size,
-            "engine": "yolo",
+            "engine": engine,
             "status": status,
             "only_unlabeled": only_unlabeled,
             "count": len(suggestions),
@@ -451,6 +462,7 @@ async def apply_autolabel_detection(project_id: str, request: DetectionAutoLabel
             image_ids=request.image_ids,
             action=request.action,
             box_index=request.box_index,
+            engine=request.engine,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))

@@ -19,7 +19,97 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     YOLO = None
 
+try:
+    import numpy as np
+except Exception:  # pragma: no cover - optional dependency
+    np = None
+
 logger = logging.getLogger("VisionForge.DatasetAutoLabelDetection")
+
+# ----------------------------------------------------------------------
+# Football detector
+# ----------------------------------------------------------------------
+# Default model: a public Ultralytics .pt fine-tune with the same 4
+# classes as the metricssync experiment (ball, goalkeeper, player,
+# referee). It is downloaded on demand from the internet, exactly like
+# the YOLO .pt weights, and cached in workspace/models/autolabel/.
+#
+#   Source: Hugging Face — cdqqqqqq/yolo-football-player-detection
+#   https://huggingface.co/cdqqqqqq/yolo-football-player-detection
+#   Base model: Ultralytics YOLO11m, fine-tuned on
+#   martinjolif/football-player-detection.
+#   License: AGPL-3.0 (stated on the model card and in its metadata,
+#   verified 2026-12-04). AGPL-3.0 applies to the weights: if you
+#   distribute VisionForge with this model, or offer it as a network
+#   service, the AGPL obligations apply — keep this note visible.
+#
+# To use your own model instead, change FOOTBALL_MODEL_URL below to the
+# public URL of your .pt file (e.g. your own Hugging Face repo) and
+# update FOOTBALL_MODEL_FILE / FOOTBALL_MODEL_BYTES / FOOTBALL_LICENSE
+# to match. The loader is the standard Ultralytics YOLO loader, so any
+# YOLO .pt with these 4 classes works.
+FOOTBALL_MODEL_KEY = "football"
+FOOTBALL_MODEL_URL = (
+    "https://huggingface.co/cdqqqqqq/yolo-football-player-detection"
+    "/resolve/main/yolo-football-player-detection.pt"
+)
+FOOTBALL_MODEL_SOURCE = "Hugging Face — cdqqqqqq/yolo-football-player-detection"
+FOOTBALL_MODEL_FILE = "yolo-football-player-detection.pt"
+# Size of that file (X-Linked-Size header on the resolve URL, verified
+# 2026-12-04; the 45,184,261 figure from the repo API is the whole
+# repo's storage, not the .pt). Used as an integrity check on download.
+FOOTBALL_MODEL_BYTES = 40_583_084
+FOOTBALL_MODEL_SIZE_MB = 38.7
+FOOTBALL_LICENSE = "AGPL-3.0"
+# Optional SHA-256 of the downloaded file, for integrity checking.
+# Left empty because the model page publishes no hash; set it if you
+# pin your own file and want the download verified.
+FOOTBALL_MODEL_SHA256: Optional[str] = None
+FOOTBALL_NAMES = ["ball", "goalkeeper", "player", "referee"]
+FOOTBALL_LICENSE_NOTE = (
+    "Football detector weights: AGPL-3.0 "
+    "(cdqqqqqq/yolo-football-player-detection, YOLO11m fine-tune). "
+    "See the model card on Hugging Face for the full license."
+)
+FOOTBALL_DOWNLOAD_ERROR_HINT = (
+    "Check the internet connection and that the model URL is still "
+    "available, or set FOOTBALL_MODEL_URL to your own model file."
+)
+
+# ----------------------------------------------------------------------
+# Football detector — own .onnx file (alternative, not used by the UI)
+# ----------------------------------------------------------------------
+# The metricssync experiment's own weights (football-detector-v1.onnx,
+# ~42.6 MB) live in the private Supabase bucket "detector-models", so
+# VisionForge cannot download them without credentials. If you publish
+# that file somewhere public (your own Hugging Face repo or a public
+# bucket), the engine "football-onnx" below can load it with
+# onnxruntime instead of the .pt above — same letterbox/NMS rules as
+# metricssync's localDetection.ts. It is intentionally NOT listed in
+# the UI: it is an API-only alternative for the owner's own weights.
+#
+# TODO (license/origin): the origin, training dataset and license of
+# the football-detector-v1.onnx weights are NOT documented in the
+# metricssync repo. Do NOT claim any license for these weights anywhere
+# in the code or UI. Before shipping or selling anything that relies on
+# them, confirm the license with whoever trained the model.
+FOOTBALL_ONNX_KEY = "football-onnx"
+FOOTBALL_ONNX_FILE = "football-detector-v1.onnx"
+# Exact size and first byte expected by metricssync's modelFile.ts
+# validation (ONNX files are protobuf and open with the ir_version
+# field, tag 0x08).
+FOOTBALL_ONNX_BYTES = 44_659_008
+FOOTBALL_ONNX_INPUT_SIZE = 640
+FOOTBALL_ONNX_LETTERBOX_PAD = 114
+# Lowest score kept when decoding, and NMS overlap (metricssync
+# MIN_DETECTION_SCORE / decodeDetections maxOverlap).
+FOOTBALL_ONNX_MIN_SCORE = 0.25
+FOOTBALL_ONNX_NMS_IOU = 0.45
+FOOTBALL_ONNX_MISSING_MESSAGE = (
+    "Football detector .onnx model is not installed — place "
+    "football-detector-v1.onnx in workspace/models/autolabel/ "
+    "(the file is user-supplied; it is never downloaded or committed)."
+)
 
 # Ultralytics asset release that hosts the YOLOv8 detection weights.
 # The file is downloaded on demand into the local model cache (workspace/models/autolabel),
@@ -102,9 +192,10 @@ class DatasetAutoLabelDetectionService:
     dataset_autolabel.json manifest (under "detection") and only become
     real annotations when the user accepts them.
 
-    The "engine" field is stored on every suggestion and is "yolo" today;
-    it exists so a future grounding engine (e.g. LocateAnything) can reuse
-    the same suggestion/apply flow.
+    The "engine" field is stored on every suggestion and is "yolo" for the
+    Ultralytics models and "football" for the metricssync football
+    detector (football-detector-v1.onnx, user-supplied). The manifest key
+    ("by_model") is the YOLO size for yolo and "football" for football.
     """
 
     def __init__(self):
@@ -142,6 +233,7 @@ class DatasetAutoLabelDetectionService:
             model_path = self._model_path(size_id)
             models.append({
                 "id": size_id,
+                "engine": "yolo",
                 "label": str(info["label"]),
                 "file": str(info["file"]),
                 "download_size_mb": float(info["download_size_mb"]),
@@ -149,14 +241,134 @@ class DatasetAutoLabelDetectionService:
                 "downloaded": model_path.exists(),
                 "loaded": size_id in self._loaded_models,
             })
+        football_path = self._football_model_path()
+        models.append({
+            "id": FOOTBALL_MODEL_KEY,
+            "engine": "football",
+            "label": "Football detector",
+            "file": FOOTBALL_MODEL_FILE,
+            "download_size_mb": FOOTBALL_MODEL_SIZE_MB,
+            "description": "Football detector (YOLO11m): ball, goalkeeper, player, referee.",
+            "downloaded": football_path.exists(),
+            "loaded": FOOTBALL_MODEL_KEY in self._loaded_models,
+            "classes": list(FOOTBALL_NAMES),
+            "source": FOOTBALL_MODEL_SOURCE,
+            "download_url": FOOTBALL_MODEL_URL,
+            "license": FOOTBALL_LICENSE,
+            "note": FOOTBALL_LICENSE_NOTE,
+            "requires_user_file": False,
+        })
         return models
 
-    def ensure_model_downloaded(self, model_size: str) -> Dict[str, Any]:
-        """Download the weight file for a size if it is not cached yet.
+    def _football_model_path(self) -> Path:
+        return self._models_dir() / FOOTBALL_MODEL_FILE
 
-        Called when the user picks a model size in the UI, so the download
-        happens at selection time, not in the middle of a run.
+    def _football_onnx_path(self) -> Path:
+        return self._models_dir() / FOOTBALL_ONNX_FILE
+
+    def _validate_football_onnx_file(self, model_path: Path) -> None:
+        """Mirror metricssync's modelFile.ts validation (exact size, first byte 0x08)."""
+        if not model_path.exists():
+            raise RuntimeError(FOOTBALL_ONNX_MISSING_MESSAGE)
+        try:
+            size = model_path.stat().st_size
+        except Exception as exc:
+            raise RuntimeError(f"Cannot read {FOOTBALL_ONNX_FILE}: {exc}") from exc
+        if size != FOOTBALL_ONNX_BYTES:
+            raise RuntimeError(
+                f"{FOOTBALL_ONNX_FILE} has unexpected size {size} bytes "
+                f"(expected {FOOTBALL_ONNX_BYTES}); it may not be the football detector file."
+            )
+        with open(model_path, "rb") as handle:
+            first_byte = handle.read(1)
+        if not first_byte or first_byte[0] != 0x08:
+            raise RuntimeError(
+                f"{FOOTBALL_ONNX_FILE} does not look like an ONNX file "
+                "(first byte is not 0x08); it may not be the football detector file."
+            )
+
+    def _download_file(self, url: str, target_path: Path, label: str) -> Dict[str, Any]:
+        """Download a file in chunks to a temp path, then rename into place.
+
+        Logs progress; raises a specific RuntimeError (never a bare
+        network exception) so the UI can show what went wrong.
         """
+        import hashlib
+
+        self._models_dir().mkdir(parents=True, exist_ok=True)
+        tmp_path = target_path.with_suffix(target_path.suffix + ".downloading")
+        logger.info("Downloading %s from %s", label, url)
+        downloaded = 0
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "VisionForge/0.1"})
+            with urllib.request.urlopen(request, timeout=120) as response, open(tmp_path, "wb") as handle:
+                total = response.headers.get("Content-Length")
+                total_bytes = int(total) if total else None
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    downloaded += len(chunk)
+                    if total_bytes:
+                        logger.info(
+                            "Downloading %s: %d/%d bytes (%.0f%%)",
+                            label, downloaded, total_bytes, downloaded / total_bytes * 100.0,
+                        )
+        except Exception as exc:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            message = f"Failed to download {label} from {url}: {exc}."
+            if label.startswith("football"):
+                message += " " + FOOTBALL_DOWNLOAD_ERROR_HINT
+            raise RuntimeError(message) from exc
+        if not tmp_path.exists() or tmp_path.stat().st_size == 0:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            raise RuntimeError(f"Downloaded {label} is empty ({url}). " + FOOTBALL_DOWNLOAD_ERROR_HINT)
+        if label.startswith("football") and tmp_path.stat().st_size != FOOTBALL_MODEL_BYTES:
+            tmp_path.unlink()
+            raise RuntimeError(
+                f"Downloaded {label} has unexpected size "
+                f"(expected {FOOTBALL_MODEL_BYTES} bytes for the pinned "
+                f"model version); the file on the server may have changed. "
+                "Update FOOTBALL_MODEL_BYTES / FOOTBALL_MODEL_URL if you "
+                "pinned a different version."
+            )
+        if FOOTBALL_MODEL_SHA256 and label.startswith("football"):
+            digest = hashlib.sha256(tmp_path.read_bytes()).hexdigest()
+            if digest != FOOTBALL_MODEL_SHA256:
+                tmp_path.unlink()
+                raise RuntimeError(
+                    f"Downloaded {label} failed the SHA-256 integrity check "
+                    f"(got {digest}, expected {FOOTBALL_MODEL_SHA256})."
+                )
+        tmp_path.rename(target_path)
+        return {"downloaded": True, "already_cached": False, "bytes": target_path.stat().st_size}
+
+    def ensure_model_downloaded(self, model_size: str, engine: str = "yolo") -> Dict[str, Any]:
+        """Download the weight file if it is not cached yet.
+
+        Called when the user picks a model in the UI, so the download
+        happens at selection time, not in the middle of a run.
+        The football detector downloads its .pt from FOOTBALL_MODEL_URL
+        (a public Hugging Face file); the YOLO sizes come from the
+        Ultralytics assets release.
+        """
+        if engine == "football":
+            model_path = self._football_model_path()
+            if model_path.exists():
+                return {"model_size": FOOTBALL_MODEL_KEY, "engine": "football", "downloaded": True, "already_cached": True}
+            lock = self._download_locks.setdefault(FOOTBALL_MODEL_KEY, threading.Lock())
+            with lock:
+                if model_path.exists():
+                    return {"model_size": FOOTBALL_MODEL_KEY, "engine": "football", "downloaded": True, "already_cached": True}
+                result = self._download_file(FOOTBALL_MODEL_URL, model_path, "football detector model")
+                result.update({"model_size": FOOTBALL_MODEL_KEY, "engine": "football"})
+                return result
+        if engine == "football-onnx":
+            self._validate_football_onnx_file(self._football_onnx_path())
+            return {"model_size": FOOTBALL_ONNX_KEY, "engine": "football-onnx", "downloaded": True, "already_cached": True}
         if model_size not in MODEL_SIZES:
             raise ValueError(f"Unknown model size: {model_size}")
         if YOLO is None:
@@ -187,17 +399,189 @@ class DatasetAutoLabelDetectionService:
             tmp_path.rename(model_path)
         return {"model_size": model_size, "downloaded": True, "already_cached": False}
 
-    def _load_model(self, model_size: str):
+    def _load_model(self, model_key: str, engine: str = "yolo"):
+        """Load a YOLO model by key ("nano".."xlarge", or "football").
+
+        The football detector reuses this exact loader: it is a plain
+        Ultralytics .pt, only the download URL and the class names differ.
+        """
         with self._model_lock:
-            model = self._loaded_models.get(model_size)
+            model = self._loaded_models.get(model_key)
             if model is not None:
                 return model
-            self.ensure_model_downloaded(model_size)
-            model_path = self._model_path(model_size)
-            logger.info("Loading YOLOv8 %s model from %s", model_size, model_path)
+            self.ensure_model_downloaded(model_key, engine=engine)
+            model_path = (
+                self._football_model_path()
+                if model_key == FOOTBALL_MODEL_KEY
+                else self._model_path(model_key)
+            )
+            logger.info("Loading YOLO model %s from %s", model_key, model_path)
             model = YOLO(str(model_path))
-            self._loaded_models[model_size] = model
+            self._loaded_models[model_key] = model
             return model
+
+    # ------------------------------------------------------------------
+    # Football detector — own .onnx file (API-only alternative)
+    # ------------------------------------------------------------------
+    def _load_football_onnx_model(self):
+        """Load football-detector-v1.onnx with onnxruntime (not the UI path)."""
+        try:
+            import onnxruntime as ort
+        except Exception as exc:
+            raise RuntimeError(
+                "onnxruntime is not installed in the engine environment "
+                "(needed only for the football .onnx alternative)."
+            ) from exc
+        with self._model_lock:
+            model = self._loaded_models.get(FOOTBALL_ONNX_KEY)
+            if model is not None:
+                return model
+            self._validate_football_onnx_file(self._football_onnx_path())
+            providers = ["CPUExecutionProvider"]
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            except Exception:
+                pass
+            session = ort.InferenceSession(str(self._football_onnx_path()), providers=providers)
+            self._loaded_models[FOOTBALL_ONNX_KEY] = session
+            return session
+
+    @staticmethod
+    def _letterbox_pil(image: "Image.Image", size: int, pad: int) -> tuple:
+        """Resize preserving aspect ratio, paste on a grey square canvas.
+
+        Mirrors metricssync's letterbox(): scale = size / max(w, h),
+        centred with floor((size - w) / 2) offsets.
+        Returns (canvas, scale, pad_x, pad_y).
+        """
+        width, height = image.size
+        scale = size / max(width, height, 1)
+        new_w = max(1, round(width * scale))
+        new_h = max(1, round(height * scale))
+        canvas = Image.new("RGB", (size, size), (pad, pad, pad))
+        canvas.paste(image.resize((new_w, new_h)), ((size - new_w) // 2, (size - new_h) // 2))
+        return canvas, scale, (size - new_w) // 2, (size - new_h) // 2
+
+    @staticmethod
+    def _decode_football_onnx_output(
+        output: Any,
+        frame_width: int,
+        frame_height: int,
+        scale: float,
+        pad_x: int,
+        pad_y: int,
+        min_score: float = FOOTBALL_ONNX_MIN_SCORE,
+        max_overlap: float = FOOTBALL_ONNX_NMS_IOU,
+    ) -> List[Dict[str, Any]]:
+        """Decode a [4+classes][anchors] ONNX output (metricssync decodeDetections).
+
+        Output layout: rows cx, cy, w, h, then one score row per class.
+        Accepts [1, 8, anchors] or [8, anchors] (or the transposed form).
+        Boxes are returned in pixels, in the source frame's coordinates.
+        """
+        if np is None:
+            raise RuntimeError("numpy is required for the football .onnx decoder.")
+        arr = np.asarray(output, dtype=np.float32)
+        if arr.ndim == 3:
+            arr = arr[0]
+        if arr.ndim != 2:
+            raise ValueError(f"Unexpected football .onnx output shape: {arr.shape}")
+        if arr.shape[0] == len(FOOTBALL_NAMES) + 4:
+            rows = arr
+        elif arr.shape[1] == len(FOOTBALL_NAMES) + 4:
+            rows = arr.T
+        else:
+            raise ValueError(f"Unexpected football .onnx output shape: {arr.shape}")
+        anchors = rows.shape[1]
+        found: List[Dict[str, Any]] = []
+        for i in range(anchors):
+            scores = rows[4:, i]
+            cls = int(np.argmax(scores))
+            score = float(scores[cls])
+            if score < min_score:
+                continue
+            w = float(rows[2, i]) / scale
+            h = float(rows[3, i]) / scale
+            left = (float(rows[0, i]) - pad_x) / scale - w / 2
+            top = (float(rows[1, i]) - pad_y) / scale - h / 2
+            x0 = max(0.0, left)
+            y0 = max(0.0, top)
+            x1 = min(float(frame_width), left + w)
+            y1 = min(float(frame_height), top + h)
+            if x1 - x0 < 1 or y1 - y0 < 1:
+                continue
+            found.append({
+                "box": [x0, y0, x1, y1],
+                "confidence": score,
+                "class_id": cls,
+                "class_name": FOOTBALL_NAMES[cls],
+            })
+        # NMS: best score first, suppress boxes overlapping it too much.
+        found.sort(key=lambda item: item["confidence"], reverse=True)
+        kept: List[Dict[str, Any]] = []
+        for candidate in found:
+            cx0, cy0, cx1, cy1 = candidate["box"]
+            suppressed = False
+            for other in kept:
+                ox0, oy0, ox1, oy1 = other["box"]
+                inter_w = min(cx1, ox1) - max(cx0, ox0)
+                inter_h = min(cy1, oy1) - max(cy0, oy0)
+                if inter_w <= 0 or inter_h <= 0:
+                    continue
+                inter = inter_w * inter_h
+                union = (cx1 - cx0) * (cy1 - cy0) + (ox1 - ox0) * (oy1 - oy0) - inter
+                if union > 0 and inter / union > max_overlap:
+                    suppressed = True
+                    break
+            if not suppressed:
+                kept.append(candidate)
+        return kept
+
+    def _predict_boxes_football_onnx(
+        self,
+        image_bytes: bytes,
+        conf: float,
+        iou: float,
+    ) -> List[Dict[str, Any]]:
+        """Predict boxes with the owner's own football-detector-v1.onnx."""
+        if np is None:
+            raise RuntimeError("numpy is required for the football .onnx path.")
+        session = self._load_football_onnx_model()
+        try:
+            image = Image.open(io.BytesIO(image_bytes))
+            image = ImageOps.exif_transpose(image).convert("RGB")
+        except Exception as exc:
+            raise ValueError("Invalid image data") from exc
+        width, height = image.size
+        canvas, scale, pad_x, pad_y = self._letterbox_pil(
+            image, FOOTBALL_ONNX_INPUT_SIZE, FOOTBALL_ONNX_LETTERBOX_PAD
+        )
+        pixels = np.asarray(canvas, dtype=np.float32) / 255.0
+        tensor = np.transpose(pixels, (2, 0, 1))[None, :, :, :]
+        input_name = session.get_inputs()[0].name
+        with self._model_lock:
+            outputs = session.run(None, {input_name: tensor})
+        predictions = self._decode_football_onnx_output(
+            outputs[0], width, height, scale, pad_x, pad_y,
+            min_score=FOOTBALL_ONNX_MIN_SCORE, max_overlap=float(iou),
+        )
+        predictions = inference_service._dedupe_predictions(predictions, iou_threshold=0.85)
+        normalized: List[Dict[str, Any]] = []
+        for prediction in predictions:
+            x1, y1, x2, y2 = prediction["box"]
+            normalized.append({
+                "class_id": int(prediction["class_id"]),
+                "class_name": str(prediction["class_name"]),
+                "x": max(0.0, min(1.0, x1 / width)),
+                "y": max(0.0, min(1.0, y1 / height)),
+                "w": max(0.0, min(1.0, (x2 - x1) / width)),
+                "h": max(0.0, min(1.0, (y2 - y1) / height)),
+                "confidence": float(prediction["confidence"]),
+            })
+        return normalized
 
     # ------------------------------------------------------------------
     # Manifest (shared with classification auto-label)
@@ -244,12 +628,15 @@ class DatasetAutoLabelDetectionService:
     # ------------------------------------------------------------------
     def _predict_boxes(
         self,
-        model_size: str,
+        model_key: str,
         image_bytes: bytes,
         conf: float,
         iou: float,
+        engine: str = "yolo",
     ) -> List[Dict[str, Any]]:
-        model = self._load_model(model_size)
+        if engine == "football-onnx":
+            return self._predict_boxes_football_onnx(image_bytes, conf, iou)
+        model = self._load_model(model_key, engine=engine)
         try:
             image = Image.open(io.BytesIO(image_bytes))
             image = ImageOps.exif_transpose(image).convert("RGB")
@@ -266,6 +653,7 @@ class DatasetAutoLabelDetectionService:
             )[0]
 
         names = getattr(results, "names", {}) or {}
+        fallback_names = FOOTBALL_NAMES if engine == "football" else COCO_NAMES
         predictions: List[Dict[str, Any]] = []
         boxes = getattr(results, "boxes", None)
         if boxes is not None:
@@ -276,7 +664,7 @@ class DatasetAutoLabelDetectionService:
                     "box": [float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3])],
                     "confidence": float(box.conf),
                     "class_id": class_id,
-                    "class_name": str(names.get(class_id, COCO_NAMES[class_id] if 0 <= class_id < len(COCO_NAMES) else "")),
+                    "class_name": str(names.get(class_id, fallback_names[class_id] if 0 <= class_id < len(fallback_names) else "")),
                 })
         # Same IoU dedup the inference service applies (0.85).
         predictions = inference_service._dedupe_predictions(predictions, iou_threshold=0.85)
@@ -331,6 +719,22 @@ class DatasetAutoLabelDetectionService:
     # ------------------------------------------------------------------
     # Run
     # ------------------------------------------------------------------
+    @staticmethod
+    def _model_key(engine: str, model_size: str) -> str:
+        """Manifest key for an engine: the YOLO size, or the engine itself."""
+        if engine == "football":
+            return FOOTBALL_MODEL_KEY
+        if engine == "football-onnx":
+            return FOOTBALL_ONNX_KEY
+        return model_size
+
+    @staticmethod
+    def _validate_engine(engine: str, model_size: str) -> None:
+        if engine not in ("yolo", "football", "football-onnx"):
+            raise ValueError(f"Unknown pre-annotation engine: {engine}")
+        if engine == "yolo" and model_size not in MODEL_SIZES:
+            raise ValueError(f"Unknown model size: {model_size}")
+
     async def _broadcast_progress(
         self,
         project_id: str,
@@ -339,13 +743,14 @@ class DatasetAutoLabelDetectionService:
         processed: int,
         total: int,
         message: str,
+        engine: str = "yolo",
         **extra: Any,
     ):
         payload: Dict[str, Any] = {
             "project_id": project_id,
             "variant_id": model_size,
             "model_size": model_size,
-            "engine": "yolo",
+            "engine": engine,
             "task": "detection",
             "status": status,
             "processed": max(0, int(processed)),
@@ -366,9 +771,10 @@ class DatasetAutoLabelDetectionService:
         min_confidence: float = 0.7,
         conf: Optional[float] = None,
         iou: float = 0.45,
+        engine: str = "yolo",
     ) -> Dict[str, Any]:
-        if model_size not in MODEL_SIZES:
-            raise ValueError(f"Unknown model size: {model_size}")
+        self._validate_engine(engine, model_size)
+        model_key = self._model_key(engine, model_size)
         dataset = dataset_service.get_dataset(project_id)
         if str(dataset.get("task") or "classification") != "detection":
             raise ValueError("Auto-labeling boxes is available only for detection datasets")
@@ -397,8 +803,9 @@ class DatasetAutoLabelDetectionService:
 
         total = len(targets)
         await self._broadcast_progress(
-            project_id, model_size, "starting", 0, total,
+            project_id, model_key, "starting", 0, total,
             f"Preparing box suggestions for {total} image(s)...",
+            engine=engine,
         )
 
         async with self._manifest_lock:
@@ -406,7 +813,7 @@ class DatasetAutoLabelDetectionService:
             by_model = (((manifest.get("detection") or {}).get("by_model")) or {})
             if not isinstance(by_model, dict):
                 by_model = {}
-            model_suggestions = by_model.get(model_size)
+            model_suggestions = by_model.get(model_key)
             if not isinstance(model_suggestions, dict):
                 model_suggestions = {}
 
@@ -427,10 +834,11 @@ class DatasetAutoLabelDetectionService:
                     image_bytes = await asyncio.to_thread(image_path.read_bytes)
                     boxes = await asyncio.to_thread(
                         self._predict_boxes,
-                        model_size,
+                        model_key,
                         image_bytes,
                         run_conf,
                         float(iou),
+                        engine,
                     )
                     boxes = [box for box in boxes if float(box.get("confidence") or 0.0) >= confidence_threshold]
                     boxes = self._map_to_dataset_classes(boxes, dataset_classes)
@@ -443,8 +851,8 @@ class DatasetAutoLabelDetectionService:
                         timestamp = _now()
                         model_suggestions[image_id] = {
                             "image_id": image_id,
-                            "model_size": model_size,
-                            "engine": "yolo",
+                            "model_size": model_key,
+                            "engine": engine,
                             "boxes": boxes,
                             "unmapped_boxes": unmapped,
                             "status": "pending",
@@ -457,30 +865,32 @@ class DatasetAutoLabelDetectionService:
                         suggested += 1
                 except Exception:
                     errors += 1
-                    logger.exception("Failed to suggest boxes for image %s with YOLO %s", image_id, model_size)
+                    logger.exception("Failed to suggest boxes for image %s with %s %s", image_id, engine, model_key)
 
                 if index == 1 or index % 10 == 0 or index == total:
                     await self._broadcast_progress(
-                        project_id, model_size, "running", index, total,
+                        project_id, model_key, "running", index, total,
                         f"Processed {index}/{total} image(s)...",
+                        engine=engine,
                         suggested=suggested, removed=removed, errors=errors,
                     )
 
-            by_model[model_size] = model_suggestions
+            by_model[model_key] = model_suggestions
             manifest.setdefault("detection", {})
             manifest["detection"]["by_model"] = by_model
             await self._save_manifest(project_id, manifest)
 
         await self._broadcast_progress(
-            project_id, model_size, "completed", total, total,
+            project_id, model_key, "completed", total, total,
             "Box suggestions completed.",
+            engine=engine,
             suggested=suggested, removed=removed, errors=errors,
         )
 
         return {
             "project_id": project_id,
-            "model_size": model_size,
-            "engine": "yolo",
+            "model_size": model_key,
+            "engine": engine,
             "processed": total,
             "suggested": suggested,
             "suggested_images": suggested_images,
@@ -501,13 +911,16 @@ class DatasetAutoLabelDetectionService:
         model_size: str,
         status: Optional[str] = "pending",
         only_unlabeled: bool = True,
+        engine: str = "yolo",
     ) -> Dict[str, Any]:
+        self._validate_engine(engine, model_size)
+        model_key = self._model_key(engine, model_size)
         async with self._manifest_lock:
             manifest = await self._load_manifest(project_id)
             by_model = (((manifest.get("detection") or {}).get("by_model")) or {})
             if not isinstance(by_model, dict):
                 return {}
-            raw = by_model.get(model_size) or {}
+            raw = by_model.get(model_key) or {}
             if not isinstance(raw, dict):
                 return {}
 
@@ -541,17 +954,20 @@ class DatasetAutoLabelDetectionService:
         image_ids: List[str],
         action: str,
         box_index: Optional[int] = None,
+        engine: str = "yolo",
     ) -> Dict[str, Any]:
         valid_actions = {"accept", "reject", "clear"}
         if action not in valid_actions:
             raise ValueError(f"Unsupported action: {action}")
+        self._validate_engine(engine, model_size)
+        model_key = self._model_key(engine, model_size)
 
         async with self._manifest_lock:
             manifest = await self._load_manifest(project_id)
             by_model = (((manifest.get("detection") or {}).get("by_model")) or {})
             if not isinstance(by_model, dict):
                 by_model = {}
-            model_items = by_model.get(model_size)
+            model_items = by_model.get(model_key)
             if not isinstance(model_items, dict):
                 model_items = {}
 
@@ -651,15 +1067,15 @@ class DatasetAutoLabelDetectionService:
                     del model_items[image_id]
                     changed += 1
 
-            by_model[model_size] = model_items
+            by_model[model_key] = model_items
             manifest.setdefault("detection", {})
             manifest["detection"]["by_model"] = by_model
             await self._save_manifest(project_id, manifest)
 
         return {
             "project_id": project_id,
-            "model_size": model_size,
-            "engine": "yolo",
+            "model_size": model_key,
+            "engine": engine,
             "action": action,
             "changed": changed,
             "missing": missing,
