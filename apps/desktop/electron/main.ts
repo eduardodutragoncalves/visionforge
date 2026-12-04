@@ -171,27 +171,20 @@ async function handleOpenFiles() {
 
 const VIDEO_EXTENSIONS = ['mp4', 'mov', 'avi', 'mkv', 'm4v', 'webm', 'mpg', 'mpeg', 'mts', 'm2ts', 'ts', '3gp', 'wmv', 'flv']
 
-async function handleOpenVideo() {
+async function handleOpenVideos() {
     const options: OpenDialogOptions = {
-        title: 'Select a video to import',
-        properties: ['openFile'],
+        title: 'Select videos to import',
+        properties: ['openFile', 'multiSelections'],
     }
-    // Do not let the macOS native type filter disable local videos. Validate
-    // the selected filename ourselves, then let the engine validate decoding.
+    // macOS can disable selectable videos when the native type filter is used.
+    // The engine checks each selected file and reports any that it skips.
     if (process.platform !== 'darwin') {
         options.filters = [{ name: 'Videos', extensions: VIDEO_EXTENSIONS }]
     }
     const { canceled, filePaths } = win
         ? await dialog.showOpenDialog(win, options)
         : await dialog.showOpenDialog(options)
-    const selectedPath = filePaths[0]
-    if (canceled || !selectedPath) return null
-
-    const extension = path.extname(selectedPath).slice(1).toLowerCase()
-    if (!VIDEO_EXTENSIONS.includes(extension)) {
-        throw new Error('Select a video file such as MP4, MOV, M4V, WebM, MKV or AVI.')
-    }
-    return selectedPath
+    return canceled ? [] : filePaths
 }
 
 async function handleOpenPath(targetPath: string) {
@@ -304,7 +297,7 @@ function createWindow() {
 app.whenReady().then(() => {
     ipcMain.handle('dialog:openDirectory', handleOpenDirectory)
     ipcMain.handle('dialog:openFiles', handleOpenFiles)
-    ipcMain.handle('dialog:openVideo', handleOpenVideo)
+    ipcMain.handle('dialog:openVideos', handleOpenVideos)
     ipcMain.handle('shell:openPath', (_event, targetPath: string) => handleOpenPath(targetPath))
     ipcMain.handle('shell:revealPath', (_event, targetPath: string) => handleRevealPath(targetPath))
     ipcMain.handle('fs:readTextFile', (_event, targetPath: string) => handleReadTextFile(targetPath))

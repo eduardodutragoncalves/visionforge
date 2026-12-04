@@ -7,7 +7,8 @@ import random
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any, Tuple, Optional
+from tempfile import TemporaryDirectory
+from typing import Collection, List, Dict, Any, Tuple, Optional
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from engine.core.events import manager
@@ -16,6 +17,10 @@ from engine.io import paths, manifests
 logger = logging.getLogger("VisionForge.Dataset")
 
 VALID_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm", ".mpg", ".mpeg",
+    ".mts", ".m2ts", ".ts", ".3gp", ".wmv", ".flv",
+}
 DEFAULT_TASK = "classification"
 DEFAULT_FORMAT = "yolo"
 CLASS_COLOR_POOL = [
@@ -211,12 +216,12 @@ class DatasetService:
         paths.ensure_dirs(frames_dir)
         return dataset_dir, images_dir, frames_dir
 
-    def _unique_destination(self, dest_dir: Path, filename: str) -> Path:
+    def _unique_destination(self, dest_dir: Path, filename: str, reserved_paths: Collection[str] = ()) -> Path:
         base = Path(filename).stem
         ext = Path(filename).suffix
         candidate = dest_dir / f"{base}{ext}"
         counter = 1
-        while candidate.exists():
+        while candidate.exists() or str(candidate) in reserved_paths:
             candidate = dest_dir / f"{base}_{counter}{ext}"
             counter += 1
         return candidate
@@ -230,104 +235,168 @@ class DatasetService:
         })
         dataset["sources"] = sources
 
-    def _add_images(self, project_id: str, file_paths: List[str], source_type: str, source_path: str) -> Dict[str, Any]:
-        dataset = self._load_or_create_dataset(project_id)
-        dataset_dir, images_dir, _ = self._ensure_dataset_dirs(project_id)
-        existing_paths = {img["path"] for img in dataset.get("images", [])}
-        added = []
-
-        for file_path in file_paths:
-            ext = Path(file_path).suffix.lower()
-            if ext not in VALID_EXTENSIONS:
-                continue
-            destination = self._unique_destination(images_dir, Path(file_path).name)
-            shutil.copy2(file_path, destination)
-            if str(destination) in existing_paths:
-                continue
-            image_entry = {
-                "id": _image_id(str(destination)),
-                "path": str(destination),
-                "split": "unassigned",
-                "labels": [],
-                "boxes": [],
-                "detection_done": False,
-                "is_augmented": False,
-                "augmentation_source_id": None
-            }
-            dataset["images"].append(image_entry)
-            added.append(image_entry)
-            existing_paths.add(str(destination))
-
-        dataset["root_path"] = str(dataset_dir)
-        dataset["updated_at"] = _now()
-        self._register_source(dataset, source_type, source_path)
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
-        return {"added": added, "count": len(added), "dataset": dataset}
-
-    def ingest_directories(self, project_id: str, directories: List[str]) -> Dict[str, Any]:
-        files = []
-        for directory in directories:
-            for root, _, filenames in os.walk(directory):
-                for filename in filenames:
-                    ext = Path(filename).suffix.lower()
-                    if ext in VALID_EXTENSIONS:
-                        files.append(os.path.join(root, filename))
-        return self._add_images(project_id, files, "directory", ",".join(directories))
-
-    def ingest_files(self, project_id: str, files: List[str]) -> Dict[str, Any]:
-        return self._add_images(project_id, files, "file", ",".join(files))
-
-    def ingest_video(self, project_id: str, video_path: str, frame_interval: int, max_frames: int | None = None) -> Dict[str, Any]:
+    def _extract_video_frames(
+        self, video: Path, staging_dir: Path, frame_interval: int, max_frames: int | None
+    ) -> List[Path]:
         try:
             import cv2
         except ImportError as exc:
             raise RuntimeError("opencv-python is required for video ingestion") from exc
 
-        dataset = self._load_or_create_dataset(project_id)
-        dataset_dir, _, frames_dir = self._ensure_dataset_dirs(project_id)
-
-        capture = cv2.VideoCapture(video_path)
-        if not capture.isOpened():
-            raise ValueError(f"Unable to open video: {video_path}")
-
-        frame_count = 0
-        saved_count = 0
-        added_entries = []
-        stem = Path(video_path).stem
-
-        while True:
-            success, frame = capture.read()
-            if not success:
-                break
-            if frame_interval <= 0:
-                frame_interval = 1
-            if frame_count % frame_interval == 0:
-                filename = f"{stem}_{frame_count:06d}.jpg"
-                destination = self._unique_destination(frames_dir, filename)
-                cv2.imwrite(str(destination), frame)
-                image_entry = {
-                    "id": _image_id(str(destination)),
-                    "path": str(destination),
-                    "split": "unassigned",
-                    "labels": [],
-                    "boxes": [],
-                    "detection_done": False,
-                    "is_augmented": False,
-                    "augmentation_source_id": None
-                }
-                dataset["images"].append(image_entry)
-                added_entries.append(image_entry)
-                saved_count += 1
-                if max_frames and saved_count >= max_frames:
+        capture = cv2.VideoCapture(str(video))
+        frames = []
+        frame_index = 0
+        try:
+            if not capture.isOpened():
+                raise ValueError("Unable to open video.")
+            while True:
+                success, frame = capture.read()
+                if not success:
                     break
-            frame_count += 1
+                if frame_index % frame_interval == 0:
+                    output = staging_dir / f"{video.stem}_{frame_index:06d}.jpg"
+                    if not cv2.imwrite(str(output), frame):
+                        raise OSError("Unable to write a video frame.")
+                    frames.append(output)
+                    if max_frames and len(frames) >= max_frames:
+                        break
+                frame_index += 1
+        finally:
+            capture.release()
+        if not frames:
+            raise ValueError("The video contains no decodable frames.")
+        return frames
 
-        capture.release()
-        dataset["root_path"] = str(dataset_dir)
-        dataset["updated_at"] = _now()
-        self._register_source(dataset, "video", video_path)
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
-        return {"added": added_entries, "count": saved_count, "dataset": dataset}
+    async def _ingest_media(
+        self,
+        project_id: str,
+        source_paths: List[str],
+        source_type: str,
+        frame_interval: int = 30,
+        max_frames: int | None = None,
+    ) -> Dict[str, Any]:
+        dataset_dir, images_dir, frames_dir = self._ensure_dataset_dirs(project_id)
+        frame_interval = max(1, frame_interval)
+        issues: List[Dict[str, str]] = []
+        supported = {
+            "directory": VALID_EXTENSIONS | VIDEO_EXTENSIONS,
+            "file": VALID_EXTENSIONS,
+            "video": VIDEO_EXTENSIONS,
+        }[source_type]
+
+        def stage_media(staging: Path) -> List[Tuple[Path, List[Path]]]:
+            candidates = []
+            for source_path in source_paths:
+                if not source_path.strip():
+                    continue
+                source = Path(source_path)
+                if source_type != "directory":
+                    candidates.append(source)
+                    continue
+                if not source.is_dir():
+                    issues.append({"path": str(source), "message": "Folder not found."})
+                    continue
+                for root, _, filenames in os.walk(source):
+                    candidates.extend(
+                        Path(root) / name for name in filenames if Path(name).suffix.lower() in supported
+                    )
+
+            staged = []
+            for index, candidate in enumerate(dict.fromkeys(candidates)):
+                extension = candidate.suffix.lower()
+                if extension not in supported:
+                    issues.append({"path": str(candidate), "message": "Unsupported file format."})
+                    continue
+                staging_dir = staging / str(index)
+                staging_dir.mkdir()
+                try:
+                    if not candidate.is_file():
+                        raise ValueError("File not found.")
+                    if extension in VIDEO_EXTENSIONS:
+                        files = self._extract_video_frames(candidate, staging_dir, frame_interval, max_frames)
+                    else:
+                        files = [staging_dir / candidate.name]
+                        shutil.copy2(candidate, files[0])
+                    staged.append((candidate, files))
+                except Exception as exc:
+                    issues.append({"path": str(candidate), "message": str(exc)})
+            return staged
+
+        added = []
+        published: List[Path] = []
+        frames_count = 0
+        videos_count = 0
+        with TemporaryDirectory(prefix=".ingest-", dir=dataset_dir.parent) as staging_dir:
+            staged = await asyncio.to_thread(stage_media, Path(staging_dir))
+            # Load the current manifest after background decoding so labeling edits
+            # and other imports completed in the meantime are included in this save.
+            dataset = self._load_or_create_dataset(project_id)
+            dataset_images = dataset.setdefault("images", [])
+            known_paths = {image["path"] for image in dataset_images}
+            try:
+                for candidate, files in staged:
+                    is_video = candidate.suffix.lower() in VIDEO_EXTENSIONS
+                    target_dir = frames_dir if is_video else images_dir
+                    for file in files:
+                        destination = self._unique_destination(target_dir, file.name, known_paths)
+                        file.rename(destination)
+                        published.append(destination)
+                        known_paths.add(str(destination))
+                        added.append({
+                            "id": _image_id(str(destination)),
+                            "path": str(destination),
+                            "split": "unassigned",
+                            "labels": [],
+                            "boxes": [],
+                            "detection_done": False,
+                            "is_augmented": False,
+                            "augmentation_source_id": None,
+                        })
+                    if is_video:
+                        frames_count += len(files)
+                        videos_count += 1
+                        self._register_source(dataset, "video", str(candidate))
+
+                if added:
+                    if source_type != "video":
+                        self._register_source(dataset, source_type, ",".join(source_paths))
+                    dataset_images.extend(added)
+                    dataset["root_path"] = str(dataset_dir)
+                    dataset["updated_at"] = _now()
+                    manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+            except Exception:
+                for file in published:
+                    file.unlink(missing_ok=True)
+                raise
+
+        return {
+            "added": added,
+            "count": len(added),
+            "images_count": len(added) - frames_count,
+            "frames_count": frames_count,
+            "videos_count": videos_count,
+            "issues": issues,
+            "dataset": dataset,
+        }
+
+    async def ingest_directories(self, project_id: str, directories: List[str], frame_interval: int = 30) -> Dict[str, Any]:
+        return await self._ingest_media(project_id, directories, "directory", frame_interval)
+
+    async def ingest_files(self, project_id: str, files: List[str]) -> Dict[str, Any]:
+        return await self._ingest_media(project_id, files, "file")
+
+    async def ingest_videos(
+        self, project_id: str, videos: List[str], frame_interval: int, max_frames: int | None = None
+    ) -> Dict[str, Any]:
+        return await self._ingest_media(project_id, videos, "video", frame_interval, max_frames)
+
+    async def ingest_video(
+        self, project_id: str, video: str, frame_interval: int, max_frames: int | None = None
+    ) -> Dict[str, Any]:
+        result = await self.ingest_videos(project_id, [video], frame_interval, max_frames)
+        if result["issues"]:
+            raise ValueError(f"{video}: {result['issues'][0]['message']}")
+        return result
 
     def update_dataset_config(self, project_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
@@ -634,6 +703,7 @@ class DatasetService:
                 await asyncio.sleep(0)
 
         if generated_images:
+            dataset = self._load_or_create_dataset(project_id)
             dataset["images"].extend(generated_images)
             dataset["updated_at"] = _now()
             manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
@@ -730,7 +800,7 @@ class DatasetService:
         if str(path) not in project.get("datasets", []):
             project["datasets"] = list(set(project.get("datasets", []) + [str(path)]))
             manifests.save_manifest(manifest_path, project, "project")
-        result = self.ingest_directories(project_id, [str(path)])
+        result = await self.ingest_directories(project_id, [str(path)])
         return {"status": "imported", "access_path": str(path), "count": result["count"]}
 
     async def scan_dataset(self, project_id: str, directory_path: str):

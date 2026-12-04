@@ -20,7 +20,7 @@ contextBridge.exposeInMainWorld('ipcRenderer', {
     },
     openDirectory: () => ipcRenderer.invoke('dialog:openDirectory'),
     openFiles: () => ipcRenderer.invoke('dialog:openFiles'),
-    openVideo: () => ipcRenderer.invoke('dialog:openVideo'),
+    openVideos: () => ipcRenderer.invoke('dialog:openVideos'),
     openPath: (targetPath: string) => ipcRenderer.invoke('shell:openPath', targetPath),
     revealPath: (targetPath: string) => ipcRenderer.invoke('shell:revealPath', targetPath),
     readTextFile: (targetPath: string) => ipcRenderer.invoke('fs:readTextFile', targetPath),

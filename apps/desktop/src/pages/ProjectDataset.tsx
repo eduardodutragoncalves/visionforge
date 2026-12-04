@@ -196,6 +196,13 @@ const DETECTION_INITIAL_RENDER = 90;
 const DETECTION_RENDER_CHUNK = 60;
 const DATASET_TABS = ['ingest', 'labeling'] as const;
 type DatasetTab = (typeof DATASET_TABS)[number];
+type IngestSource = 'directories' | 'files' | 'videos';
+interface IngestResult {
+    count: number;
+    frames_count: number;
+    videos_count: number;
+    issues: { path: string; message: string }[];
+}
 type SaveStatus = 'idle' | 'saving' | 'pending' | 'saved';
 type PendingSave =
     | { type: 'labels'; imageId: string; labels: number[]; updatedAt: number }
@@ -323,6 +330,8 @@ export const ProjectDataset = () => {
     const [loading, setLoading] = useState(true);
     const [datasetError, setDatasetError] = useState<string | null>(null);
     const [ingesting, setIngesting] = useState(false);
+    const [ingestError, setIngestError] = useState<string | null>(null);
+    const [ingestResult, setIngestResult] = useState<IngestResult | null>(null);
     const [scanProgress, setScanProgress] = useState<any>(null);
     const [validationReport, setValidationReport] = useState<ValidationReport | null>(null);
     const [isValidating, setIsValidating] = useState(false);
@@ -444,6 +453,7 @@ export const ProjectDataset = () => {
     const aspectUpdateRafRef = useRef<number | null>(null);
     const detectionActiveIndexRef = useRef(0);
     const augmentationRequestIdRef = useRef<string | null>(null);
+    const ingestRequestRef = useRef<AbortController | null>(null);
     const pendingRef = useRef<PendingSave[]>([]);
     const flushRef = useRef(false);
     const undoRef = useRef<LabelChange[][]>([]);
@@ -1174,16 +1184,17 @@ export const ProjectDataset = () => {
         }
     };
 
-    const fetchDataset = async () => {
-        if (!projectId) return;
+    const fetchDataset = async (signal?: AbortSignal) => {
+        if (!projectId || signal?.aborted) return;
         setLoading(true);
         setDatasetError(null);
         try {
-            const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset`);
+            const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset`, { signal });
             if (!res.ok) {
                 throw new Error(await readErrorMessage(res, 'Failed to load project dataset.'));
             }
             const data = await res.json();
+            if (signal?.aborted) return;
             setDataset(data);
             const total = Array.isArray(data.images) ? data.images.length : 0;
             applyPagination(0, total);
@@ -1203,12 +1214,13 @@ export const ProjectDataset = () => {
                 setSaveStatus('saved');
             }
         } catch (error: any) {
+            if (signal?.aborted) return;
             setDataset(null);
             setImages([]);
             setDatasetError(error?.message || 'Failed to load project dataset.');
             setSaveStatus('idle');
         } finally {
-            setLoading(false);
+            if (!signal?.aborted) setLoading(false);
         }
     };
 
@@ -1836,6 +1848,9 @@ export const ProjectDataset = () => {
 
     useEffect(() => {
         setDatasetTab('ingest');
+        setIngesting(false);
+        setIngestResult(null);
+        setIngestError(null);
         pendingRef.current = [];
         setPendingCount(0);
         setSaveStatus('idle');
@@ -1892,6 +1907,10 @@ export const ProjectDataset = () => {
         });
         augmentationRequestIdRef.current = null;
         setClassificationAugmentedFilter('all');
+        return () => {
+            ingestRequestRef.current?.abort();
+            ingestRequestRef.current = null;
+        };
     }, [projectId]);
 
     useEffect(() => {
@@ -2186,84 +2205,51 @@ export const ProjectDataset = () => {
         }
     };
 
-    const handleIngestDirectories = async () => {
-        if (!projectId) return;
-        if (!window.ipcRenderer?.openDirectory) {
-            setDatasetError('Desktop file dialog is unavailable. Restart the app and try again.');
+    const handleIngest = async (source: IngestSource) => {
+        if (!projectId || ingestRequestRef.current) return;
+        const picker = {
+            directories: window.ipcRenderer?.openDirectory,
+            files: window.ipcRenderer?.openFiles,
+            videos: window.ipcRenderer?.openVideos
+        }[source];
+        if (!picker) {
+            setIngestResult(null);
+            setIngestError('Desktop file dialog is unavailable. Restart the app and try again.');
             return;
         }
-        const path = await window.ipcRenderer?.openDirectory?.();
-        if (!path) return;
-        setIngesting(true);
-        setDatasetError(null);
-        try {
-            const response = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/ingest/directories`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ paths: [path] })
-            });
-            if (!response.ok) {
-                throw new Error(await readErrorMessage(response, 'Failed to import directory.'));
-            }
-            await fetchDataset();
-        } catch (error: any) {
-            setDatasetError(error?.message || 'Failed to import directory.');
-        } finally {
-            setIngesting(false);
-        }
-    };
 
-    const handleIngestFiles = async () => {
-        if (!projectId) return;
-        if (!window.ipcRenderer?.openFiles) {
-            setDatasetError('Desktop file dialog is unavailable. Restart the app and try again.');
-            return;
-        }
-        const paths = await window.ipcRenderer?.openFiles?.();
-        if (!paths || paths.length === 0) return;
+        const request = new AbortController();
+        ingestRequestRef.current = request;
         setIngesting(true);
-        setDatasetError(null);
+        setIngestError(null);
         try {
-            const response = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/ingest/files`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ paths })
-            });
-            if (!response.ok) {
-                throw new Error(await readErrorMessage(response, 'Failed to import files.'));
-            }
-            await fetchDataset();
-        } catch (error: any) {
-            setDatasetError(error?.message || 'Failed to import files.');
-        } finally {
-            setIngesting(false);
-        }
-    };
+            const selection = await picker();
+            const paths = Array.isArray(selection) ? selection : selection ? [selection] : [];
+            if (paths.length === 0 || request.signal.aborted) return;
 
-    const handleIngestVideo = async () => {
-        if (!projectId) return;
-        if (!window.ipcRenderer?.openVideo) {
-            setDatasetError('Desktop file dialog is unavailable. Restart the app and try again.');
-            return;
-        }
-        setIngesting(true);
-        setDatasetError(null);
-        try {
-            const path = await window.ipcRenderer.openVideo();
-            if (!path) return;
-            const response = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/ingest/video`, {
+            setIngestResult(null);
+            const response = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/ingest/${source}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ path, frame_interval: frameInterval })
+                body: JSON.stringify({ paths, frame_interval: frameInterval }),
+                signal: request.signal
             });
             if (!response.ok) {
-                throw new Error(await readErrorMessage(response, 'Failed to import video.'));
+                throw new Error(await readErrorMessage(response, 'Failed to import media.'));
             }
-            await fetchDataset();
-        } catch (error: any) {
-            setDatasetError(error?.message || 'Failed to import video.');
+            const result: IngestResult = await response.json();
+            if (request.signal.aborted) return;
+            if (result.count > 0) await fetchDataset(request.signal);
+            if (!request.signal.aborted) setIngestResult(result);
+        } catch (error: unknown) {
+            if (!request.signal.aborted) {
+                setIngestError(error instanceof Error ? error.message : 'Failed to import media.');
+            }
         } finally {
-            setIngesting(false);
+            if (ingestRequestRef.current === request) {
+                ingestRequestRef.current = null;
+                setIngesting(false);
+            }
         }
     };
 
@@ -3378,7 +3364,7 @@ export const ProjectDataset = () => {
                     <div className="text-error text-sm">{datasetError}</div>
                     <div className="text-secondary text-xs">Check backend connectivity and try loading this project again.</div>
                     <div className="flex gap-2">
-                        <Button variant="secondary" onClick={fetchDataset}>
+                        <Button variant="secondary" onClick={() => void fetchDataset()}>
                             Retry
                         </Button>
                         <Button variant="ghost" onClick={() => navigate('/projects')}>
@@ -3395,20 +3381,20 @@ export const ProjectDataset = () => {
                             <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
                                 <div>
                                     <h3 className="text-lg font-semibold">Import images</h3>
-                                    <p className="text-secondary text-sm">Add a folder, individual images, or frames from a video.</p>
+                                    <p className="text-secondary text-sm">Import images or extract frames from videos. Folders can contain both.</p>
                                 </div>
                                 <div className="flex flex-wrap gap-2">
-                                    <Button variant="secondary" onClick={handleIngestDirectories} disabled={ingesting}>
+                                    <Button variant="secondary" onClick={() => void handleIngest('directories')} disabled={ingesting}>
                                         <FolderOpen size={16} />
                                         Add folder
                                     </Button>
-                                    <Button variant="secondary" onClick={handleIngestFiles} disabled={ingesting}>
+                                    <Button variant="secondary" onClick={() => void handleIngest('files')} disabled={ingesting}>
                                         <Image size={16} />
                                         Add images
                                     </Button>
-                                    <Button variant="secondary" onClick={handleIngestVideo} disabled={ingesting}>
+                                    <Button variant="secondary" onClick={() => void handleIngest('videos')} disabled={ingesting}>
                                         <Film size={16} />
-                                        Add video
+                                        Add videos
                                     </Button>
                                 </div>
                             </div>
@@ -3426,16 +3412,39 @@ export const ProjectDataset = () => {
                                         setFrameInterval(Math.max(1, Math.trunc(parsed)));
                                     }}
                                 />
+                                <p className="mt-1 text-xs text-secondary">Applies to every video, including videos in folders.</p>
                             </div>
 
                             <div className="flex flex-wrap items-center justify-between gap-3">
                                 <span role="status" className="text-xs text-secondary">
-                                    {ingesting ? 'Importing images...' : `${imageTotal} ${imageTotal === 1 ? 'image' : 'images'} in dataset`}
+                                    {ingesting ? 'Importing media and extracting video frames…' : `${imageTotal} ${imageTotal === 1 ? 'image' : 'images'} in dataset`}
                                 </span>
                                 <Button size="sm" variant="secondary" onClick={handleValidate} disabled={isValidating || ingesting}>
                                     {isValidating ? 'Validating...' : 'Validate dataset'}
                                 </Button>
                             </div>
+                            {ingestError && <div role="alert" className="text-xs text-error">{ingestError}</div>}
+                            {ingestResult && (
+                                <div role="status" className="space-y-2 text-xs text-secondary">
+                                    <p>
+                                        {ingestResult.count === 0
+                                            ? 'No images or video frames were added.'
+                                            : `Added ${ingestResult.count} ${ingestResult.count === 1 ? 'image' : 'images'}.`}
+                                        {ingestResult.videos_count > 0 && (
+                                            ` ${ingestResult.frames_count} extracted ${ingestResult.frames_count === 1 ? 'frame' : 'frames'} from ${ingestResult.videos_count} ${ingestResult.videos_count === 1 ? 'video' : 'videos'}.`
+                                        )}
+                                    </p>
+                                    {ingestResult.issues.length > 0 && (
+                                        <ul className="max-h-32 list-disc space-y-1 overflow-y-auto pl-4 text-accent-warning">
+                                            {ingestResult.issues.map(({ path, message }, index) => (
+                                                <li key={`${path}-${index}`} title={path}>
+                                                    {getFileNameFromPath(path)} · {message}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    )}
+                                </div>
+                            )}
                         </Card>
 
                         <Card className="space-y-4">

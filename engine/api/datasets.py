@@ -55,6 +55,7 @@ class UpdateImageStatusRequest(BaseModel):
 
 class IngestDirectoriesRequest(BaseModel):
     paths: List[str]
+    frame_interval: int = 30
 
 class IngestFilesRequest(BaseModel):
     paths: List[str]
@@ -62,6 +63,11 @@ class IngestFilesRequest(BaseModel):
 class IngestVideoRequest(BaseModel):
     path: str
     frame_interval: int
+    max_frames: Optional[int] = None
+
+class IngestVideosRequest(BaseModel):
+    paths: List[str]
+    frame_interval: int = 30
     max_frames: Optional[int] = None
 
 class DeleteImagesRequest(BaseModel):
@@ -259,21 +265,28 @@ async def update_image_status(project_id: str, image_id: str, request: UpdateIma
 @router.post("/projects/{project_id}/dataset/ingest/directories")
 async def ingest_directories(project_id: str, request: IngestDirectoriesRequest):
     try:
-        return dataset_service.ingest_directories(project_id, request.paths)
+        return await dataset_service.ingest_directories(project_id, request.paths, request.frame_interval)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/projects/{project_id}/dataset/ingest/files")
 async def ingest_files(project_id: str, request: IngestFilesRequest):
     try:
-        return dataset_service.ingest_files(project_id, request.paths)
+        return await dataset_service.ingest_files(project_id, request.paths)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/projects/{project_id}/dataset/ingest/video")
 async def ingest_video(project_id: str, request: IngestVideoRequest):
     try:
-        return dataset_service.ingest_video(project_id, request.path, request.frame_interval, request.max_frames)
+        return await dataset_service.ingest_video(project_id, request.path, request.frame_interval, request.max_frames)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@router.post("/projects/{project_id}/dataset/ingest/videos")
+async def ingest_videos(project_id: str, request: IngestVideosRequest):
+    try:
+        return await dataset_service.ingest_videos(project_id, request.paths, request.frame_interval, request.max_frames)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
