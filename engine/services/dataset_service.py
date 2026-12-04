@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -364,6 +365,20 @@ class DatasetService:
         dataset["updated_at"] = _now()
         manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
         return dataset
+
+    def update_class_color(self, project_id: str, class_id: int, color: str) -> Dict[str, Any]:
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            raise ValueError("Choose a color in #RRGGBB format.")
+        dataset = self._load_or_create_dataset(project_id)
+        target = next((entry for entry in dataset.get("classes", []) if entry["id"] == class_id), None)
+        if target is None:
+            raise ValueError("This class no longer exists in the project.")
+        color = color.lower()
+        if target.get("color") != color:
+            target["color"] = color
+            dataset["updated_at"] = _now()
+            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        return target
 
     @staticmethod
     def _next_dataset_class_id(dataset: Dict[str, Any]) -> int:

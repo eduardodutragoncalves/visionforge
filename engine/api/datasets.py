@@ -33,6 +33,9 @@ class DatasetClassInput(BaseModel):
 class UpdateClassesRequest(BaseModel):
     classes: List[DatasetClassInput]
 
+class UpdateClassColorRequest(BaseModel):
+    color: str
+
 class ExistingClassReference(BaseModel):
     id: int
     name: str
@@ -230,6 +233,13 @@ async def update_dataset_classes(project_id: str, request: UpdateClassesRequest)
         return dataset_service.update_classes(project_id, payload)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+@router.patch("/projects/{project_id}/dataset/classes/{class_id}/color")
+async def update_dataset_class_color(project_id: str, class_id: int, request: UpdateClassColorRequest):
+    try:
+        return dataset_service.update_class_color(project_id, class_id, request.color)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @router.post("/projects/{project_id}/dataset/classes/use-model")
 async def use_detection_model_classes(project_id: str, request: ReplaceWithModelClassesRequest):
