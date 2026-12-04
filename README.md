@@ -69,70 +69,69 @@ Note: thumbnails are used only for interface performance. Training always uses o
 
 ![VisionForge Models](docs/screenshots/models.png)
 
-## Install and run
+## Install VisionForge
 
-If you received the portable installer kit, extract the kit and run your system’s installer from it. It downloads a pinned VisionForge revision into your home folder and installs it without Git. Otherwise, download or clone the **whole repository** and open the project folder. Install
-64-bit **Python 3.10+ with venv** first (Python 3.12 is recommended). A separate
-system installation of Node.js, npm or Anaconda is not needed.
+### 1. Check the prerequisites
 
-| System | Python prerequisite | Start from the project folder |
-| --- | --- | --- |
-| Ubuntu / Debian | `python3` and its matching `python3-venv` package (for the Ubuntu/Debian Python: `sudo apt install python3 python3-venv`) | `bash ./install-linux.sh` |
-| Fedora / Arch | Python 3.10+ with venv/ensurepip from your distribution | `bash ./install-linux.sh` |
-| macOS | [Python from python.org](https://www.python.org/downloads/macos/) or a compatible Homebrew Python, preferably native to the machine | `bash ./install-macos.sh` |
-| Windows | [Python from python.org](https://www.python.org/downloads/windows/), available through `py` or PATH | Double-click `install-windows.bat` or run `.\install-windows.bat` |
+- **Python 3.10 or later, 64-bit, with `venv`.** Python 3.12 is recommended. The installer supplies Node.js and npm; you do not need Git, Conda, a global Node installation, or administrator access to run it.
+- **A graphical desktop, internet access, and enough disk space.** The first run downloads Electron, Node.js and Python packages. PyTorch with CUDA can be several gigabytes. OS, CPU architecture and GPU drivers determine which wheels and acceleration are available.
 
-The installers open the Electron desktop app from source. The first run needs
-internet for Node.js, npm, Electron and Python packages, and sufficient disk
-space (especially for PyTorch and GPU packages). A 64-bit x86 or ARM operating
-system and a graphical desktop are required; support for Python wheels and
-GPU acceleration depends on OS, architecture and drivers. If you do not need
-CUDA, add `--cpu` for a separate `engine/venv-cpu/` environment; on macOS it
-uses the standard PyTorch wheels (no CUDA). On older Linux,
-use a currently supported distro with glibc and Electron runtime libraries
-(GTK/NSS and related desktop packages); the installer does not install system
-libraries. Do not run the installer as root or with `sudo`.
+| System | Before the first run |
+| --- | --- |
+| Ubuntu / Debian | On a supported release, install the distribution Python and its matching venv package: `sudo apt install python3 python3-venv`. If you use a different Python build, install the venv support for that interpreter instead. |
+| Fedora / Arch | Use your distribution's Python 3.10+ with `venv` and `ensurepip`. |
+| macOS | Use [Python from python.org](https://www.python.org/downloads/macos/) or a compatible Homebrew Python, preferably native to your Mac (Apple silicon or Intel). |
+| Windows | Use [64-bit Python from python.org](https://www.python.org/downloads/windows/) and make it available through `py` or PATH. |
 
-### What is isolated
+### 2. Choose what to download
 
-- **Node.js 24 LTS and its npm** live in `.visionforge/` within this checkout.
-  The official archive is checked against a pinned SHA-256 before extraction.
-  The bundled Node is used only for the installer and its child processes.
-- **JavaScript packages** install in project `node_modules/` from
-  `package-lock.json` using `npm ci`. **Python packages** install in the
-  standard `engine/venv/`, not in system Python or an activated Conda env.
-  A compatible existing project venv is reused.
-- **Projects, data and downloaded models** in `workspace/` are untouched.
-  The installer does not reset a checkout or silently replace files.
-- The normal command sets up missing dependencies and starts the app.
-  Add `--check` for a read-only platform/interpreter check, or
-  `--setup-only` to install dependencies without opening the app. On Windows
-  you can also run `.\install-windows.ps1` from PowerShell if your local
-  execution policy permits it.
+- **Portable installer kit (recommended when sending VisionForge to someone):** Extract the entire kit, including `scripts/` and `visionforge-release.txt`. Run the command below from the extracted kit folder. It downloads a pinned GitHub revision, verifies its SHA-256, and installs into `VisionForge` in your home folder (`~/VisionForge` or `%USERPROFILE%\VisionForge`). It will not overwrite a different revision or an unrelated folder.
+- **Source ZIP or Git clone:** [Download the `main` source ZIP](https://github.com/eduardodutragoncalves/visionforge/archive/refs/heads/main.zip) and extract it, or clone the repository if you already use Git. Run the same command below from the extracted or cloned project folder. Dependencies and data stay in that checkout.
 
-### Update and troubleshoot
+| System | Run from the extracted folder |
+| --- | --- |
+| Linux | `bash ./install-linux.sh` |
+| macOS | `bash ./install-macos.sh` |
+| Windows | Double-click `install-windows.bat`, or run `.\install-windows.bat` in PowerShell. You can also use `.\install-windows.ps1` if your PowerShell execution policy permits it. |
 
-To update a Git clone of the official repository, inspect `git status` first,
-preserve any changes, and on the **main** branch run
-`git pull --ff-only origin main`. Then rerun the installer. If you installed
-from a ZIP, extract the new version into a **new directory**; keep the old
-directory as a backup and copy your `workspace/` if you want the new
-installation to use those projects. Do not copy `engine/venv/` or
-`node_modules/` between directories or computers. A portable kit never replaces
-an unrelated or older installation. Choose a new directory with `--dest` (from
-Terminal/PowerShell) if its default destination is already in use.
+Do not run the installer with `sudo` or as administrator. Leave its terminal open while using the desktop app.
 
-If the old installer already left APT inconsistent (for example a
-`libnode-dev` conflict), repair APT separately. The new launcher does not
-remove or overwrite system packages. If venv creation fails on Ubuntu/Debian,
-check that the venv package matches the Python interpreter used. If you moved
-the project or upgraded the base Python and the venv no longer works, rename
-**only** `engine/venv/` and rerun. Keep `workspace/` in place.
+### 3. Pick a mode if needed
 
-The development UI and engine stay on the local machine
-(`http://127.0.0.1:5173` and `http://127.0.0.1:8000`). If a port is in
-use, stop the other process yourself or close the previous VisionForge session;
-the installer does not replace or kill other installations.
+| Flag | What it does |
+| --- | --- |
+| `--check` | Shows the install plan without downloading or modifying files. |
+| `--setup-only` | Installs dependencies without opening the desktop app. |
+| `--cpu` | Uses a separate `engine/venv-cpu/` environment with CPU PyTorch wheels on Linux and Windows. macOS uses the standard PyTorch wheels, which do not use CUDA. |
+| `--download-only` | Portable kit only: downloads and verifies the source without installing dependencies. |
+| `--dest PATH` | Portable kit only: picks a different destination. Quote paths that contain spaces. |
+
+Example: `bash ./install-linux.sh --setup-only --cpu`. To start that same CPU environment later, run `bash ./install-linux.sh --cpu`.
+
+### Where things are installed
+
+- `.visionforge/`: the checksum-verified Node.js 24 LTS runtime, npm and installer caches. It does not replace the system Node or edit global PATH.
+- `node_modules/`: JavaScript dependencies from `package-lock.json`, installed with `npm ci`.
+- `engine/venv/` (or `engine/venv-cpu/`): Python dependencies for this checkout. The installer does not write to system Python or install packages into an active Conda environment.
+- `workspace/`: your projects, database, downloaded models and logs by default. Keep this folder when updating or troubleshooting.
+
+### Safe updates and common failures
+
+- **Git checkout:** Run `git status` and save any local changes first. On `main`, use `git pull --ff-only origin main`, then rerun the installer. The installer no longer resets the checkout or updates it silently.
+- **ZIP or portable kit:** Install the newer version in a new directory, keep the old one as a backup, and copy `workspace/` if you want to migrate your projects. Do not copy the old `venv`, `node_modules/`, or `.visionforge/`. For a portable kit, use `--dest` to choose the new directory.
+- **Legacy `libnode-dev` / `common.gypi` error:** This is a conflict from the old Ubuntu installer. The new installer avoids the global Node upgrade but does not repair a pre-existing APT error. Inspect the proposed changes with `sudo apt-get -s --fix-broken install nodejs libnode-dev-`. Stop if APT proposes removing other software you need. Do not use `--force-overwrite`.
+- **Python or `venv` error after an upgrade:** Match the venv package to the Python interpreter. If the project moved or an old environment has conflicting packages, rename only the affected `engine/venv/` or `engine/venv-cpu/` directory and retry. Do not rename or delete `workspace/`.
+- **Port already in use or app does not open:** The local UI uses `127.0.0.1:5173` and the engine uses `127.0.0.1:8000`. Close the other instance or inspect the installer output before retrying. On Linux, check that the desktop has the GTK/NSS libraries Electron needs; on headless machines use `--setup-only`.
+
+### Build a portable kit to share
+
+From a complete checkout, build the ZIP for a published commit and send that ZIP. The recipient does not need this checkout or Git:
+
+```bash
+python3 scripts/build_installer_kit.py FULL_PUBLISHED_COMMIT_SHA VisionForge-Instalador.zip
+```
+
+The kit includes launchers for all three systems and a short Portuguese guide. Use a new output filename if one already exists. GitHub Actions runs the [installer smoke checks](https://github.com/eduardodutragoncalves/visionforge/actions/workflows/installers.yml): launcher `--check` and unit tests, not a full desktop or GPU installation.
 
 ### Health Check
 
