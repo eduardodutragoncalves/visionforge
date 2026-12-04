@@ -16,3 +16,6 @@ workspace/
 .agent/
 .agent/auto-commit-watch.log
 .agent/auto-commit-watch.pid
+
+# Installer state (last installed commit, written by install-*.sh / install-windows.ps1)
+.visionforge-commit

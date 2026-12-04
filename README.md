@@ -86,9 +86,11 @@ Note: thumbnails are used only for interface performance. Training always uses o
 
 You don't need to type any commands. Run the installer for your system — it checks Node.js and Python, installs what is missing, sets up VisionForge, and starts it. If you run it again later, it skips everything that is already installed and just starts VisionForge.
 
+The installer also keeps VisionForge up to date: every time you run it, it checks GitHub for the latest version and, if yours is older, replaces the program files with the newest ones. Your projects and data are never touched — they stay exactly where they are.
+
 - **Windows:** double-click `install-windows.bat`.
 - **macOS:** open the Terminal in the project folder and run `./install-macos.sh` (if macOS refuses to run it, run `chmod +x install-macos.sh` first).
-- **Linux (Ubuntu / Debian / Fedora / Arch):** open the Terminal in the project folder and run `./install-linux.sh`.
+- **Linux (Ubuntu / Debian / Fedora / Arch):** open the Terminal in the project folder and run `./install-linux.sh` (if Linux refuses to run it, run `chmod +x install-linux.sh` first).
 
 The first run may ask for your password to install Node.js or Python. If you prefer to do it by hand, follow the manual steps below.
 

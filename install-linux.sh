@@ -4,9 +4,12 @@
 # First run:  checks Node.js 18+ and Python 3.10+, installs them if missing,
 #             creates the engine venv, installs dependencies, then starts
 #             VisionForge (engine on http://127.0.0.1:8000, UI on Vite).
-# Later runs:  everything already installed is skipped — it just starts
-#             VisionForge. Safe to run twice: nothing is ever deleted
-#             (workspace/, engine/venv and node_modules are left untouched).
+# Later runs:  it first checks GitHub for a newer version and updates the
+#             program files if yours is outdated (your projects in
+#             workspace/ are kept), then skips everything already installed
+#             and just starts VisionForge. Safe to run twice: nothing is
+#             ever deleted (workspace/, engine/venv and node_modules are
+#             moved aside during an update and moved back afterwards).
 #
 # Usage: ./install-linux.sh
 set -euo pipefail
@@ -62,6 +65,197 @@ needs_pip_install() {
   saved="$(cat engine/venv/.requirements.sha256)"
   [ "$current" != "$saved" ]
 }
+
+# --- 0. Check for updates -----------------------------------------------------
+# VisionForge has no version tags or releases; the "latest version" is the
+# HEAD commit of main on GitHub. If this copy is behind, the program files
+# are replaced by the latest code. User data is never deleted: workspace/
+# (projects, database, downloaded models) is moved aside first and moved
+# back afterwards. engine/venv and node_modules are moved aside too, so
+# they are not reinstalled from scratch; the hash markers below still
+# decide whether npm/pip need to run again after an update.
+REPO_SLUG="eduardodutragoncalves/visionforge"
+REPO_URL="https://github.com/${REPO_SLUG}.git"
+API_URL="https://api.github.com/repos/${REPO_SLUG}/commits/main"
+ZIP_URL="https://github.com/${REPO_SLUG}/archive/refs/heads/main.zip"
+COMMIT_MARKER=".visionforge-commit"
+
+get_remote_head() {
+  # Prints the HEAD commit of main on GitHub, or nothing when unreachable.
+  local head
+  if command -v git >/dev/null 2>&1; then
+    head="$(git ls-remote "$REPO_URL" HEAD 2>/dev/null | awk '{print $1}')"
+    if [ -n "$head" ]; then printf '%s' "$head"; return 0; fi
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    head="$(curl -fsSL --max-time 10 "$API_URL" 2>/dev/null | grep -m1 '"sha"' | sed -E 's/.*"sha": *"([0-9a-f]+)".*/\1/')"
+    if [ -n "$head" ]; then printf '%s' "$head"; return 0; fi
+  fi
+  return 1
+}
+
+engine_running() {
+  # True when the engine answers on its health endpoint.
+  command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 http://127.0.0.1:8000/health >/dev/null 2>&1
+}
+
+update_if_needed() {
+  local remote local_head local_short backup_dir tmp_dir restore_failed
+  say "Checking for updates..."
+
+  if engine_running; then
+    echo "    (VisionForge is already running — update skipped. Stop it and run the installer again to update.)"
+    return 0
+  fi
+
+  remote="$(get_remote_head)" || remote=""
+  if [ -z "$remote" ]; then
+    echo "    (could not reach GitHub — continuing with the installed version)"
+    return 0
+  fi
+
+  if [ -d .git ]; then
+    # --- installed from a git clone -------------------------------------
+    local_head="$(git rev-parse HEAD 2>/dev/null || true)"
+    if [ "$local_head" = "$remote" ]; then
+      skip "VisionForge is up to date (commit ${remote:0:8})."
+      printf '%s' "$remote" > "$COMMIT_MARKER"
+      return 0
+    fi
+    # Only update copies cloned from the official repo (never a fork).
+    case "$(git config --get remote.origin.url 2>/dev/null || true)" in
+      *visionforge*) ;;
+      *)
+        echo "    (this copy was not cloned from the official VisionForge repo — skipping the update)"
+        return 0 ;;
+    esac
+    local_short="${local_head:0:8}"
+    [ -z "$local_short" ] && local_short="unknown"
+    say "Updating VisionForge: $local_short -> ${remote:0:8}."
+    echo "    (your projects in workspace/ are kept; only the program files are replaced)"
+    if ! git fetch origin main 2>/dev/null; then
+      echo "    (could not download the update — continuing with the installed version)"
+      return 0
+    fi
+    if ! git merge-base --is-ancestor HEAD origin/main 2>/dev/null; then
+      echo "    (the installed version has changes that are not on GitHub — skipping the update to avoid losing them)"
+      return 0
+    fi
+    if ! git reset --hard origin/main 2>/dev/null; then
+      echo "ERROR: the update failed. Your installed version was not changed."
+      echo "Try running the installer again, or download the latest version from https://github.com/${REPO_SLUG}."
+      exit 1
+    fi
+    printf '%s' "$remote" > "$COMMIT_MARKER"
+    say "VisionForge updated to ${remote:0:8}."
+    return 0
+  fi
+
+  # --- installed from a ZIP download (no .git) ----------------------------
+  # Fresh install: nothing installed yet — nothing to update; just record
+  # the current commit so the next run can compare.
+  if [ ! -f "$COMMIT_MARKER" ] && [ ! -d workspace ] && [ ! -d node_modules ] && [ ! -d engine/venv ]; then
+    printf '%s' "$remote" > "$COMMIT_MARKER"
+    skip "First install — no previous version to update."
+    return 0
+  fi
+
+  local_head="$(cat "$COMMIT_MARKER" 2>/dev/null || true)"
+  if [ "$local_head" = "$remote" ]; then
+    skip "VisionForge is up to date (commit ${remote:0:8})."
+    return 0
+  fi
+  local_short="${local_head:0:8}"
+  [ -z "$local_short" ] && local_short="unknown"
+  say "Updating VisionForge: $local_short -> ${remote:0:8}."
+  echo "    (your projects in workspace/ are kept; only the program files are replaced)"
+
+  tmp_dir="$(mktemp -d)"
+  if ! curl -fsSL --max-time 120 -o "$tmp_dir/visionforge.zip" "$ZIP_URL" 2>/dev/null; then
+    echo "    (could not download the update — continuing with the installed version)"
+    rm -rf "$tmp_dir"
+    return 0
+  fi
+  if command -v unzip >/dev/null 2>&1; then
+    (cd "$tmp_dir" && unzip -q visionforge.zip) || {
+      echo "ERROR: could not extract the update."
+      rm -rf "$tmp_dir"; exit 1
+    }
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+      "$tmp_dir/visionforge.zip" "$tmp_dir" || {
+      echo "ERROR: could not extract the update."
+      rm -rf "$tmp_dir"; exit 1
+    }
+  else
+    echo "ERROR: cannot extract the update (neither unzip nor Python is available)."
+    rm -rf "$tmp_dir"
+    exit 1
+  fi
+  if [ ! -d "$tmp_dir/visionforge-main" ]; then
+    echo "ERROR: the downloaded file did not contain the expected VisionForge folder."
+    rm -rf "$tmp_dir"
+    exit 1
+  fi
+
+  # Move user data and heavy folders aside, then replace the program files.
+  # (Removing the running script itself is safe: bash keeps reading the
+  # already-open file, and the replacement is a new file.)
+  backup_dir="$(pwd)/../visionforge-backup-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$backup_dir" || {
+    echo "ERROR: could not create the backup folder next to the project."
+    rm -rf "$tmp_dir"; exit 1
+  }
+  for item in workspace node_modules; do
+    if [ -e "$item" ]; then mv "$item" "$backup_dir/" || {
+      echo "ERROR: could not move $item aside for the update."
+      echo "Anything already moved aside is in: $backup_dir"
+      rm -rf "$tmp_dir"; exit 1
+    }; fi
+  done
+  if [ -d engine/venv ]; then
+    mkdir -p "$backup_dir/engine" || {
+      echo "ERROR: could not create the backup folder next to the project."
+      echo "Anything already moved aside is in: $backup_dir"
+      rm -rf "$tmp_dir"; exit 1
+    }
+    mv engine/venv "$backup_dir/engine/" || {
+      echo "ERROR: could not move the engine environment aside for the update."
+      echo "Anything already moved aside is in: $backup_dir"
+      rm -rf "$tmp_dir"; exit 1
+    }
+  fi
+  if ! { find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + && cp -a "$tmp_dir/visionforge-main/." .; }; then
+    echo "ERROR: the update could not replace the program files."
+    echo "Your projects are safe in: $backup_dir"
+    echo "Download the latest version from https://github.com/${REPO_SLUG}, then move the workspace folder back."
+    rm -rf "$tmp_dir"
+    exit 1
+  fi
+
+  # Move the user data back. If this fails, stop and keep the backup visible.
+  restore_failed=0
+  for item in workspace node_modules; do
+    if [ -e "$backup_dir/$item" ]; then mv "$backup_dir/$item" ./ || restore_failed=1; fi
+  done
+  if [ -e "$backup_dir/engine/venv" ]; then
+    mv "$backup_dir/engine/venv" engine/ || restore_failed=1
+  fi
+  if [ "$restore_failed" -ne 0 ]; then
+    echo "ERROR: the update was downloaded, but your data could not be moved back."
+    echo "Your projects are safe in: $backup_dir"
+    echo "Move the folders back by hand, then run the installer again."
+    rm -rf "$tmp_dir"
+    exit 1
+  fi
+  rmdir "$backup_dir/engine" 2>/dev/null || true
+  rmdir "$backup_dir" 2>/dev/null || true
+  printf '%s' "$remote" > "$COMMIT_MARKER"
+  rm -rf "$tmp_dir"
+  say "VisionForge updated to ${remote:0:8}."
+}
+
+update_if_needed
 
 # --- 1. Node.js and Python --------------------------------------------------
 
