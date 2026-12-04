@@ -78,49 +78,49 @@ Note: thumbnails are used only for interface performance. Training always uses o
 - Optional: Conda
 - Optional: Docker
 
-## Instalação por sistema operacional
+## Installation by operating system
 
-> Você não precisa saber o que é GitHub, npm ou Python para instalar. É só seguir os passos abaixo, um por um, na ordem. Se travar em algum passo, volte um passo e confira se fez tudo como está escrito.
+> You don't need to know what GitHub, npm, or Python are to install this. Just follow the steps below, one by one, in order. If you get stuck on a step, go back one step and check you did everything as written.
 
-### Primeiro, entenda as 3 coisas que você vai fazer
+### First, understand the 3 things you will do
 
-1. **Baixar o VisionForge** — é só baixar uma pasta com os arquivos do programa.
-2. **Instalar 2 programas gratuitos** — o Node.js (faz a tela do programa funcionar) e o Python (faz o motor, que treina os modelos, funcionar). Os dois se instalam como qualquer aplicativo: baixar, abrir o instalador e clicar em Avançar.
-3. **Ligar o VisionForge** — você vai digitar alguns comandos numa janela chamada terminal. O terminal é só uma tela preta onde se digita comandos. Você não precisa entender os comandos, só copiar e colar cada um e apertar Enter. Cada comando é explicado logo antes dele.
+1. **Download VisionForge** — just download a folder with the program files.
+2. **Install 2 free programs** — Node.js (makes the program screen work) and Python (makes the engine, which trains the models, work). Both install like any other app: download, open the installer, and click Next.
+3. **Start VisionForge** — you will type a few commands in a window called the terminal. The terminal is just a black screen where you type commands. You don't need to understand the commands, just copy and paste each one and press Enter. Each command is explained right before it.
 
-### Passo 1 — Baixar o VisionForge (sem saber GitHub)
+### Step 1 — Download VisionForge (no GitHub knowledge needed)
 
-1. Abra o link do projeto no navegador: <https://github.com/eduardodutragoncalves/visionforge>
-2. Clique no botão verde **Code** e depois em **Download ZIP**.
-3. Descompacte o arquivo baixado (clique com o botão direito e escolha Extrair). Vai aparecer uma pasta chamada `visionforge`. Essa é a pasta do projeto. Guarde onde você a descompactou.
+1. Open the project link in your browser: <https://github.com/eduardodutragoncalves/visionforge>
+2. Click the green **Code** button, then **Download ZIP**.
+3. Unzip the downloaded file (right-click and choose Extract). You will get a folder called `visionforge`. That is the project folder. Remember where you unzipped it.
 
-### Passo 2 — Instalar o Node.js e o Python
+### Step 2 — Install Node.js and Python
 
-**No Windows:**
-1. Baixe o Node.js em [nodejs.org](https://nodejs.org) e instale. Deixe marcada a opção de adicionar ao PATH, se ela aparecer.
-2. Baixe o Python em [python.org](https://python.org) e instale. Na primeira tela do instalador, marque a caixinha **"Add Python to PATH"** antes de clicar em Instalar.
+**On Windows:**
+1. Download Node.js from [nodejs.org](https://nodejs.org) and install it. Leave the option to add it to PATH checked, if it appears.
+2. Download Python from [python.org](https://python.org) and install it. On the first installer screen, check the **"Add Python to PATH"** box before clicking Install.
 
-**No macOS:**
-1. Baixe o Node.js em [nodejs.org](https://nodejs.org) e o Python em [python.org](https://python.org), e instale os dois como qualquer aplicativo.
+**On macOS:**
+1. Download Node.js from [nodejs.org](https://nodejs.org) and Python from [python.org](https://python.org), and install both like any other app.
 
-**No Linux (Ubuntu / Debian):**
-1. Abra o terminal e digite este comando, que instala os dois de uma vez (vai pedir a sua senha):
+**On Linux (Ubuntu / Debian):**
+1. Open the terminal and type this command, which installs both at once (it will ask for your password):
    ```bash
    sudo apt update
    sudo apt install -y nodejs npm python3 python3-venv python3-pip
    ```
 
-### Passo 3 — Abrir o terminal dentro da pasta do projeto
+### Step 3 — Open the terminal inside the project folder
 
-O terminal precisa estar "dentro" da pasta `visionforge` para os comandos funcionarem.
+The terminal needs to be "inside" the `visionforge` folder for the commands to work.
 
-- **Windows:** abra a pasta `visionforge` no Explorador de Arquivos, clique na barra de endereço, digite `powershell` e aperte Enter.
-- **macOS:** abra o aplicativo Terminal (procure por Terminal no Spotlight, com Cmd + Espaço) e digite `cd ` (com um espaço no final), arraste a pasta `visionforge` para dentro da janela do Terminal e aperte Enter.
-- **Linux:** abra a pasta `visionforge`, clique com o botão direito dentro dela e escolha "Abrir no Terminal".
+- **Windows:** open the `visionforge` folder in File Explorer, click the address bar, type `powershell`, and press Enter.
+- **macOS:** open the Terminal app (search for Terminal in Spotlight, with Cmd + Space) and type `cd ` (with a space at the end), drag the `visionforge` folder into the Terminal window, and press Enter.
+- **Linux:** open the `visionforge` folder, right-click inside it, and choose "Open in Terminal".
 
-### Passo 4 — Conferir se o Node.js e o Python foram instalados
+### Step 4 — Check that Node.js and Python were installed
 
-Digite estes comandos, um por vez, apertando Enter depois de cada um. Se aparecer um número de versão em cada um, está certo. Se aparecer "comando não encontrado", feche o terminal, abra de novo e tente outra vez — instalar e depois abrir o terminal resolve na maioria dos casos.
+Type these commands, one at a time, pressing Enter after each one. If a version number shows up for each one, you are good. If you see "command not found", close the terminal, open it again, and try once more — installing first and then opening the terminal fixes it in most cases.
 
 ```bash
 node -v
@@ -128,52 +128,52 @@ npm -v
 python --version
 ```
 
-No macOS e no Linux, o último comando é `python3 --version`.
+On macOS and Linux, the last command is `python3 --version`.
 
-O Node.js precisa mostrar a versão 18 ou maior (por exemplo, `v20.11.0`). O Python precisa mostrar 3.10 ou maior (por exemplo, `Python 3.11.0`).
+Node.js needs to show version 18 or higher (for example, `v20.11.0`). Python needs to show 3.10 or higher (for example, `Python 3.11.0`).
 
-### Passo 5 — Instalar as peças do VisionForge (só na primeira vez)
+### Step 5 — Install VisionForge's pieces (only the first time)
 
-Digite estes comandos, um por vez, esperando cada um terminar antes de digitar o próximo. A primeira vez demora alguns minutos, é normal.
+Type these commands, one at a time, waiting for each one to finish before typing the next. The first time takes a few minutes, that's normal.
 
-1. Este comando baixa as peças da tela do programa:
+1. This command downloads the pieces for the program screen:
    ```bash
    npm install
    ```
-2. Este comando cria uma pasta separada só para o motor do VisionForge, para não misturar com nada do seu computador:
+2. This command creates a separate folder just for the VisionForge engine, so it doesn't mix with anything else on your computer:
    ```bash
    python -m venv engine/venv
    ```
-   No macOS e no Linux, use `python3 -m venv engine/venv`. No Windows, se `python` não funcionar, use `py -m venv engine\venv`.
-3. Este comando "liga" essa pasta separada:
+   On macOS and Linux, use `python3 -m venv engine/venv`. On Windows, if `python` doesn't work, use `py -m venv engine\venv`.
+3. This command "turns on" that separate folder:
    ```bash
    source engine/venv/bin/activate
    ```
-   No Windows, o comando é diferente:
+   On Windows, the command is different:
    ```powershell
    engine\venv\Scripts\activate
    ```
-   Depois dele, vai aparecer `(venv)` no começo da linha do terminal. Isso significa que deu certo.
-4. Este comando instala as peças do motor:
+   After it, `(venv)` will appear at the start of the terminal line. That means it worked.
+4. This command installs the engine pieces:
    ```bash
    pip install -r engine/requirements.txt
    ```
 
-### Passo 6 — Ligar o VisionForge
+### Step 6 — Start VisionForge
 
-Digite este comando e aperte Enter:
+Type this command and press Enter:
 
 ```bash
 npm run dev
 ```
 
-Ele liga tudo junto: o motor em `http://127.0.0.1:8000` e a tela do programa, que abre sozinha. **Não feche o terminal enquanto estiver usando o VisionForge** — fechar o terminal desliga o programa. Para desligar, aperte `Ctrl + C` no terminal e depois feche a janela.
+It starts everything together: the engine at `http://127.0.0.1:8000` and the program screen, which opens by itself. **Don't close the terminal while you are using VisionForge** — closing the terminal turns the program off. To turn it off, press `Ctrl + C` in the terminal and then close the window.
 
-### Se algo der errado
+### If something goes wrong
 
-- **"Comando não encontrado" (node, npm ou python):** o Node.js ou o Python não foi instalado direito, ou o terminal foi aberto antes da instalação. Feche o terminal, abra de novo e tente o Passo 4. Se continuar, reinstale marcando a opção "Add to PATH".
-- **O programa não abre depois do `npm run dev`:** espere 1 minuto e atualize a janela. Se aparecer algum erro em vermelho no terminal, copie o erro e peça ajuda — o erro diz o que faltou.
-- **Na próxima vez que for usar:** não precisa repetir o Passo 5. É só abrir o terminal na pasta do projeto, ligar a pasta separada (Passo 5, item 3) e digitar `npm run dev`.
+- **"Command not found" (node, npm, or python):** Node.js or Python was not installed properly, or the terminal was opened before the installation. Close the terminal, open it again, and try Step 4. If it still fails, reinstall, making sure to check the "Add to PATH" option.
+- **The program doesn't open after `npm run dev`:** wait 1 minute and refresh the window. If there is a red error in the terminal, copy the error and ask for help — the error says what is missing.
+- **Next time you use it:** you don't need to repeat Step 5. Just open the terminal in the project folder, turn on the separate folder (Step 5, item 3), and type `npm run dev`.
 
 ### Health Check
 
