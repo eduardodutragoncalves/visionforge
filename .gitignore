@@ -19,3 +19,10 @@ workspace/
 
 # Installer state (last installed commit, written by install-*.sh / install-windows.ps1)
 .visionforge-commit
+
+# Per-checkout installer runtime
+.visionforge/
+
+# Revision marker from the portable download kit
+.visionforge-source
+engine/venv-cpu/

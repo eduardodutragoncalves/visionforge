@@ -303,7 +303,7 @@ app.whenReady().then(() => {
     ipcMain.handle('window:close', () => win?.close())
     ipcMain.handle('window:is-maximized', () => win?.isMaximized() ?? false)
     createWindow()
-    startEngine()
+    if (process.env.VISIONFORGE_EXTERNAL_ENGINE !== '1') startEngine()
     app.on('activate', () => {
         if (BrowserWindow.getAllWindows().length === 0) {
             createWindow()

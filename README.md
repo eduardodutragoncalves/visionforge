@@ -69,123 +69,70 @@ Note: thumbnails are used only for interface performance. Training always uses o
 
 ![VisionForge Models](docs/screenshots/models.png)
 
-## Quick Start
+## Install and run
 
-### Prerequisites
+If you received the portable installer kit, extract the kit and run your system’s installer from it. It downloads a pinned VisionForge revision into your home folder and installs it without Git. Otherwise, download or clone the **whole repository** and open the project folder. Install
+64-bit **Python 3.10+ with venv** first (Python 3.12 is recommended). A separate
+system installation of Node.js, npm or Anaconda is not needed.
 
-- Node.js 18+
-- Python 3.10+
-- Optional: Conda
-- Optional: Docker
+| System | Python prerequisite | Start from the project folder |
+| --- | --- | --- |
+| Ubuntu / Debian | `python3` and its matching `python3-venv` package (for the Ubuntu/Debian Python: `sudo apt install python3 python3-venv`) | `bash ./install-linux.sh` |
+| Fedora / Arch | Python 3.10+ with venv/ensurepip from your distribution | `bash ./install-linux.sh` |
+| macOS | [Python from python.org](https://www.python.org/downloads/macos/) or a compatible Homebrew Python, preferably native to the machine | `bash ./install-macos.sh` |
+| Windows | [Python from python.org](https://www.python.org/downloads/windows/), available through `py` or PATH | Double-click `install-windows.bat` or run `.\install-windows.bat` |
 
-## Installation by operating system
+The installers open the Electron desktop app from source. The first run needs
+internet for Node.js, npm, Electron and Python packages, and sufficient disk
+space (especially for PyTorch and GPU packages). A 64-bit x86 or ARM operating
+system and a graphical desktop are required; support for Python wheels and
+GPU acceleration depends on OS, architecture and drivers. If you do not need
+CUDA, add `--cpu` for a separate `engine/venv-cpu/` environment; on macOS it
+uses the standard PyTorch wheels (no CUDA). On older Linux,
+use a currently supported distro with glibc and Electron runtime libraries
+(GTK/NSS and related desktop packages); the installer does not install system
+libraries. Do not run the installer as root or with `sudo`.
 
-> You don't need to know what GitHub, npm, or Python are to install this. Just follow the steps below, one by one, in order. If you get stuck on a step, go back one step and check you did everything as written.
+### What is isolated
 
-### Automatic install (recommended)
+- **Node.js 24 LTS and its npm** live in `.visionforge/` within this checkout.
+  The official archive is checked against a pinned SHA-256 before extraction.
+  The bundled Node is used only for the installer and its child processes.
+- **JavaScript packages** install in project `node_modules/` from
+  `package-lock.json` using `npm ci`. **Python packages** install in the
+  standard `engine/venv/`, not in system Python or an activated Conda env.
+  A compatible existing project venv is reused.
+- **Projects, data and downloaded models** in `workspace/` are untouched.
+  The installer does not reset a checkout or silently replace files.
+- The normal command sets up missing dependencies and starts the app.
+  Add `--check` for a read-only platform/interpreter check, or
+  `--setup-only` to install dependencies without opening the app. On Windows
+  you can also run `.\install-windows.ps1` from PowerShell if your local
+  execution policy permits it.
 
-You don't need to type any commands. Run the installer for your system — it checks Node.js and Python, installs what is missing, sets up VisionForge, and starts it. If you run it again later, it skips everything that is already installed and just starts VisionForge.
+### Update and troubleshoot
 
-The installer also keeps VisionForge up to date: every time you run it, it checks GitHub for the latest version and, if yours is older, replaces the program files with the newest ones. Your projects and data are never touched — they stay exactly where they are.
+To update a Git clone of the official repository, inspect `git status` first,
+preserve any changes, and on the **main** branch run
+`git pull --ff-only origin main`. Then rerun the installer. If you installed
+from a ZIP, extract the new version into a **new directory**; keep the old
+directory as a backup and copy your `workspace/` if you want the new
+installation to use those projects. Do not copy `engine/venv/` or
+`node_modules/` between directories or computers. A portable kit never replaces
+an unrelated or older installation. Choose a new directory with `--dest` (from
+Terminal/PowerShell) if its default destination is already in use.
 
-- **Windows:** double-click `install-windows.bat`.
-- **macOS:** open the Terminal in the project folder and run `./install-macos.sh` (if macOS refuses to run it, run `chmod +x install-macos.sh` first).
-- **Linux (Ubuntu / Debian / Fedora / Arch):** open the Terminal in the project folder and run `./install-linux.sh` (if Linux refuses to run it, run `chmod +x install-linux.sh` first).
+If the old installer already left APT inconsistent (for example a
+`libnode-dev` conflict), repair APT separately. The new launcher does not
+remove or overwrite system packages. If venv creation fails on Ubuntu/Debian,
+check that the venv package matches the Python interpreter used. If you moved
+the project or upgraded the base Python and the venv no longer works, rename
+**only** `engine/venv/` and rerun. Keep `workspace/` in place.
 
-The first run may ask for your password to install Node.js or Python. If you prefer to do it by hand, follow the manual steps below.
-
-### First, understand the 3 things you will do
-
-1. **Download VisionForge** — just download a folder with the program files.
-2. **Install 2 free programs** — Node.js (makes the program screen work) and Python (makes the engine, which trains the models, work). Both install like any other app: download, open the installer, and click Next.
-3. **Start VisionForge** — you will type a few commands in a window called the terminal. The terminal is just a black screen where you type commands. You don't need to understand the commands, just copy and paste each one and press Enter. Each command is explained right before it.
-
-### Step 1 — Download VisionForge (no GitHub knowledge needed)
-
-1. Open the project link in your browser: <https://github.com/eduardodutragoncalves/visionforge>
-2. Click the green **Code** button, then **Download ZIP**.
-3. Unzip the downloaded file (right-click and choose Extract). You will get a folder called `visionforge`. That is the project folder. Remember where you unzipped it.
-
-### Step 2 — Install Node.js and Python
-
-**On Windows:**
-1. Download Node.js from [nodejs.org](https://nodejs.org) and install it. Leave the option to add it to PATH checked, if it appears.
-2. Download Python from [python.org](https://python.org) and install it. On the first installer screen, check the **"Add Python to PATH"** box before clicking Install.
-
-**On macOS:**
-1. Download Node.js from [nodejs.org](https://nodejs.org) and Python from [python.org](https://python.org), and install both like any other app.
-
-**On Linux (Ubuntu / Debian):**
-1. Open the terminal and type this command, which installs both at once (it will ask for your password):
-   ```bash
-   sudo apt update
-   sudo apt install -y nodejs npm python3 python3-venv python3-pip
-   ```
-
-### Step 3 — Open the terminal inside the project folder
-
-The terminal needs to be "inside" the `visionforge` folder for the commands to work.
-
-- **Windows:** open the `visionforge` folder in File Explorer, click the address bar, type `powershell`, and press Enter.
-- **macOS:** open the Terminal app (search for Terminal in Spotlight, with Cmd + Space) and type `cd ` (with a space at the end), drag the `visionforge` folder into the Terminal window, and press Enter.
-- **Linux:** open the `visionforge` folder, right-click inside it, and choose "Open in Terminal".
-
-### Step 4 — Check that Node.js and Python were installed
-
-Type these commands, one at a time, pressing Enter after each one. If a version number shows up for each one, you are good. If you see "command not found", close the terminal, open it again, and try once more — installing first and then opening the terminal fixes it in most cases.
-
-```bash
-node -v
-npm -v
-python --version
-```
-
-On macOS and Linux, the last command is `python3 --version`.
-
-Node.js needs to show version 18 or higher (for example, `v20.11.0`). Python needs to show 3.10 or higher (for example, `Python 3.11.0`).
-
-### Step 5 — Install VisionForge's pieces (only the first time)
-
-Type these commands, one at a time, waiting for each one to finish before typing the next. The first time takes a few minutes, that's normal.
-
-1. This command downloads the pieces for the program screen:
-   ```bash
-   npm install
-   ```
-2. This command creates a separate folder just for the VisionForge engine, so it doesn't mix with anything else on your computer:
-   ```bash
-   python -m venv engine/venv
-   ```
-   On macOS and Linux, use `python3 -m venv engine/venv`. On Windows, if `python` doesn't work, use `py -m venv engine\venv`.
-3. This command "turns on" that separate folder:
-   ```bash
-   source engine/venv/bin/activate
-   ```
-   On Windows, the command is different:
-   ```powershell
-   engine\venv\Scripts\activate
-   ```
-   After it, `(venv)` will appear at the start of the terminal line. That means it worked.
-4. This command installs the engine pieces:
-   ```bash
-   pip install -r engine/requirements.txt
-   ```
-
-### Step 6 — Start VisionForge
-
-Type this command and press Enter:
-
-```bash
-npm run dev
-```
-
-It starts everything together: the engine at `http://127.0.0.1:8000` and the program screen, which opens by itself. **Don't close the terminal while you are using VisionForge** — closing the terminal turns the program off. To turn it off, press `Ctrl + C` in the terminal and then close the window.
-
-### If something goes wrong
-
-- **"Command not found" (node, npm, or python):** Node.js or Python was not installed properly, or the terminal was opened before the installation. Close the terminal, open it again, and try Step 4. If it still fails, reinstall, making sure to check the "Add to PATH" option.
-- **The program doesn't open after `npm run dev`:** wait 1 minute and refresh the window. If there is a red error in the terminal, copy the error and ask for help — the error says what is missing.
-- **Next time you use it:** you don't need to repeat Step 5. Just open the terminal in the project folder, turn on the separate folder (Step 5, item 3), and type `npm run dev`.
+The development UI and engine stay on the local machine
+(`http://127.0.0.1:5173` and `http://127.0.0.1:8000`). If a port is in
+use, stop the other process yourself or close the previous VisionForge session;
+the installer does not replace or kill other installations.
 
 ### Health Check
 
