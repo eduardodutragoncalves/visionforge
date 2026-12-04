@@ -141,12 +141,19 @@ def manifest_exists(path: Path) -> bool:
     return True
 
 
-def save_manifest(path: Path, data: Dict[str, Any], schema_name: Optional[str] = None):
+def save_manifest(
+    path: Path, data: Dict[str, Any], schema_name: Optional[str] = None, *, marker_required: bool = True
+):
     if schema_name:
         validate(data, schema_name)
     normalized = _normalize_path(path)
     _upsert_to_sqlite(normalized, data, schema_name)
-    _touch_marker(normalized)
+    try:
+        _touch_marker(normalized)
+    except OSError:
+        if marker_required:
+            raise
+        logger.warning("Manifest committed in SQLite; could not refresh marker for %s", normalized, exc_info=True)
 
 
 def load_manifest(path: Path) -> Dict[str, Any]:

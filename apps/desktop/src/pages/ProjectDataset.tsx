@@ -24,6 +24,10 @@ interface BoundingBox {
 
 type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
+type InlineBoxTarget =
+    | { kind: 'saved'; index: number; imageId: string; box: BoundingBox }
+    | { kind: 'suggestion'; index: number; imageId: string; box: DetectionAutoLabelBox; updatedAt?: string };
+
 interface ResizeDragState {
     boxIndex: number;
     handle: ResizeHandle;
@@ -189,6 +193,23 @@ type DuplicateResolutionAction = 'ignore' | 'delete_keep_one' | 'delete_all';
 
 const API_BASE_URL = ENGINE_HTTP_URL;
 const IMAGE_PAGE_SIZE = 500;
+const CLASS_COLOR_PALETTE = [
+    ['Sky blue', '#38bdf8'], ['Royal blue', '#2563eb'], ['Violet', '#a855f7'], ['Pink', '#ec4899'],
+    ['Red', '#f43f5e'], ['Orange', '#fb923c'], ['Yellow', '#facc15'], ['White', '#ffffff'],
+] as const;
+
+const isClassColor = (color: string) => /^#[0-9a-f]{6}$/i.test(color);
+const getClassColor = (color?: string) => color && isClassColor(color) ? color : '#2fb8ff';
+
+const getBoxOutlineHalo = (color: string) => {
+    const rgb = [1, 3, 5].map((offset) => {
+        const channel = parseInt(color.slice(offset, offset + 2), 16) / 255;
+        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    const lightness = rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+    return lightness < 0.18 ? '#ffffff' : '#080d17';
+};
+
 const EMPTY_CLASSES: DatasetClass[] = [];
 const CLASSIFICATION_INITIAL_RENDER = 120;
 const CLASSIFICATION_RENDER_CHUNK = 80;
@@ -341,12 +362,28 @@ export const ProjectDataset = () => {
     const [duplicateResolutionError, setDuplicateResolutionError] = useState<string | null>(null);
     const [isResolvingDuplicates, setIsResolvingDuplicates] = useState(false);
     const [newClassName, setNewClassName] = useState('');
+    const [classColorEditor, setClassColorEditor] = useState<{ projectId: string; id: number; name: string; color: string } | null>(null);
+    const [classColorSaving, setClassColorSaving] = useState(false);
+    const [classColorError, setClassColorError] = useState<string | null>(null);
+    const classColorDialogRef = useRef<HTMLDialogElement | null>(null);
+    const activeClassColorEditor = classColorEditor?.projectId === projectId ? classColorEditor : null;
+    const classColorDialogOpen = Boolean(activeClassColorEditor);
+    useEffect(() => {
+        const dialog = classColorDialogRef.current;
+        if (!dialog) return;
+        if (classColorDialogOpen && !dialog.open) dialog.showModal();
+        if (!classColorDialogOpen && dialog.open) dialog.close();
+    }, [classColorDialogOpen]);
+
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
     const [activeImageId, setActiveImageId] = useState<string | null>(null);
     const [previewImageId, setPreviewImageId] = useState<string | null>(null);
     const [activeClassId, setActiveClassId] = useState<number | null>(null);
     const [classificationTab, setClassificationTab] = useState<'unlabeled' | 'labeled'>('unlabeled');
     const [detectionTab, setDetectionTab] = useState<'unlabeled' | 'labeled'>('unlabeled');
+    const [detectionDeleteSelection, setDetectionDeleteSelection] = useState<Set<string>>(() => new Set());
+    const [detectionBulkDeleting, setDetectionBulkDeleting] = useState(false);
+    const [detectionBulkDeleteError, setDetectionBulkDeleteError] = useState<string | null>(null);
     const [labeledClassFilter, setLabeledClassFilter] = useState<number | null>(null);
     const [unlabeledSuggestionFilter, setUnlabeledSuggestionFilter] = useState<number | null>(null);
     const [classificationAugmentedFilter, setClassificationAugmentedFilter] = useState<ClassificationAugmentedFilter>('all');
@@ -360,6 +397,11 @@ export const ProjectDataset = () => {
     const [editingBoxIndex, setEditingBoxIndex] = useState<number | null>(null);
     const [editingBoxDraft, setEditingBoxDraft] = useState<BoundingBox | null>(null);
     const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
+    const [inlineBoxTarget, setInlineBoxTarget] = useState<InlineBoxTarget | null>(null);
+    const [inlineBoxSaving, setInlineBoxSaving] = useState(false);
+    const acceptingSingleBoxRef = useRef<string | null>(null);
+    const inlineBoxSelectRef = useRef<HTMLSelectElement | null>(null);
+    const inlineBoxTriggerRef = useRef<HTMLButtonElement | null>(null);
     const [imageAspect, setImageAspect] = useState<Record<string, 'portrait' | 'landscape' | 'square'>>({});
     const [imageMetadataById, setImageMetadataById] = useState<Record<string, ImageMetadata>>({});
     const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
@@ -388,6 +430,7 @@ export const ProjectDataset = () => {
     const [detectionModelSize, setDetectionModelSize] = useState('nano');
     const [detectionEngine, setDetectionEngine] = useState<'yolo' | 'football'>('yolo');
     const [footballModel, setFootballModel] = useState<DetectionAutoLabelModelOption | null>(null);
+    const [detectionReplacingClasses, setDetectionReplacingClasses] = useState(false);
     const [detectionAddingFootballClasses, setDetectionAddingFootballClasses] = useState(false);
     const [detectionDevice, setDetectionDevice] = useState('');
     const [detectionSuggestionsByImage, setDetectionSuggestionsByImage] = useState<Record<string, DetectionAutoLabelSuggestion>>({});
@@ -460,7 +503,7 @@ export const ProjectDataset = () => {
     const classes = dataset?.classes ?? EMPTY_CLASSES;
 
     const classMap = useMemo(() => new Map(classes.map((cls) => [cls.id, cls.name])), [classes]);
-    const classColorMap = useMemo(() => new Map(classes.map((cls) => [cls.id, cls.color || '#2fb8ff'])), [classes]);
+    const classColorMap = useMemo(() => new Map(classes.map((cls) => [cls.id, getClassColor(cls.color)])), [classes]);
     const duplicateGroups = validationReport?.duplicate_groups ?? [];
     const duplicateGroupsPreview = useMemo(() => duplicateGroups.slice(0, 20), [duplicateGroups]);
     const hiddenDuplicateGroupsCount = Math.max(duplicateGroups.length - duplicateGroupsPreview.length, 0);
@@ -669,10 +712,10 @@ export const ProjectDataset = () => {
         () => (detectionEngine === 'football' ? 'football' : detectionModelSize),
         [detectionEngine, detectionModelSize]
     );
-    const footballClasses = useMemo(
-        () => footballModel?.classes ?? ['ball', 'goalkeeper', 'player', 'referee'],
-        [footballModel]
-    );
+    const detectionModelMetadata = detectionEngine === 'football'
+        ? footballModel
+        : detectionModels.find((model) => model.id === detectionModelKey);
+    const detectionModelClasses = detectionModelMetadata?.classes ?? [];
     const selectedDetectionSuggestion = useMemo(
         () => (selectedImage ? detectionSuggestionsByImage[selectedImage.id] : undefined),
         [detectionSuggestionsByImage, selectedImage]
@@ -762,6 +805,16 @@ export const ProjectDataset = () => {
         () => detectionVisibleImages.slice(0, detectionRenderCount),
         [detectionVisibleImages, detectionRenderCount]
     );
+    // Never submit IDs hidden by a tab change, filter, or labeling update.
+    const selectedDetectionDeleteIds = useMemo(
+        () => detectionVisibleImages.filter((image) => detectionDeleteSelection.has(image.id)).map((image) => image.id),
+        [detectionVisibleImages, detectionDeleteSelection]
+    );
+    const detectionDeleteFilterKey = detectionLabeledClassFilters.join(',');
+    useEffect(() => {
+        setDetectionDeleteSelection((previous) => previous.size ? new Set() : previous);
+        setDetectionBulkDeleteError(null);
+    }, [projectId, detectionTab, detectionDeleteFilterKey]);
     const canLoadMoreDetection = renderedDetectionImages.length < detectionVisibleImages.length;
     const detectionTotal = images.length;
     const detectionDone = detectionLabeledImages.length;
@@ -1106,8 +1159,11 @@ export const ProjectDataset = () => {
         if (!projectId || items.length === 0) return;
         const next = pendingRef.current.slice();
         items.forEach((item) => {
+            // Do not replace the entry currently being sent; flushPending
+            // removes that entry only after its request finishes.
             const existingIndex = next.findIndex(
-                (entry) => entry.type === item.type && entry.imageId === item.imageId
+                (entry, index) => (!flushRef.current || index > 0)
+                    && entry.type === item.type && entry.imageId === item.imageId
             );
             if (existingIndex >= 0) {
                 next.splice(existingIndex, 1);
@@ -1689,10 +1745,23 @@ export const ProjectDataset = () => {
         }
     }, [detectionEngine, detectionModelKey, fetchDataset, fetchDetectionSuggestions, projectId]);
 
-    const handleAcceptSingleDetectionBox = useCallback(async (boxIndex: number) => {
-        if (!projectId || !selectedImage) return false;
+    const handleAcceptSingleDetectionBox = useCallback(async (
+        boxIndex: number, overrideClassId?: number, expectedUpdatedAt?: string
+    ) => {
+        if (!projectId || !selectedImage || acceptingSingleBoxRef.current) return false;
         const suggestion = detectionSuggestionsByImage[selectedImage.id];
-        if (!suggestion || !suggestion.boxes[boxIndex]) return false;
+        const box = suggestion?.boxes[boxIndex];
+        if (!box) return false;
+        if (pendingRef.current.some((item) => item.type === 'boxes' && item.imageId === selectedImage.id)) {
+            setDetectionError('Wait for the box edits to finish saving, then try again.');
+            return false;
+        }
+        if (overrideClassId === undefined && box.dataset_class_id === null) {
+            setDetectionError('This suggestion has no matching class. Click its label to choose a dataset class.');
+            return false;
+        }
+        acceptingSingleBoxRef.current = selectedImage.id;
+        setInlineBoxSaving(true);
         setDetectionError(null);
         try {
             const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/autolabel/detection/apply`, {
@@ -1703,62 +1772,115 @@ export const ProjectDataset = () => {
                     engine: detectionEngine,
                     image_ids: [selectedImage.id],
                     action: 'accept',
-                    box_index: boxIndex
+                    box_index: boxIndex,
+                    override_class_id: overrideClassId,
+                    expected_suggestion_updated_at: expectedUpdatedAt ?? suggestion.updated_at
                 })
             });
             if (!res.ok) {
-                const text = await res.text();
-                throw new Error(text || 'Failed to accept suggested box');
+                throw new Error(await readErrorMessage(res, 'Failed to accept suggested box'));
             }
-            await fetchDataset();
+            const payload = await res.json();
             await fetchDetectionSuggestions(detectionModelKey, detectionEngine);
+            if (Number(payload?.boxes_accepted || 0) !== 1) {
+                setDetectionError('Box not accepted. Check the current suggestions and try again.');
+                return false;
+            }
+            // Update only the active image. Using the page-level loader here
+            // remounts the entire editor and resets the surrounding scroll.
+            try {
+                const latest = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset`);
+                if (!latest.ok) throw new Error('Could not refresh the saved box.');
+                const data: Dataset = await latest.json();
+                const updated = data.images.find((image) => image.id === selectedImage.id);
+                if (!updated) throw new Error('The image is no longer in the dataset.');
+                setImages((current) => current.map((image) =>
+                    image.id === selectedImage.id && image.boxes === selectedImage.boxes
+                        ? { ...image, boxes: updated.boxes }
+                        : image
+                ));
+            } catch {
+                setDetectionError('The box was saved, but the image could not be refreshed. Reload the dataset to see it.');
+            }
             return true;
         } catch (error: any) {
             setDetectionError(error?.message || 'Failed to accept suggested box');
             return false;
+        } finally {
+            acceptingSingleBoxRef.current = null;
+            setInlineBoxSaving(false);
         }
-    }, [detectionEngine, detectionModelKey, detectionSuggestionsByImage, fetchDataset, fetchDetectionSuggestions, projectId, selectedImage]);
+    }, [detectionEngine, detectionModelKey, detectionSuggestionsByImage, fetchDetectionSuggestions, projectId, selectedImage]);
 
-    const ensureClassId = async (name: string) => {
-        if (!projectId || !dataset) return null;
-        const normalized = name.trim();
-        if (!normalized) return null;
-        const existing = dataset.classes.find(
-            (cls) => cls.name.toLowerCase() === normalized.toLowerCase()
-        );
-        if (existing) return existing.id;
-        const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/classes`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ classes: [...dataset.classes, { name: normalized }] })
-        });
-        if (!res.ok) return null;
-        const updated = await res.json();
-        setDataset(updated);
-        const created = updated.classes.find(
-            (cls: DatasetClass) => cls.name.toLowerCase() === normalized.toLowerCase()
-        );
-        return created?.id ?? null;
-    };
-
-    const handleAddFootballClasses = useCallback(async () => {
-        if (!projectId || detectionAddingFootballClasses) return;
+    const handleAddFootballClasses = async () => {
+        if (!projectId || !dataset || detectionEngine !== 'football' || detectionAddingFootballClasses ||
+            detectionReplacingClasses || detectionModelClasses.length === 0) return;
+        const existing = new Set(classes.map((entry) => entry.name.trim().toLowerCase()));
+        const missing = detectionModelClasses.filter((name) => !existing.has(name.toLowerCase()));
+        if (missing.length === 0) {
+            setDetectionNotice('All football classes are already in this dataset.');
+            return;
+        }
         setDetectionAddingFootballClasses(true);
         setDetectionError(null);
+        setDetectionNotice(null);
         try {
-            let ready = 0;
-            for (const name of ['ball', 'goalkeeper', 'player', 'referee']) {
-                const id = await ensureClassId(name);
-                if (id !== null) ready += 1;
-            }
-            await fetchDataset();
-            setDetectionNotice(`Football classes ready (${ready} of 4 present).`);
-        } catch (error: any) {
-            setDetectionError(error?.message || 'Failed to add football classes');
+            const response = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/classes`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ classes: [...classes, ...missing.map((name) => ({ name }))] })
+            });
+            if (!response.ok) throw new Error(await readErrorMessage(response, 'Failed to add football classes.'));
+            setDataset(await response.json());
+            await fetchDetectionSuggestions(detectionModelKey, detectionEngine);
+            setDetectionNotice(`Added ${missing.length} football class(es); existing classes kept.`);
+        } catch (error) {
+            setDetectionError(error instanceof Error ? error.message : 'Failed to add football classes.');
         } finally {
             setDetectionAddingFootballClasses(false);
         }
-    }, [detectionAddingFootballClasses, ensureClassId, fetchDataset, projectId]);
+    };
+
+    const handleUseDetectionModelClasses = async () => {
+        if (!projectId || !detectionModelMetadata || detectionModelClasses.length === 0 || detectionReplacingClasses) return;
+        if (flushRef.current || pendingRef.current.length > 0) {
+            setDetectionError('Save pending annotations before changing the class list.');
+            return;
+        }
+        const listedNames = detectionModelClasses.slice(0, 8).join(', ');
+        const remaining = detectionModelClasses.length - 8;
+        const modelSummary = remaining > 0 ? `${listedNames} and ${remaining} more` : listedNames;
+        if (!window.confirm(
+            `Replace the dataset class list with ${detectionModelMetadata.label} classes?\n\n` +
+            `${modelSummary}.\n\n` +
+            'Saved annotations are kept. The replacement is blocked if a class in use has no matching name.'
+        )) return;
+
+        setDetectionReplacingClasses(true);
+        setDetectionError(null);
+        setDetectionNotice(null);
+        try {
+            const response = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/classes/use-model`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    engine: detectionEngine,
+                    model_size: detectionModelKey,
+                    expected_classes: classes.map(({ id, name }) => ({ id, name }))
+                })
+            });
+            if (!response.ok) throw new Error(await readErrorMessage(response, 'Failed to replace the dataset classes.'));
+            setDataset(await response.json());
+            setDetectionSuggestionsByImage({});
+            setSelectedIds(new Set());
+            await fetchDetectionSuggestions(detectionModelKey, detectionEngine);
+            setDetectionNotice(`Using ${detectionModelClasses.length} classes from ${detectionModelMetadata.label}.`);
+        } catch (error: unknown) {
+            setDetectionError(error instanceof Error ? error.message : 'Failed to replace the dataset classes.');
+        } finally {
+            setDetectionReplacingClasses(false);
+        }
+    };
 
     const updateAugmentationConfig = <K extends keyof ClassificationAugmentationConfig>(
         key: K,
@@ -2053,6 +2175,10 @@ export const ProjectDataset = () => {
     }, [activeImageId]);
 
     useEffect(() => {
+        setInlineBoxTarget(null);
+    }, [projectId, isLabeling, selectedImageId, previewImageId, detectionEngine, detectionModelKey, detectionShowSuggestions]);
+
+    useEffect(() => {
         if (!isLabeling || dataset?.task !== 'detection' || !selectedImageId || !selectedImageSrc) return;
         if (typeof selectedImageMetadata?.fileSizeBytes !== 'undefined') return;
         let cancelled = false;
@@ -2173,6 +2299,52 @@ export const ProjectDataset = () => {
 
         return () => ws.close();
     }, [projectId]);
+
+    const renderClassColorSwatch = (item: DatasetClass, location: 'classes' | 'balance') => (
+        <button
+            type="button"
+            aria-label={`Change color for ${item.name}`}
+            aria-haspopup="dialog"
+            title={`Change ${item.name} color for this project`}
+            data-class-color-location={location}
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full outline-offset-2 hover:bg-white/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
+            onClick={() => {
+                if (!projectId) return;
+                setClassColorError(null);
+                setClassColorEditor({ projectId, id: item.id, name: item.name, color: getClassColor(item.color) });
+            }}
+        >
+            <span
+                className="h-3 w-3 rounded-full border border-white/50"
+                style={{ backgroundColor: getClassColor(item.color) }}
+            />
+        </button>
+    );
+
+    const saveProjectClassColor = async () => {
+        const target = activeClassColorEditor;
+        if (!target || classColorSaving || !isClassColor(target.color)) return;
+        setClassColorSaving(true);
+        setClassColorError(null);
+        try {
+            const response = await fetch(`${API_BASE_URL}/projects/${target.projectId}/dataset/classes/${target.id}/color`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ color: target.color })
+            });
+            if (!response.ok) throw new Error(await readErrorMessage(response, 'Could not save the class color.'));
+            const updated: DatasetClass = await response.json();
+            setDataset((previous) => previous?.project_id === target.projectId ? {
+                ...previous,
+                classes: previous.classes.map((item) => item.id === updated.id ? { ...item, color: updated.color } : item)
+            } : previous);
+            setClassColorEditor((current) => current?.projectId === target.projectId && current.id === target.id ? null : current);
+        } catch (error) {
+            setClassColorError(error instanceof Error ? error.message : 'Could not save the class color.');
+        } finally {
+            setClassColorSaving(false);
+        }
+    };
 
     const handleAddClass = async () => {
         if (!projectId || !dataset) return;
@@ -2377,20 +2549,35 @@ export const ProjectDataset = () => {
         setSelectedIds(new Set());
     };
 
-    const handleDeleteImages = async (imageIds: string[], options?: { skipConfirmation?: boolean }) => {
+    const handleDeleteImages = async (
+        imageIds: string[],
+        options?: { skipConfirmation?: boolean; onCleanupWarning?: (message: string) => void }
+    ) => {
         if (!projectId || imageIds.length === 0) return false;
         if (!options?.skipConfirmation) {
             const confirmed = window.confirm(`Delete ${imageIds.length} image(s) from this project?`);
             if (!confirmed) return false;
         }
-        const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/images/delete`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ image_ids: imageIds })
-        });
-        if (!res.ok) return false;
-        const { deleted } = await res.json();
-        setImageTotal((total) => Math.max(0, total - deleted));
+        try {
+            const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/images/delete`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ image_ids: imageIds })
+            });
+            if (!res.ok) return false;
+            const result = await res.json();
+            const deleted = Number(result?.deleted) || 0;
+            setImageTotal((total) => Math.max(0, total - deleted));
+            if (options?.onCleanupWarning) {
+                if (result?.cleanup_deferred) {
+                    options.onCleanupWarning('Images were removed from the dataset. File cleanup was skipped; local files were kept.');
+                } else if (Array.isArray(result?.cleanup_failed_ids) && result.cleanup_failed_ids.length > 0) {
+                    options.onCleanupWarning('Images were removed from the dataset, but some local files could not be deleted.');
+                }
+            }
+        } catch {
+            return false;
+        }
         setImages((prev) => prev.filter((image) => !imageIds.includes(image.id)));
         if (pendingRef.current.length > 0) {
             const remaining = pendingRef.current.filter((item) => !imageIds.includes(item.imageId));
@@ -2411,6 +2598,47 @@ export const ProjectDataset = () => {
             setPreviewImageId(null);
         }
         return true;
+    };
+
+    const selectDetectionThumbnail = (id: string, extendSelection: boolean) => {
+        setDetectionBulkDeleteError(null);
+        if (!extendSelection) {
+            setDetectionDeleteSelection(new Set([id]));
+            setActiveImageId(id);
+            return;
+        }
+        setDetectionDeleteSelection((previous) => {
+            const next = new Set(previous);
+            if (next.has(id)) next.delete(id);
+            else next.add(id);
+            return next;
+        });
+    };
+
+    const handleDeleteSelectedDetectionImages = async () => {
+        if (detectionBulkDeleting || selectedDetectionDeleteIds.length === 0) return;
+        const ids = selectedDetectionDeleteIds;
+        const description = detectionTab === 'labeled' ? 'labeled' : 'unlabeled';
+        const warning = detectionTab === 'labeled' ? ' Their annotations will also be deleted.' : '';
+        if (!window.confirm(`Delete ${ids.length} ${description} image(s) from this dataset?${warning}`)) return;
+        setDetectionBulkDeleting(true);
+        setDetectionBulkDeleteError(null);
+        try {
+            if (await handleDeleteImages(ids, {
+                skipConfirmation: true,
+                onCleanupWarning: setDetectionBulkDeleteError
+            })) {
+                setDetectionDeleteSelection((previous) => {
+                    const next = new Set(previous);
+                    ids.forEach((id) => next.delete(id));
+                    return next;
+                });
+            } else {
+                setDetectionBulkDeleteError('Could not delete the selected images. Try again.');
+            }
+        } finally {
+            setDetectionBulkDeleting(false);
+        }
     };
 
     const handleResolveDuplicates = async (action: DuplicateResolutionAction) => {
@@ -2593,6 +2821,12 @@ export const ProjectDataset = () => {
 
     const updateBoxes = async (imageId: string, boxes: BoundingBox[]) => {
         if (!projectId) return;
+        // The service accepts a suggestion by writing a complete box list.
+        // Do not send a competing edit for the same image until it returns.
+        if (acceptingSingleBoxRef.current === imageId) {
+            setDetectionError('Wait for the selected suggestion to finish saving, then try again.');
+            return;
+        }
         setImages((prev) =>
             prev.map((image) => (image.id === imageId ? { ...image, boxes } : image))
         );
@@ -2760,6 +2994,18 @@ export const ProjectDataset = () => {
         if (!ctx) return;
         ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+        const strokeBox = (x: number, y: number, w: number, h: number, color: string, width: number, dashed = false) => {
+            ctx.save();
+            if (dashed) ctx.setLineDash([7, 5]);
+            ctx.strokeStyle = getBoxOutlineHalo(color);
+            ctx.lineWidth = width + 2;
+            ctx.strokeRect(x, y, w, h);
+            ctx.strokeStyle = color;
+            ctx.lineWidth = width;
+            ctx.strokeRect(x, y, w, h);
+            ctx.restore();
+        };
+
         const displayBoxes = getDisplayBoxes(boxes);
         const allBoxes = draft ? [...displayBoxes, draft] : displayBoxes;
         allBoxes.forEach((box, index) => {
@@ -2771,9 +3017,7 @@ export const ProjectDataset = () => {
             const isEditing = editingBoxIndex !== null && editingBoxIndex === index && !draft;
             ctx.fillStyle = getBoxOverlayFill(index, isEditing);
             ctx.fillRect(x, y, w, h);
-            ctx.strokeStyle = color;
-            ctx.lineWidth = isEditing ? 3 : 2;
-            ctx.strokeRect(x, y, w, h);
+            strokeBox(x, y, w, h, color, isEditing ? 3 : 2);
             if (isEditing) {
                 const handleRadius = 4;
                 const handlePoints = getBoxHandlePoints(x, y, x + w, y + h);
@@ -2787,11 +3031,7 @@ export const ProjectDataset = () => {
                     ctx.stroke();
                 });
             }
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
-            ctx.fillRect(x, Math.max(y - 18, 0), 86, 16);
-            ctx.fillStyle = color;
-            ctx.font = '11px JetBrains Mono, monospace';
-            ctx.fillText(classMap.get(box.class_id) || `Class ${box.class_id}`, x + 4, Math.max(y - 6, 10));
+
         });
 
         // Suggested boxes (pre-annotation): dashed outline, distinct from
@@ -2805,22 +3045,7 @@ export const ProjectDataset = () => {
             const color = suggestionBox.dataset_class_id !== null
                 ? (classColorMap.get(suggestionBox.dataset_class_id) || '#2fb8ff')
                 : '#f59e0b';
-            ctx.save();
-            ctx.setLineDash([6, 4]);
-            ctx.strokeStyle = color;
-            ctx.lineWidth = 2;
-            ctx.strokeRect(x, y, w, h);
-            ctx.setLineDash([]);
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
-            ctx.fillRect(x, Math.max(y - 18, 0), 86, 16);
-            ctx.fillStyle = color;
-            ctx.font = '11px JetBrains Mono, monospace';
-            ctx.fillText(
-                `${suggestionBox.class_name} ${Math.round(suggestionBox.confidence * 100)}%`,
-                x + 4,
-                Math.max(y - 6, 10)
-            );
-            ctx.restore();
+            strokeBox(x, y, w, h, color, 2, true);
         });
     };
 
@@ -2852,7 +3077,8 @@ export const ProjectDataset = () => {
 
     const handleMouseDown = (event: React.MouseEvent<HTMLDivElement, MouseEvent>) => {
         if (event.button !== 0) return;
-        if (!selectedImage) return;
+        if (!selectedImage || acceptingSingleBoxRef.current) return;
+        setInlineBoxTarget(null);
         event.preventDefault();
         const point = getRelativePoint(event);
         if (!point) return;
@@ -2885,7 +3111,13 @@ export const ProjectDataset = () => {
         // normal box, editable with the handles like any other box).
         const suggestedHitIndex = findSuggestedBoxIndexAtPoint(point);
         if (suggestedHitIndex !== null) {
-            void handleAcceptSingleDetectionBox(suggestedHitIndex);
+            const box = canvasSuggestionBoxes[suggestedHitIndex];
+            setDetectionError(null);
+            if (box.dataset_class_id === null) {
+                setInlineBoxTarget({ kind: 'suggestion', index: suggestedHitIndex, imageId: selectedImage.id, box, updatedAt: selectedDetectionSuggestion?.updated_at });
+            } else {
+                void handleAcceptSingleDetectionBox(suggestedHitIndex);
+            }
             return;
         }
 
@@ -3019,6 +3251,148 @@ export const ProjectDataset = () => {
         await updateBoxes(selectedImage.id, nextBoxes);
         setEditingBoxIndex(null);
         setEditingBoxDraft(null);
+    };
+
+    useEffect(() => {
+        if (!inlineBoxTarget || inlineBoxSaving || classes.length === 0) return;
+        inlineBoxSelectRef.current?.focus({ preventScroll: true });
+    }, [inlineBoxTarget, inlineBoxSaving, classes.length]);
+
+    const dismissInlineBoxPicker = () => {
+        setInlineBoxTarget(null);
+        const trigger = inlineBoxTriggerRef.current;
+        if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+        inlineBoxTriggerRef.current = null;
+    };
+
+    const chooseInlineBoxClass = async (classId: number) => {
+        const target = inlineBoxTarget;
+        if (!target || !selectedImage || selectedImage.id !== target.imageId ||
+            !classMap.has(classId) || acceptingSingleBoxRef.current) return;
+        if (target.kind === 'saved') {
+            const currentBox = selectedImage.boxes[target.index];
+            if (!currentBox || (['x', 'y', 'w', 'h', 'class_id'] as const).some(
+                (key) => currentBox[key] !== target.box[key]
+            )) {
+                setDetectionError('The selected box changed. Click its label and try again.');
+                setInlineBoxTarget(null);
+                return;
+            }
+            if (currentBox.class_id !== classId) {
+                const nextBoxes = selectedImage.boxes.slice();
+                nextBoxes[target.index] = { ...currentBox, class_id: classId };
+                setEditingBoxDraft(null);
+                setDetectionError(null);
+                await updateBoxes(selectedImage.id, nextBoxes);
+            }
+            dismissInlineBoxPicker();
+        } else {
+            const currentBox = canvasSuggestionBoxes[target.index];
+            if (currentBox !== target.box && (target.updatedAt === undefined ||
+                target.updatedAt !== selectedDetectionSuggestion?.updated_at)) {
+                setDetectionError('Suggestions changed. Click the label again.');
+                setInlineBoxTarget(null);
+                return;
+            }
+            if (await handleAcceptSingleDetectionBox(target.index, classId, target.updatedAt)) {
+                setInlineBoxTarget((current) => current === target ? null : current);
+            }
+        }
+    };
+
+    const renderInlineBoxLabels = (image: DatasetImage, previewSurface = false) => {
+        const savedTargets: InlineBoxTarget[] = image.boxes.map((box, index) => ({
+            kind: 'saved', index, imageId: image.id, box
+        }));
+        const suggestionTargets: InlineBoxTarget[] = canvasSuggestionBoxes.map((box, index) => ({
+            kind: 'suggestion', index, imageId: image.id, box, updatedAt: selectedDetectionSuggestion?.updated_at
+        }));
+        const labelStyle = (box: { x: number; y: number }) => ({
+            left: `clamp(0px, ${box.x * 100}%, max(0px, calc(100% - 8rem)))`,
+            top: `max(0px, calc(${box.y * 100}% - 1.2rem))`
+        });
+        const current = previewSurface === isDetectionPreviewOpen && inlineBoxTarget?.imageId === image.id
+            ? inlineBoxTarget
+            : null;
+        return (
+            <>
+                {[...savedTargets, ...suggestionTargets].map((target) => {
+                    const isSuggestion = target.kind === 'suggestion';
+                    const classId = isSuggestion ? target.box.dataset_class_id : target.box.class_id;
+                    const name = isSuggestion ? target.box.class_name : (classMap.get(target.box.class_id) || `Class ${target.box.class_id}`);
+                    const label = isSuggestion ? `${name} ${Math.round(target.box.confidence * 100)}%` : name;
+                    const color = classId === null ? '#f59e0b' : (classColorMap.get(classId) || '#2fb8ff');
+                    return (
+                        <button
+                            type="button"
+                            key={`${target.kind}-${target.index}`}
+                            aria-label={`Change class for ${isSuggestion ? 'suggested' : 'saved'} box ${target.index + 1}: ${name}`}
+                            aria-expanded={current?.kind === target.kind && current.index === target.index}
+                            title={`Change class: ${label}`}
+                            disabled={inlineBoxSaving}
+                            className="absolute z-[1] flex max-w-[8rem] items-center gap-1 rounded border border-white/35 bg-[#101723] px-1 text-left text-[11px] font-semibold leading-[18px] text-white shadow-sm focus-visible:z-[3] focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
+                            style={labelStyle(target.box)}
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onMouseUp={(event) => {
+                                if (!isDrawing && !resizeDrag) event.stopPropagation();
+                            }}
+                            onClick={(event) => {
+                                inlineBoxTriggerRef.current = event.currentTarget;
+                                if (target.kind === 'saved') {
+                                    setEditingBoxIndex(target.index);
+                                    setEditingBoxDraft(null);
+                                }
+                                setDetectionError(null);
+                                setInlineBoxTarget(target);
+                            }}
+                        >
+                            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full border border-white/50" style={{ backgroundColor: color }} />
+                            <span className="truncate">{label}</span>
+                        </button>
+                    );
+                })}
+                {current && (
+                    <div
+                        className="absolute z-10 w-48 max-w-full space-y-1 rounded-lg border border-accent-primary/60 bg-graphite-900 p-2 shadow-xl"
+                        style={{
+                            left: `clamp(0px, ${current.box.x * 100}%, calc(100% - 12rem))`,
+                            top: `clamp(0px, ${current.box.y * 100}%, calc(100% - 4rem))`
+                        }}
+                        onMouseDown={(event) => event.stopPropagation()}
+                        onMouseUp={(event) => event.stopPropagation()}
+                        onKeyDown={(event) => {
+                            if (event.key === 'Escape') {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                dismissInlineBoxPicker();
+                            }
+                        }}
+                    >
+                        <div className="flex items-center justify-between gap-1 text-xs text-bone">
+                            {current.kind === 'suggestion' ? 'Keep suggestion as…' : 'Change box class'}
+                            <button type="button" aria-label="Close class picker" onClick={dismissInlineBoxPicker}>
+                                <X size={12} />
+                            </button>
+                        </div>
+                        <select
+                            ref={inlineBoxSelectRef}
+                            aria-label="Box class"
+                            value=""
+                            disabled={inlineBoxSaving || classes.length === 0}
+                            className="w-full rounded border border-graphite-700 bg-graphite-900 px-1 py-1 text-sm text-bone"
+                            onChange={(event) => {
+                                const value = event.target.value;
+                                if (value !== '') void chooseInlineBoxClass(Number(value));
+                            }}
+                        >
+                            <option value="" disabled>{inlineBoxSaving ? 'Saving…' : (classes.length ? 'Choose class…' : 'Add a dataset class first')}</option>
+                            {classes.map((cls) => <option key={cls.id} value={cls.id}>{cls.name}</option>)}
+                        </select>
+                        {detectionError && <p role="alert" className="text-xs text-accent-error">{detectionError}</p>}
+                    </div>
+                )}
+            </>
+        );
     };
 
     const goToPreviousDetectionImage = useCallback(() => {
@@ -3293,6 +3667,58 @@ export const ProjectDataset = () => {
 
     return (
         <div className="animate-fade-in space-y-6">
+            <dialog
+                ref={classColorDialogRef}
+                aria-labelledby="class-color-dialog-title"
+                className="m-auto w-[min(26rem,90vw)] rounded-xl border border-graphite-700 bg-graphite-900 p-5 text-bone shadow-2xl backdrop:bg-black/65"
+                onCancel={(event) => {
+                    event.preventDefault();
+                    if (!classColorSaving) setClassColorEditor(null);
+                }}
+                onKeyDown={(event) => event.stopPropagation()}
+            >
+                {activeClassColorEditor && (
+                    <div className="space-y-4">
+                        <div>
+                            <h3 id="class-color-dialog-title" className="text-base font-semibold">Color for {activeClassColorEditor.name}</h3>
+                            <p className="text-sm text-secondary">Applies to all images in this project.</p>
+                        </div>
+                        <div className="flex flex-wrap gap-2" aria-label="Suggested colors">
+                            {CLASS_COLOR_PALETTE.map(([name, color]) => (
+                                <button
+                                    key={color}
+                                    type="button"
+                                    title={name}
+                                    aria-label={name}
+                                    aria-pressed={activeClassColorEditor.color.toLowerCase() === color}
+                                    disabled={classColorSaving}
+                                    className="h-7 w-7 rounded-full border border-white/45 outline-offset-2 aria-pressed:outline aria-pressed:outline-2 aria-pressed:outline-white"
+                                    style={{ backgroundColor: color }}
+                                    onClick={() => setClassColorEditor({ ...activeClassColorEditor, color })}
+                                />
+                            ))}
+                        </div>
+                        <label className="flex items-center gap-3 text-sm">
+                            <input
+                                type="color"
+                                value={activeClassColorEditor.color}
+                                disabled={classColorSaving}
+                                onChange={(event) => setClassColorEditor({ ...activeClassColorEditor, color: event.target.value })}
+                                className="h-8 w-10 cursor-pointer border border-graphite-700 bg-graphite-900"
+                            />
+                            Custom color <span className="font-mono text-secondary">{activeClassColorEditor.color}</span>
+                        </label>
+                        {classColorError && <p className="text-xs text-accent-error" role="alert">{classColorError}</p>}
+                        <div className="flex justify-end gap-2">
+                            <Button variant="secondary" disabled={classColorSaving} onClick={() => setClassColorEditor(null)}>Cancel</Button>
+                            <Button variant="primary" disabled={classColorSaving} onClick={() => void saveProjectClassColor()}>
+                                {classColorSaving ? 'Saving…' : 'Save color'}
+                            </Button>
+                        </div>
+                    </div>
+                )}
+            </dialog>
+
             <header>
                 <div className="text-xs uppercase tracking-[0.6em] text-haze">Dataset</div>
                 <h2 className="text-3xl font-semibold">Build and label</h2>
@@ -3531,7 +3957,7 @@ export const ProjectDataset = () => {
                                                 ]}
                                                 value={detectionEngine}
                                                 onChange={(e) => void handleDetectionEngineChange(e.target.value as 'yolo' | 'football')}
-                                                disabled={detectionLoadingModels || detectionDownloading || detectionRunning}
+                                                disabled={detectionLoadingModels || detectionDownloading || detectionRunning || detectionReplacingClasses || detectionAddingFootballClasses}
                                             />
                                             {detectionEngine === 'yolo' ? (
                                                 <Select
@@ -3542,7 +3968,7 @@ export const ProjectDataset = () => {
                                                         : [{ value: '', label: detectionLoadingModels ? 'Loading models...' : 'No YOLO model available' }]}
                                                     value={detectionModelSize}
                                                     onChange={(e) => void handleDetectionModelChange(e.target.value)}
-                                                    disabled={detectionLoadingModels || detectionDownloading || detectionRunning}
+                                                    disabled={detectionLoadingModels || detectionDownloading || detectionRunning || detectionReplacingClasses || detectionAddingFootballClasses}
                                                 />
                                             ) : (
                                                 <div>
@@ -3579,7 +4005,7 @@ export const ProjectDataset = () => {
                                                 size="sm"
                                                 variant="secondary"
                                                 onClick={runDetectionAutoLabel}
-                                                disabled={ingesting || detectionLoadingModels || !detectionModelKey || detectionRunning || detectionDownloading || preAnnotationTargetCount === 0}
+                                                disabled={ingesting || detectionLoadingModels || !detectionModelKey || detectionRunning || detectionDownloading || detectionReplacingClasses || detectionAddingFootballClasses || preAnnotationTargetCount === 0}
                                             >
                                                 {detectionRunning ? 'Suggesting...' : detectionDownloading ? 'Downloading model...' : 'Suggest boxes'}
                                             </Button>
@@ -3622,14 +4048,33 @@ export const ProjectDataset = () => {
                                                     size="sm"
                                                     variant="ghost"
                                                     onClick={() => void handleAddFootballClasses()}
-                                                    disabled={detectionAddingFootballClasses || detectionRunning}
+                                                    disabled={ingesting || detectionModelClasses.length === 0 || detectionAddingFootballClasses || detectionReplacingClasses || detectionRunning}
                                                 >
                                                     {detectionAddingFootballClasses ? 'Adding classes...' : 'Add football classes'}
                                                 </Button>
-                                                <span className="text-[11px] text-secondary">
-                                                    Classes: {footballClasses.join(', ')}
-                                                </span>
                                             </div>
+                                        </div>
+                                    )}
+                                    {detectionModelClasses.length > 0 && (
+                                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                                            <Button
+                                                size="sm"
+                                                variant="secondary"
+                                                onClick={() => void handleUseDetectionModelClasses()}
+                                                disabled={ingesting || detectionAddingFootballClasses || detectionReplacingClasses || detectionRunning || detectionDownloading}
+                                            >
+                                                {detectionReplacingClasses ? 'Updating classes...' : 'Use model classes'}
+                                            </Button>
+                                            {detectionModelClasses.length <= 8 ? (
+                                                <span className="text-[11px] text-secondary">
+                                                    Classes: {detectionModelClasses.join(', ')}
+                                                </span>
+                                            ) : (
+                                                <details className="text-[11px] text-secondary">
+                                                    <summary className="cursor-pointer">Preview {detectionModelClasses.length} classes</summary>
+                                                    <p className="mt-1">{detectionModelClasses.join(', ')}</p>
+                                                </details>
+                                            )}
                                         </div>
                                     )}
                                 </>
@@ -3872,7 +4317,7 @@ export const ProjectDataset = () => {
                                     key={cls.id}
                                     className="flex items-center gap-2 border-2 border-graphite-700 px-3 py-1 text-xs uppercase tracking-[0.3em]"
                                 >
-                                    <span className="h-2 w-2 rounded-full" style={{ background: cls.color || '#2fb8ff' }} />
+                                    {renderClassColorSwatch(cls, 'classes')}
                                     {cls.name}
                                     <button onClick={() => handleRemoveClass(cls.id)} aria-label="Remove class">
                                         <X size={12} />
@@ -4104,10 +4549,7 @@ export const ProjectDataset = () => {
                                                     key={`balance-${item.id}`}
                                                     className="flex items-center gap-3 text-[10px] uppercase tracking-[0.32em] text-secondary"
                                                 >
-                                                    <span
-                                                        className="h-2 w-2 rounded-full"
-                                                        style={{ backgroundColor: item.color || '#2fb8ff' }}
-                                                    />
+                                                    {renderClassColorSwatch(item, 'balance')}
                                                     <span className="min-w-[72px] max-w-[140px] truncate">
                                                         {index < 9 ? `${index + 1}. ` : ''}{item.name}
                                                     </span>
@@ -4740,6 +5182,7 @@ export const ProjectDataset = () => {
                                                     }}
                                                 />
                                                 <canvas ref={previewCanvasRef} className="absolute left-0 top-0 pointer-events-none" />
+                                                {renderInlineBoxLabels(selectedImage, true)}
                                                 <button
                                                     type="button"
                                                     className={clsx('preview-nav-button preview-nav-prev', !canGoPrevDetectionPreview && 'preview-nav-button-disabled')}
@@ -4947,7 +5390,7 @@ export const ProjectDataset = () => {
                                     </div>
                                 )}
                                 <div className="mt-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
-                                    Tip: click a dashed box to keep it, then resize it with the handles like any other box.
+                                    Tip: click a box label on the image to change its class. Click the body of a dashed box to keep its suggested class.
                                 </div>
                             </div>
 
@@ -5084,10 +5527,7 @@ export const ProjectDataset = () => {
                                                         key={`detection-balance-${item.id}`}
                                                         className="flex items-center gap-3 text-[10px] uppercase tracking-[0.32em] text-secondary"
                                                     >
-                                                        <span
-                                                            className="h-2 w-2 rounded-full"
-                                                            style={{ backgroundColor: item.color || '#2fb8ff' }}
-                                                        />
+                                                        {renderClassColorSwatch(item, 'balance')}
                                                         <span className="min-w-[72px] max-w-[130px] truncate">
                                                             {index < 9 ? `${index + 1}. ` : ''}{item.name}
                                                         </span>
@@ -5109,6 +5549,34 @@ export const ProjectDataset = () => {
                                         )}
                                     </div>
 
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-xs text-secondary" aria-live="polite">
+                                            {selectedDetectionDeleteIds.length} selected
+                                        </span>
+                                        <Button
+                                            size="sm"
+                                            variant="secondary"
+                                            onClick={() => setDetectionDeleteSelection(new Set())}
+                                            disabled={detectionBulkDeleting || selectedDetectionDeleteIds.length === 0}
+                                        >
+                                            Clear selection
+                                        </Button>
+                                        <Button
+                                            size="sm"
+                                            variant="secondary"
+                                            className="border-accent-error/60 text-accent-error hover:text-white"
+                                            onClick={() => void handleDeleteSelectedDetectionImages()}
+                                            disabled={detectionBulkDeleting || selectedDetectionDeleteIds.length === 0}
+                                        >
+                                            {detectionBulkDeleting ? 'Deleting…' : 'Delete selected'}
+                                        </Button>
+                                    </div>
+                                    <p className="text-[11px] text-secondary">
+                                        Click a thumbnail to open and select it. Shift+click to add or remove it from the selection.
+                                    </p>
+                                    {detectionBulkDeleteError && (
+                                        <p className="text-xs text-accent-error" role="alert">{detectionBulkDeleteError}</p>
+                                    )}
                                     <div
                                         ref={detectionGridRef}
                                         className="grid gap-2 max-h-[460px] overflow-y-auto pr-1"
@@ -5117,51 +5585,56 @@ export const ProjectDataset = () => {
                                         {renderedDetectionImages.map((image, index) => (
                                             <div
                                                 key={image.id}
-                                                onClick={() => setActiveImageId(image.id)}
-                                                onKeyDown={(event) => {
-                                                    if (event.key === 'Enter' || event.key === ' ') {
-                                                        event.preventDefault();
-                                                        setActiveImageId(image.id);
-                                                    }
-                                                }}
-                                                role="button"
-                                                tabIndex={0}
                                                 className={clsx(
                                                     'image-card relative text-left',
-                                                    activeImageId === image.id && 'image-card-selected'
+                                                    activeImageId === image.id && 'image-card-selected',
+                                                    detectionDeleteSelection.has(image.id) && 'outline outline-1 -outline-offset-4 outline-amber-400'
                                                 )}
                                             >
-                                                <span className="absolute left-2 top-2 rounded-full border border-graphite-700/70 bg-graphite-900 px-2 py-0.5 text-[10px] uppercase tracking-[0.3em] text-secondary">
-                                                    {index + 1}
-                                                </span>
                                                 <button
                                                     type="button"
-                                                    className="absolute right-2 top-2 z-20 inline-flex h-6 w-6 items-center justify-center rounded-full border border-graphite-700/70 bg-graphite-900/90 text-secondary transition hover:border-accent-primary hover:text-bone"
-                                                    title="Open preview"
-                                                    onClick={(event) => {
+                                                    aria-label={`Open image ${index + 1} for labeling`}
+                                                    aria-current={activeImageId === image.id ? 'true' : undefined}
+                                                    aria-pressed={detectionDeleteSelection.has(image.id)}
+                                                    disabled={detectionBulkDeleting}
+                                                    onClick={(event) => selectDetectionThumbnail(image.id, event.shiftKey)}
+                                                    onKeyDown={(event) => {
+                                                        if (!event.shiftKey || (event.key !== 'Enter' && event.key !== ' ')) return;
                                                         event.preventDefault();
-                                                        event.stopPropagation();
-                                                        openDetectionPreview(image.id);
+                                                        if (!event.repeat) selectDetectionThumbnail(image.id, true);
                                                     }}
+                                                    className="block w-full text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent-primary"
+                                                >
+                                                    <span className="mb-1 flex min-h-6 items-center gap-2 pr-8">
+                                                        <span className="text-[10px] tabular-nums text-secondary">{index + 1}</span>
+                                                        {image.detection_done && (
+                                                            <span className="truncate text-[10px] uppercase text-accent-success">Done</span>
+                                                        )}
+                                                        {detectionDeleteSelection.has(image.id) && (
+                                                            <span className="text-[10px] uppercase text-amber-300">Selected</span>
+                                                        )}
+                                                    </span>
+                                                    <img
+                                                        src={getImageThumbnailSrc(image, 256)}
+                                                        alt={image.id}
+                                                        className="h-24 w-full object-cover bg-graphite-950/70"
+                                                        loading="lazy"
+                                                        decoding="async"
+                                                    />
+                                                    <span className="mt-2 flex items-center justify-between gap-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
+                                                        <span className="truncate">{image.id}</span>
+                                                        <span>{image.boxes.length}</span>
+                                                    </span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className="absolute right-2 top-2 inline-flex h-6 w-6 items-center justify-center rounded-full border border-graphite-700/70 bg-graphite-900/90 text-secondary transition hover:border-accent-primary hover:text-bone"
+                                                    aria-label={`Open preview for image ${index + 1}`}
+                                                    title="Open preview"
+                                                    onClick={() => openDetectionPreview(image.id)}
                                                 >
                                                     <Search size={12} />
                                                 </button>
-                                                {image.detection_done && (
-                                                    <span className="absolute right-10 top-2 rounded-full border border-accent-success/50 bg-graphite-900 px-2 py-0.5 text-[10px] uppercase tracking-[0.3em] text-accent-success">
-                                                        Done
-                                                    </span>
-                                                )}
-                                                <img
-                                                    src={getImageThumbnailSrc(image, 256)}
-                                                    alt={image.id}
-                                                    className="h-24 w-full object-cover bg-graphite-950/70"
-                                                    loading="lazy"
-                                                    decoding="async"
-                                                />
-                                                <div className="mt-2 flex items-center justify-between gap-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
-                                                    <span className="truncate">{image.id}</span>
-                                                    <span>{image.boxes.length}</span>
-                                                </div>
                                             </div>
                                         ))}
                                         {canLoadMoreDetection && (
@@ -5325,6 +5798,7 @@ export const ProjectDataset = () => {
                                                     }}
                                                 />
                                                 <canvas ref={canvasRef} className="absolute left-0 top-0 pointer-events-none" />
+                                                {renderInlineBoxLabels(selectedImage)}
                                             </div>
                                         ) : (
                                             <div className="text-secondary text-sm">Select an image to start labeling.</div>

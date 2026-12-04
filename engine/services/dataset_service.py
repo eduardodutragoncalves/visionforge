@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -363,10 +364,17 @@ class DatasetService:
                     dataset_images.extend(added)
                     dataset["root_path"] = str(dataset_dir)
                     dataset["updated_at"] = _now()
-                    manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+                    # SQLite is authoritative. A marker failure after commit
+                    # must not enter rollback and remove files the rows now reference.
+                    manifests.save_manifest(
+                        paths.get_dataset_manifest_path(project_id), dataset, "dataset", marker_required=False
+                    )
             except Exception:
                 for file in published:
-                    file.unlink(missing_ok=True)
+                    try:
+                        file.unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning("Could not clean up uncommitted import file: %s", file, exc_info=True)
                 raise
 
         return {
@@ -411,7 +419,7 @@ class DatasetService:
     def update_classes(self, project_id: str, classes: List[Dict[str, Any]]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
         existing = {c["name"]: c for c in dataset.get("classes", [])}
-        next_id = max([c["id"] for c in dataset.get("classes", [])] + [-1]) + 1
+        next_id = self._next_dataset_class_id(dataset)
 
         normalized = []
         for idx, item in enumerate(classes):
@@ -429,6 +437,105 @@ class DatasetService:
             normalized.append({"id": class_id, "name": name, "color": color})
 
         dataset["classes"] = normalized
+        dataset["next_class_id"] = max([next_id, *(cls["id"] + 1 for cls in normalized)])
+        dataset["updated_at"] = _now()
+        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        return dataset
+
+    def update_class_color(self, project_id: str, class_id: int, color: str) -> Dict[str, Any]:
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            raise ValueError("Choose a color in #RRGGBB format.")
+        dataset = self._load_or_create_dataset(project_id)
+        target = next((entry for entry in dataset.get("classes", []) if entry["id"] == class_id), None)
+        if target is None:
+            raise ValueError("This class no longer exists in the project.")
+        color = color.lower()
+        if target.get("color") != color:
+            target["color"] = color
+            dataset["updated_at"] = _now()
+            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        return target
+
+    @staticmethod
+    def _next_dataset_class_id(dataset: Dict[str, Any]) -> int:
+        return max([
+            dataset.get("next_class_id", 0),
+            *(cls["id"] + 1 for cls in dataset.get("classes", [])),
+        ])
+
+    def replace_detection_model_classes(
+        self, project_id: str, model_names: List[str], expected_classes: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Replace the list, never reinterpreting or rewriting saved annotations."""
+        dataset = self._load_or_create_dataset(project_id)
+        if dataset.get("task") != "detection":
+            raise ValueError("Model classes can only replace classes in a detection dataset.")
+
+        current = dataset.get("classes", [])
+        snapshot = [{"id": cls["id"], "name": cls["name"]} for cls in current]
+        if snapshot != expected_classes:
+            raise ValueError("Dataset classes changed while you were reviewing them. Reload and try again.")
+
+        native_names = [name.strip() for name in model_names]
+        native_keys = {name.lower() for name in native_names}
+        if not native_names or "" in native_keys or len(native_keys) != len(native_names):
+            raise ValueError("This model does not have a verified, unambiguous class list.")
+
+        used = set()
+        for image in dataset.get("images", []):
+            used.update(image.get("labels") or [])
+            used.update(box["class_id"] for box in (image.get("boxes") or []))
+
+        by_id = {cls["id"]: cls for cls in current}
+        if len(by_id) != len(current):
+            raise ValueError("Dataset classes contain duplicate IDs. Fix them before replacing the class list.")
+        used_groups: Dict[str, List[int]] = {}
+        incompatible = []
+        for class_id in used:
+            if class_id not in by_id:
+                incompatible.append(f"unknown class ID {class_id}")
+                continue
+            cls = by_id[class_id]
+            key = cls["name"].strip().lower()
+            if key not in native_keys:
+                incompatible.append(cls["name"])
+            else:
+                used_groups.setdefault(key, []).append(class_id)
+        for key, ids in used_groups.items():
+            if len(ids) > 1:
+                incompatible.append(f"{key} (multiple IDs)")
+        if incompatible:
+            names = ", ".join(sorted(set(incompatible), key=str.lower))
+            raise ValueError(
+                f"Cannot replace classes: saved annotations use {names}. "
+                "Keep the existing classes, or reclassify those annotations before replacing the list."
+            )
+
+        by_name: Dict[str, Dict[str, Any]] = {}
+        for cls in current:
+            by_name.setdefault(cls["name"].strip().lower(), cls)
+        for key, ids in used_groups.items():
+            by_name[key] = by_id[ids[0]]
+
+        next_id = self._next_dataset_class_id(dataset)
+        replacement = []
+        for index, name in enumerate(native_names):
+            existing = by_name.get(name.lower())
+            if existing is not None:
+                class_id = existing["id"]
+            else:
+                class_id = next_id
+                next_id += 1
+            replacement.append({
+                "id": class_id,
+                "name": name,
+                "color": (existing or {}).get("color") or _assign_color(index),
+            })
+
+        if replacement == current:
+            return dataset
+        dataset["classes"] = replacement
+        dataset["next_class_id"] = next_id
         dataset["updated_at"] = _now()
         manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
         return dataset
@@ -741,36 +848,65 @@ class DatasetService:
         dataset = self._load_or_create_dataset(project_id)
         images = dataset.get("images", [])
         images_by_id = {image["id"]: image for image in images}
-        dataset_dir = paths.get_project_dataset_dir(project_id).resolve()
-
-        deleted_ids = []
-        missing_ids = []
-
-        for image_id in image_ids:
-            target = images_by_id.get(image_id)
-            if not target:
-                missing_ids.append(image_id)
-                continue
-            image_path = Path(target["path"])
-            resolved_path = image_path.resolve()
-            if str(resolved_path).startswith(str(dataset_dir)) and resolved_path.exists():
-                try:
-                    resolved_path.unlink()
-                except OSError:
-                    logger.warning("Unable to delete image file: %s", resolved_path)
-            self._cleanup_thumbnail_cache(project_id, image_id)
-            deleted_ids.append(image_id)
+        requested_ids = list(dict.fromkeys(image_ids))
+        deleted_ids = [image_id for image_id in requested_ids if image_id in images_by_id]
+        missing_ids = [image_id for image_id in requested_ids if image_id not in images_by_id]
+        cleanup_deferred = False
+        cleanup_failed_ids = []
 
         if deleted_ids:
-            dataset["images"] = [img for img in images if img["id"] not in set(deleted_ids)]
+            deleted_set = set(deleted_ids)
+            remaining = [image for image in images if image["id"] not in deleted_set]
+            dataset_dir = paths.get_project_dataset_dir(project_id).resolve()
+            kept_paths = {Path(image["path"]).resolve() for image in remaining}
+            cleanup = {
+                image_id: Path(images_by_id[image_id]["path"]).resolve() for image_id in deleted_ids
+            }
+            dataset["images"] = remaining
             dataset["updated_at"] = _now()
-            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+            manifest_path = paths.get_dataset_manifest_path(project_id)
+            try:
+                # Never remove bytes that still belong to an uncommitted manifest.
+                manifests.save_manifest(manifest_path, dataset, "dataset")
+            except Exception:
+                # SQLite may have committed before the filesystem marker failed.
+                # Confirm the durable result; prefer leaving bytes on disk to
+                # deleting them when the outcome of persistence is ambiguous.
+                try:
+                    saved = manifests.load_manifest(manifest_path)
+                except Exception:
+                    logger.warning("Could not verify dataset deletion after a save error", exc_info=True)
+                    raise
+                if any(image["id"] in deleted_set for image in saved.get("images", [])):
+                    raise
+                cleanup_deferred = True
+                logger.warning("Dataset deletion committed; file cleanup was skipped after a save error", exc_info=True)
+
+            if not cleanup_deferred:
+                failed_paths = set()
+                for image_path in set(cleanup.values()):
+                    if image_path in kept_paths or not image_path.is_relative_to(dataset_dir):
+                        continue
+                    try:
+                        if image_path.is_file():
+                            image_path.unlink(missing_ok=True)
+                    except OSError:
+                        failed_paths.add(image_path)
+                        logger.warning("Unable to delete image file: %s", image_path, exc_info=True)
+                cleanup_failed_ids = [image_id for image_id, path in cleanup.items() if path in failed_paths]
+                for image_id in deleted_ids:
+                    try:
+                        self._cleanup_thumbnail_cache(project_id, image_id)
+                    except OSError:
+                        logger.warning("Unable to clean thumbnail for deleted image %s", image_id, exc_info=True)
 
         return {
             "deleted": len(deleted_ids),
             "missing": len(missing_ids),
             "deleted_ids": deleted_ids,
-            "missing_ids": missing_ids
+            "missing_ids": missing_ids,
+            "cleanup_deferred": cleanup_deferred,
+            "cleanup_failed_ids": cleanup_failed_ids,
         }
 
     async def validate_current_dataset(self, project_id: str):

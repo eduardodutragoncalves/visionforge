@@ -135,6 +135,12 @@ python3 scripts/build_installer_kit.py FULL_PUBLISHED_COMMIT_SHA VisionForge-Ins
 
 The kit includes launchers for all three systems and a short Portuguese guide. Use a new output filename if one already exists. GitHub Actions runs the [installer smoke checks](https://github.com/eduardodutragoncalves/visionforge/actions/workflows/installers.yml): launcher `--check` and unit tests, not a full desktop or GPU installation.
 
+### Dataset workflow
+
+- **Ingest:** import images, multiple videos, or folders containing both. The frame interval applies to every video. The result lists media that could not be imported without discarding successful files. In a detection project, run pre-annotation here and click **Review suggestions**.
+- **Model classes:** in Ingest, select a detector and choose **Use model classes**. The Football detector supplies ball, goalkeeper, player and referee. Matching classes keep their annotations; an incompatible class already in use blocks replacement. **Add football classes** keeps the existing list and adds only missing football classes.
+- **Labeling:** click the colored dot next to a class to change its color throughout the project. Click the label above a box to change its class without reopening the image. Click a thumbnail to select one image; Shift-click individual thumbnails to add or remove them in **Labeled** or **Unlabeled**. **Delete selected** asks for confirmation and deletes the selected annotations along with their managed images.
+
 ### Health Check
 
 ```bash
