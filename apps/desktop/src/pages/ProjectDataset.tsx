@@ -112,6 +112,39 @@ interface AutoLabelSuggestion {
     updated_at?: string;
 }
 
+interface DetectionAutoLabelModelOption {
+    id: string;
+    label: string;
+    file: string;
+    download_size_mb: number;
+    description?: string;
+    downloaded: boolean;
+    loaded: boolean;
+}
+
+interface DetectionAutoLabelBox {
+    class_id: number;
+    class_name: string;
+    dataset_class_id: number | null;
+    has_dataset_class: boolean;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    confidence: number;
+}
+
+interface DetectionAutoLabelSuggestion {
+    image_id: string;
+    model_size: string;
+    engine: string;
+    boxes: DetectionAutoLabelBox[];
+    unmapped_boxes: number;
+    status: 'pending' | 'accepted' | 'rejected';
+    created_at?: string;
+    updated_at?: string;
+}
+
 interface AutoLabelProgressState {
     status: 'idle' | 'starting' | 'running' | 'completed' | 'error';
     processed: number;
@@ -342,6 +375,24 @@ export const ProjectDataset = () => {
         progress: 0,
         message: ''
     });
+    const [detectionModels, setDetectionModels] = useState<DetectionAutoLabelModelOption[]>([]);
+    const [detectionModelSize, setDetectionModelSize] = useState('nano');
+    const [detectionDevice, setDetectionDevice] = useState('');
+    const [detectionSuggestionsByImage, setDetectionSuggestionsByImage] = useState<Record<string, DetectionAutoLabelSuggestion>>({});
+    const [detectionLoadingModels, setDetectionLoadingModels] = useState(false);
+    const [detectionDownloading, setDetectionDownloading] = useState(false);
+    const [detectionRunning, setDetectionRunning] = useState(false);
+    const [detectionMinConfidence, setDetectionMinConfidence] = useState(0.7);
+    const [detectionError, setDetectionError] = useState<string | null>(null);
+    const [detectionNotice, setDetectionNotice] = useState<string | null>(null);
+    const [detectionProgress, setDetectionProgress] = useState<AutoLabelProgressState>({
+        status: 'idle',
+        processed: 0,
+        total: 0,
+        progress: 0,
+        message: ''
+    });
+    const [detectionShowSuggestions, setDetectionShowSuggestions] = useState(true);
     const [isAugmentationModalOpen, setIsAugmentationModalOpen] = useState(false);
     const [isAugmenting, setIsAugmenting] = useState(false);
     const [augmentationError, setAugmentationError] = useState<string | null>(null);
@@ -593,6 +644,36 @@ export const ProjectDataset = () => {
         () => autoLabelModels.map((model) => ({ value: model.id, label: model.name || model.id })),
         [autoLabelModels]
     );
+    const detectionModelOptions = useMemo(
+        () => detectionModels.map((model) => ({
+            value: model.id,
+            label: `${model.label} · ${model.download_size_mb} MB${model.downloaded ? ' · downloaded' : ''}`
+        })),
+        [detectionModels]
+    );
+    const selectedDetectionSuggestion = useMemo(
+        () => (selectedImage ? detectionSuggestionsByImage[selectedImage.id] : undefined),
+        [detectionSuggestionsByImage, selectedImage]
+    );
+    const canvasSuggestionBoxes = useMemo(
+        () => (detectionShowSuggestions ? selectedDetectionSuggestion?.boxes ?? [] : []),
+        [detectionShowSuggestions, selectedDetectionSuggestion]
+    );
+    const selectedDetectionSuggestionBoxes = canvasSuggestionBoxes;
+    const selectedDetectionUnmappedCount = useMemo(
+        () => selectedDetectionSuggestionBoxes.filter((box) => !box.has_dataset_class).length,
+        [selectedDetectionSuggestionBoxes]
+    );
+    const pendingDetectionSuggestionIds = useMemo(
+        () => Object.keys(detectionSuggestionsByImage),
+        [detectionSuggestionsByImage]
+    );
+    const pendingDetectionSuggestionCount = pendingDetectionSuggestionIds.length;
+    const selectedDetectionSuggestionIds = useMemo(
+        () => Array.from(selectedIds).filter((id) => Boolean(detectionSuggestionsByImage[id])),
+        [selectedIds, detectionSuggestionsByImage]
+    );
+    const selectedDetectionSuggestionCount = selectedDetectionSuggestionIds.length;
     const renderedClassificationImages = useMemo(
         () => visibleImages.slice(0, classificationRenderCount),
         [visibleImages, classificationRenderCount]
@@ -1294,6 +1375,281 @@ export const ProjectDataset = () => {
         }
     }, [autoLabelModelId, fetchAutoLabelSuggestions, fetchDataset, projectId]);
 
+    const fetchDetectionModels = useCallback(async () => {
+        if (!projectId) return;
+        setDetectionLoadingModels(true);
+        setDetectionError(null);
+        try {
+            const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/autolabel/detection/models`);
+            if (!res.ok) {
+                const text = await res.text();
+                throw new Error(text || 'Failed to load detection models');
+            }
+            const payload = await res.json();
+            const models: DetectionAutoLabelModelOption[] = Array.isArray(payload?.models) ? payload.models : [];
+            setDetectionModels(models);
+            setDetectionDevice(typeof payload?.device?.device === 'string' ? payload.device.device : '');
+            setDetectionModelSize((current) => {
+                if (current && models.some((model) => model.id === current)) return current;
+                return models[0]?.id || 'nano';
+            });
+            if (models.length === 0) {
+                setDetectionSuggestionsByImage({});
+            }
+        } catch (error: any) {
+            setDetectionError(error?.message || 'Failed to load detection models');
+            setDetectionModels([]);
+            setDetectionSuggestionsByImage({});
+        } finally {
+            setDetectionLoadingModels(false);
+        }
+    }, [projectId]);
+
+    const ensureDetectionModelDownloaded = useCallback(async (modelSize: string) => {
+        if (!projectId) return false;
+        const model = detectionModels.find((item) => item.id === modelSize);
+        if (model?.downloaded) return true;
+        setDetectionDownloading(true);
+        setDetectionError(null);
+        try {
+            const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/autolabel/detection/download`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ model_size: modelSize })
+            });
+            if (!res.ok) {
+                const text = await res.text();
+                throw new Error(text || 'Failed to download model');
+            }
+            await fetchDetectionModels();
+            return true;
+        } catch (error: any) {
+            setDetectionError(error?.message || 'Failed to download model');
+            return false;
+        } finally {
+            setDetectionDownloading(false);
+        }
+    }, [detectionModels, fetchDetectionModels, projectId]);
+
+    const handleDetectionModelChange = useCallback(async (modelSize: string) => {
+        setDetectionModelSize(modelSize);
+        setDetectionSuggestionsByImage({});
+        setDetectionNotice(null);
+        await ensureDetectionModelDownloaded(modelSize);
+    }, [ensureDetectionModelDownloaded]);
+
+    const fetchDetectionSuggestions = useCallback(async (modelSize?: string) => {
+        if (!projectId) return;
+        const resolvedSize = (modelSize || detectionModelSize || '').trim();
+        if (!resolvedSize) {
+            setDetectionSuggestionsByImage({});
+            return;
+        }
+        try {
+            const qs = new URLSearchParams({
+                model_size: resolvedSize,
+                status: 'pending',
+                only_unlabeled: 'true'
+            });
+            const res = await fetch(
+                `${API_BASE_URL}/projects/${projectId}/dataset/autolabel/detection/suggestions?${qs.toString()}`
+            );
+            if (!res.ok) {
+                const text = await res.text();
+                throw new Error(text || 'Failed to load detection suggestions');
+            }
+            const payload = await res.json();
+            const suggestions = payload?.suggestions && typeof payload.suggestions === 'object'
+                ? payload.suggestions as Record<string, DetectionAutoLabelSuggestion>
+                : {};
+            setDetectionSuggestionsByImage(suggestions);
+        } catch (error: any) {
+            setDetectionError(error?.message || 'Failed to load detection suggestions');
+            setDetectionSuggestionsByImage({});
+        }
+    }, [detectionModelSize, projectId]);
+
+    const runDetectionAutoLabel = useCallback(async () => {
+        if (!projectId || !detectionModelSize) return;
+        const selectedUnlabeledIds = Array.from(selectedIds).filter((imageId) => {
+            const image = images.find((item) => item.id === imageId);
+            return Boolean(image) && (image?.boxes?.length || 0) === 0 && !image?.detection_done;
+        });
+        const targetIds = selectedUnlabeledIds.length > 0
+            ? selectedUnlabeledIds
+            : images.filter((image) => (image.boxes?.length || 0) === 0 && !image.detection_done).map((image) => image.id);
+        if (targetIds.length === 0) {
+            setDetectionNotice('No images without boxes available for pre-annotation.');
+            return;
+        }
+        const downloaded = await ensureDetectionModelDownloaded(detectionModelSize);
+        if (!downloaded) return;
+        setDetectionRunning(true);
+        setDetectionError(null);
+        setDetectionNotice(null);
+        setDetectionProgress({
+            status: 'starting',
+            processed: 0,
+            total: targetIds.length,
+            progress: 0,
+            message: 'Starting box suggestions...'
+        });
+        try {
+            const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/autolabel/detection/run`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model_size: detectionModelSize,
+                    image_ids: targetIds,
+                    only_unlabeled: true,
+                    min_confidence: Math.max(0, Math.min(1, detectionMinConfidence))
+                })
+            });
+            if (!res.ok) {
+                const text = await res.text();
+                throw new Error(text || 'Box suggestions failed');
+            }
+            const payload = await res.json();
+            setDetectionNotice(
+                `Box suggestions completed: ${payload?.boxes ?? 0} box(es) on ${payload?.suggested_images ?? 0} image(s)` +
+                (Number(payload?.unmapped_boxes || 0) > 0
+                    ? `, ${payload.unmapped_boxes} without a matching class in this dataset`
+                    : '') +
+                `, ${payload?.errors ?? 0} error(s).`
+            );
+            await fetchDetectionSuggestions(detectionModelSize);
+        } catch (error: any) {
+            setDetectionError(error?.message || 'Box suggestions failed');
+            setDetectionProgress((prev) => ({
+                ...prev,
+                status: 'error',
+                message: error?.message || 'Box suggestions failed'
+            }));
+        } finally {
+            setDetectionRunning(false);
+        }
+    }, [detectionMinConfidence, detectionModelSize, ensureDetectionModelDownloaded, fetchDetectionSuggestions, images, projectId, selectedIds]);
+
+    const handleApplyDetectionAction = useCallback(async (action: 'accept' | 'reject' | 'clear') => {
+        if (!projectId || !detectionModelSize) return;
+        if (selectedDetectionSuggestionIds.length === 0) {
+            setDetectionNotice('Select images with suggestions before applying this action.');
+            return;
+        }
+        setDetectionError(null);
+        try {
+            const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/autolabel/detection/apply`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model_size: detectionModelSize,
+                    image_ids: selectedDetectionSuggestionIds,
+                    action
+                })
+            });
+            if (!res.ok) {
+                const text = await res.text();
+                throw new Error(text || 'Failed to apply detection action');
+            }
+            const payload = await res.json();
+            if (action === 'accept') {
+                await fetchDataset();
+            }
+            await fetchDetectionSuggestions(detectionModelSize);
+            setSelectedIds((prev) => {
+                const next = new Set(prev);
+                selectedDetectionSuggestionIds.forEach((id) => next.delete(id));
+                return next;
+            });
+            const label = action === 'accept' ? 'accepted' : action === 'reject' ? 'rejected' : 'cleared';
+            setDetectionNotice(
+                `${payload?.changed ?? 0} suggestion(s) ${label}` +
+                (Number(payload?.boxes_skipped_unmapped || 0) > 0
+                    ? `, ${payload.boxes_skipped_unmapped} box(es) skipped (no matching class)`
+                    : '') +
+                '.'
+            );
+        } catch (error: any) {
+            setDetectionError(error?.message || 'Failed to apply detection action');
+        }
+    }, [detectionModelSize, fetchDataset, fetchDetectionSuggestions, projectId, selectedDetectionSuggestionIds]);
+
+    const handleAcceptDetectionSuggestion = useCallback(async (imageId: string, modelSize?: string) => {
+        if (!projectId) return false;
+        const resolvedSize = String(modelSize || detectionModelSize || '').trim();
+        if (!resolvedSize) return false;
+        setDetectionError(null);
+        try {
+            const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/autolabel/detection/apply`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model_size: resolvedSize,
+                    image_ids: [imageId],
+                    action: 'accept'
+                })
+            });
+            if (!res.ok) {
+                const text = await res.text();
+                throw new Error(text || 'Failed to accept suggestion');
+            }
+            const payload = await res.json();
+            await fetchDataset();
+            await fetchDetectionSuggestions(resolvedSize);
+            setSelectedIds((prev) => {
+                const next = new Set(prev);
+                next.delete(imageId);
+                return next;
+            });
+            if (Number(payload?.changed || 0) > 0) {
+                setDetectionNotice(
+                    `Suggestion accepted (${payload?.boxes_accepted ?? 0} box(es))` +
+                    (Number(payload?.boxes_skipped_unmapped || 0) > 0
+                        ? `, ${payload.boxes_skipped_unmapped} skipped (no matching class)`
+                        : '') +
+                    '.'
+                );
+                return true;
+            }
+            if (Number(payload?.boxes_skipped_unmapped || 0) > 0) {
+                setDetectionNotice('No box accepted: the suggested classes have no match in this dataset. Create the class first.');
+            }
+            return false;
+        } catch (error: any) {
+            setDetectionError(error?.message || 'Failed to accept suggestion');
+            return false;
+        }
+    }, [detectionModelSize, fetchDataset, fetchDetectionSuggestions, projectId]);
+
+    const handleAcceptSingleDetectionBox = useCallback(async (boxIndex: number) => {
+        if (!projectId || !selectedImage) return false;
+        const suggestion = detectionSuggestionsByImage[selectedImage.id];
+        if (!suggestion || !suggestion.boxes[boxIndex]) return false;
+        setDetectionError(null);
+        try {
+            const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/autolabel/detection/apply`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model_size: detectionModelSize,
+                    image_ids: [selectedImage.id],
+                    action: 'accept',
+                    box_index: boxIndex
+                })
+            });
+            if (!res.ok) {
+                const text = await res.text();
+                throw new Error(text || 'Failed to accept suggested box');
+            }
+            await fetchDataset();
+            await fetchDetectionSuggestions(detectionModelSize);
+            return true;
+        } catch (error: any) {
+            setDetectionError(error?.message || 'Failed to accept suggested box');
+            return false;
+        }
+    }, [detectionModelSize, detectionSuggestionsByImage, fetchDataset, fetchDetectionSuggestions, projectId, selectedImage]);
+
     const ensureClassId = async (name: string) => {
         if (!projectId || !dataset) return null;
         const normalized = name.trim();
@@ -1480,6 +1836,21 @@ export const ProjectDataset = () => {
             progress: 0,
             message: ''
         });
+        setDetectionModels([]);
+        setDetectionModelSize('nano');
+        setDetectionDevice('');
+        setDetectionSuggestionsByImage({});
+        setDetectionError(null);
+        setDetectionNotice(null);
+        setDetectionRunning(false);
+        setDetectionDownloading(false);
+        setDetectionProgress({
+            status: 'idle',
+            processed: 0,
+            total: 0,
+            progress: 0,
+            message: ''
+        });
         setAugmentationProgress({
             status: 'idle',
             processed: 0,
@@ -1513,6 +1884,25 @@ export const ProjectDataset = () => {
         }
         void fetchAutoLabelSuggestions(autoLabelModelId);
     }, [autoLabelModelId, dataset?.task, fetchAutoLabelSuggestions]);
+
+    useEffect(() => {
+        if (dataset?.task !== 'detection') {
+            setDetectionModels([]);
+            setDetectionModelSize('nano');
+            setDetectionSuggestionsByImage({});
+            return;
+        }
+        void fetchDetectionModels();
+    }, [dataset?.task, fetchDetectionModels]);
+
+    useEffect(() => {
+        if (dataset?.task !== 'detection') return;
+        if (!detectionModelSize) {
+            setDetectionSuggestionsByImage({});
+            return;
+        }
+        void fetchDetectionSuggestions(detectionModelSize);
+    }, [detectionModelSize, dataset?.task, fetchDetectionSuggestions]);
 
     useEffect(() => {
         if (dataset?.task !== 'classification') return;
@@ -1700,7 +2090,7 @@ export const ProjectDataset = () => {
                     const data = msg.data || {};
                     if (projectId && data.project_id && data.project_id !== projectId) return;
                     const nextStatus = String(data.status || 'running').toLowerCase();
-                    setAutoLabelProgress({
+                    const nextProgress: AutoLabelProgressState = {
                         status: nextStatus === 'completed'
                             ? 'completed'
                             : nextStatus === 'starting'
@@ -1715,9 +2105,17 @@ export const ProjectDataset = () => {
                         suggested: Number(data.suggested || 0),
                         removed: Number(data.removed || 0),
                         errors: Number(data.errors || 0)
-                    });
-                    if (nextStatus === 'completed' || nextStatus === 'error') {
-                        setAutoLabelRunning(false);
+                    };
+                    if (String(data.task || '') === 'detection') {
+                        setDetectionProgress(nextProgress);
+                        if (nextStatus === 'completed' || nextStatus === 'error') {
+                            setDetectionRunning(false);
+                        }
+                    } else {
+                        setAutoLabelProgress(nextProgress);
+                        if (nextStatus === 'completed' || nextStatus === 'error') {
+                            setAutoLabelRunning(false);
+                        }
                     }
                 }
             } catch {
@@ -2318,6 +2716,18 @@ export const ProjectDataset = () => {
         return null;
     };
 
+    const findSuggestedBoxIndexAtPoint = (
+        point: { x: number; y: number; width: number; height: number }
+    ) => {
+        const nx = point.x / point.width;
+        const ny = point.y / point.height;
+        for (let index = canvasSuggestionBoxes.length - 1; index >= 0; index -= 1) {
+            const box = canvasSuggestionBoxes[index];
+            if (nx >= box.x && nx <= box.x + box.w && ny >= box.y && ny <= box.y + box.h) return index;
+        }
+        return null;
+    };
+
     const getDrawingSurface = () => {
         const usePreviewSurface = isDetectionPreviewOpen;
         return {
@@ -2369,13 +2779,42 @@ export const ProjectDataset = () => {
             ctx.font = '11px JetBrains Mono, monospace';
             ctx.fillText(classMap.get(box.class_id) || `Class ${box.class_id}`, x + 4, Math.max(y - 6, 10));
         });
+
+        // Suggested boxes (pre-annotation): dashed outline, distinct from
+        // manual boxes. They are never saved until the user accepts them.
+        // Amber = the suggested class has no match in this dataset.
+        canvasSuggestionBoxes.forEach((suggestionBox) => {
+            const x = suggestionBox.x * rect.width;
+            const y = suggestionBox.y * rect.height;
+            const w = suggestionBox.w * rect.width;
+            const h = suggestionBox.h * rect.height;
+            const color = suggestionBox.dataset_class_id !== null
+                ? (classColorMap.get(suggestionBox.dataset_class_id) || '#2fb8ff')
+                : '#f59e0b';
+            ctx.save();
+            ctx.setLineDash([6, 4]);
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x, y, w, h);
+            ctx.setLineDash([]);
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+            ctx.fillRect(x, Math.max(y - 18, 0), 86, 16);
+            ctx.fillStyle = color;
+            ctx.font = '11px JetBrains Mono, monospace';
+            ctx.fillText(
+                `${suggestionBox.class_name} ${Math.round(suggestionBox.confidence * 100)}%`,
+                x + 4,
+                Math.max(y - 6, 10)
+            );
+            ctx.restore();
+        });
     };
 
     useEffect(() => {
         if (selectedImage) {
             drawBoxes(selectedImage.boxes, draftBox);
         }
-    }, [selectedImage, draftBox, editingBoxIndex, editingBoxDraft, classColorMap, classMap, isDetectionPreviewOpen]);
+    }, [selectedImage, draftBox, editingBoxIndex, editingBoxDraft, classColorMap, classMap, isDetectionPreviewOpen, canvasSuggestionBoxes]);
 
     const getRelativePoint = (event: React.MouseEvent<HTMLDivElement, MouseEvent>, clampToImage = false) => {
         const { image: img } = getDrawingSurface();
@@ -2424,6 +2863,14 @@ export const ProjectDataset = () => {
             setEditingBoxDraft(null);
             setIsDrawing(false);
             setDraftBox(null);
+            return;
+        }
+
+        // Clicking a dashed suggested box keeps just that box (it becomes a
+        // normal box, editable with the handles like any other box).
+        const suggestedHitIndex = findSuggestedBoxIndexAtPoint(point);
+        if (suggestedHitIndex !== null) {
+            void handleAcceptSingleDetectionBox(suggestedHitIndex);
             return;
         }
 
@@ -4256,6 +4703,136 @@ export const ProjectDataset = () => {
                             {saveError && (
                                 <div className="text-xs text-error">{saveError}</div>
                             )}
+                            {detectionError && (
+                                <div className="text-xs text-error">{detectionError}</div>
+                            )}
+                            {detectionNotice && (
+                                <div className="text-xs text-accent-success">{detectionNotice}</div>
+                            )}
+
+                            <div className="rounded-xl border border-graphite-700/70 bg-graphite-900/50 p-3">
+                                <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+                                    <div className="flex-1 grid gap-3 md:grid-cols-3">
+                                        <Select
+                                            label="Pre-annotation model"
+                                            options={detectionModelOptions.length > 0
+                                                ? detectionModelOptions
+                                                : [{ value: '', label: detectionLoadingModels ? 'Loading models...' : 'No YOLO model available' }]}
+                                            value={detectionModelSize}
+                                            onChange={(e) => void handleDetectionModelChange(e.target.value)}
+                                            disabled={detectionLoadingModels || detectionRunning}
+                                        />
+                                        <Input
+                                            label="Min confidence (0-1)"
+                                            type="number"
+                                            step="0.01"
+                                            min="0"
+                                            max="1"
+                                            value={detectionMinConfidence}
+                                            onChange={(e) => {
+                                                const parsed = Number(e.target.value);
+                                                if (!Number.isFinite(parsed)) return;
+                                                setDetectionMinConfidence(Math.max(0, Math.min(1, parsed)));
+                                            }}
+                                            disabled={detectionRunning}
+                                        />
+                                        <div className="flex items-center gap-2">
+                                            <Button
+                                                size="sm"
+                                                variant="secondary"
+                                                onClick={runDetectionAutoLabel}
+                                                disabled={!detectionModelSize || detectionRunning || detectionDownloading}
+                                            >
+                                                {detectionRunning ? 'Suggesting...' : detectionDownloading ? 'Downloading model...' : 'Suggest boxes'}
+                                            </Button>
+                                        </div>
+                                    </div>
+                                    <div className="text-[11px] uppercase tracking-[0.28em] text-secondary">
+                                        Suggestions: {pendingDetectionSuggestionCount} · Selected: {selectedDetectionSuggestionCount}
+                                    </div>
+                                </div>
+                                {detectionDevice && (
+                                    <div className="mt-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
+                                        Running on {detectionDevice === 'cuda' ? 'GPU (CUDA)' : 'CPU'}
+                                    </div>
+                                )}
+
+                                {(detectionRunning || detectionProgress.status === 'running' || detectionProgress.status === 'starting') && (
+                                    <div className="mt-3 space-y-2 rounded-lg border border-graphite-700/70 bg-graphite-900/70 px-3 py-2">
+                                        <div className="flex items-center justify-between text-[10px] uppercase tracking-[0.3em] text-secondary">
+                                            <span>{detectionProgress.message || 'Suggesting boxes...'}</span>
+                                            <span>{detectionProgress.processed}/{detectionProgress.total || 0}</span>
+                                        </div>
+                                        <div className="h-2 rounded-full bg-graphite-700/80 overflow-hidden">
+                                            <div
+                                                className="h-full bg-accent-primary transition-all duration-300"
+                                                style={{ width: `${Math.max(0, Math.min(100, detectionProgress.progress || 0))}%` }}
+                                            />
+                                        </div>
+                                    </div>
+                                )}
+
+                                <div className="mt-3 flex flex-wrap gap-2">
+                                    <Button
+                                        size="sm"
+                                        variant="primary"
+                                        onClick={() => handleApplyDetectionAction('accept')}
+                                        disabled={selectedDetectionSuggestionCount === 0}
+                                    >
+                                        Accept selected suggestions
+                                    </Button>
+                                    <Button
+                                        size="sm"
+                                        variant="secondary"
+                                        onClick={() => handleApplyDetectionAction('reject')}
+                                        disabled={selectedDetectionSuggestionCount === 0}
+                                    >
+                                        Reject selected suggestions
+                                    </Button>
+                                    <Button
+                                        size="sm"
+                                        variant="ghost"
+                                        onClick={() => handleApplyDetectionAction('clear')}
+                                        disabled={selectedDetectionSuggestionCount === 0}
+                                    >
+                                        Clear selected suggestions
+                                    </Button>
+                                    {selectedDetectionSuggestion && (
+                                        <Button
+                                            size="sm"
+                                            variant="secondary"
+                                            onClick={() => void handleAcceptDetectionSuggestion(selectedDetectionSuggestion.image_id)}
+                                            disabled={detectionRunning}
+                                        >
+                                            Accept boxes on this image
+                                        </Button>
+                                    )}
+                                    <Button
+                                        size="sm"
+                                        variant="ghost"
+                                        onClick={() => setDetectionShowSuggestions((prev) => !prev)}
+                                    >
+                                        {detectionShowSuggestions ? 'Hide suggestions' : 'Show suggestions'}
+                                    </Button>
+                                </div>
+                                {selectedDetectionSuggestion && (
+                                    <div className="mt-2 text-[11px] text-secondary">
+                                        This image: {selectedDetectionSuggestion.boxes.length} suggested box(es)
+                                        {selectedDetectionUnmappedCount > 0 && (
+                                            <span className="text-error">
+                                                {' '}· {selectedDetectionUnmappedCount} without a matching class in this dataset — create the class first or they will be skipped.
+                                            </span>
+                                        )}
+                                    </div>
+                                )}
+                                <div className="mt-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
+                                    Tip: click a dashed box to keep it, then resize it with the handles like any other box.
+                                </div>
+                                <div className="mt-2 text-[11px] text-secondary">
+                                    YOLOv8 knows the 80 COCO classes (person, car, dog…). Objects outside COCO get no suggestion.
+                                    Suggested boxes are only saved after you accept them.
+                                </div>
+                            </div>
 
                             <div
                                 ref={detectionLayoutRef}

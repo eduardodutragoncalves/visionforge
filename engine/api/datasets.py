@@ -8,6 +8,7 @@ from typing import List, Optional, Literal
 
 from engine.services.dataset_service import dataset_service
 from engine.services.dataset_autolabel_service import dataset_autolabel_service
+from engine.services.dataset_autolabel_detection_service import dataset_autolabel_detection_service
 from engine.services.dataset_version_service import dataset_version_service
 from engine.io import paths
 
@@ -99,6 +100,27 @@ class AutoLabelApplyRequest(BaseModel):
     variant_id: str
     image_ids: List[str] = Field(default_factory=list)
     action: Literal["accept", "reject", "clear"] = "accept"
+
+
+class DetectionAutoLabelRunRequest(BaseModel):
+    model_size: str = "nano"
+    image_ids: List[str] = Field(default_factory=list)
+    only_unlabeled: bool = True
+    min_confidence: float = 0.7
+    iou: float = 0.45
+
+
+class DetectionAutoLabelDownloadRequest(BaseModel):
+    model_size: str = "nano"
+
+
+class DetectionAutoLabelApplyRequest(BaseModel):
+    model_size: str = "nano"
+    image_ids: List[str] = Field(default_factory=list)
+    action: Literal["accept", "reject", "clear"] = "accept"
+    # When set, only this box of the image's suggestion is accepted
+    # (used when the user clicks a single dashed box on the canvas).
+    box_index: Optional[int] = None
 
 
 class CreateClassificationDatasetVersionRequest(BaseModel):
@@ -350,6 +372,85 @@ async def apply_autolabel_classification(project_id: str, request: AutoLabelAppl
             variant_id=request.variant_id,
             image_ids=request.image_ids,
             action=request.action,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/projects/{project_id}/dataset/autolabel/detection/models")
+async def list_autolabel_detection_models(project_id: str):
+    try:
+        models = dataset_autolabel_detection_service.list_models()
+        device = dataset_autolabel_detection_service.get_device_info()
+        return {"models": models, "device": device}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/projects/{project_id}/dataset/autolabel/detection/download")
+async def download_autolabel_detection_model(project_id: str, request: DetectionAutoLabelDownloadRequest):
+    """Download a YOLO model size on demand (triggered when the user picks it)."""
+    try:
+        result = await asyncio.to_thread(
+            dataset_autolabel_detection_service.ensure_model_downloaded,
+            request.model_size,
+        )
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/projects/{project_id}/dataset/autolabel/detection/run")
+async def run_autolabel_detection(project_id: str, request: DetectionAutoLabelRunRequest):
+    try:
+        return await dataset_autolabel_detection_service.run_detection_suggestions(
+            project_id=project_id,
+            model_size=request.model_size,
+            image_ids=request.image_ids,
+            only_unlabeled=request.only_unlabeled,
+            min_confidence=request.min_confidence,
+            iou=request.iou,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/projects/{project_id}/dataset/autolabel/detection/suggestions")
+async def list_autolabel_detection_suggestions(
+    project_id: str,
+    model_size: str = "nano",
+    status: Optional[str] = "pending",
+    only_unlabeled: bool = True
+):
+    try:
+        suggestions = await dataset_autolabel_detection_service.get_detection_suggestions_map(
+            project_id=project_id,
+            model_size=model_size,
+            status=status,
+            only_unlabeled=only_unlabeled,
+        )
+        return {
+            "project_id": project_id,
+            "model_size": model_size,
+            "engine": "yolo",
+            "status": status,
+            "only_unlabeled": only_unlabeled,
+            "count": len(suggestions),
+            "suggestions": suggestions,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/projects/{project_id}/dataset/autolabel/detection/apply")
+async def apply_autolabel_detection(project_id: str, request: DetectionAutoLabelApplyRequest):
+    try:
+        return await dataset_autolabel_detection_service.apply_detection_suggestions(
+            project_id=project_id,
+            model_size=request.model_size,
+            image_ids=request.image_ids,
+            action=request.action,
+            box_index=request.box_index,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
