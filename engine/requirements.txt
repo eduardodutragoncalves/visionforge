@@ -4,6 +4,7 @@ websockets>=12.0
 python-multipart
 jsonschema>=4.19.0
 Pillow>=10.0.0
+PyYAML>=6.0
 ultralytics>=8.4.12
 # Ultralytics already requires opencv-python; avoid installing two cv2 distributions.
 opencv-python>=4.9.0

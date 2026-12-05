@@ -184,6 +184,15 @@ def _normalize_name(name: str) -> str:
     return str(name or "").strip().lower()
 
 
+def _matches_model_class(box: Dict[str, Any], allowed: Optional[set[str]]) -> bool:
+    return allowed is None or _normalize_name(box.get("class_name")) in allowed
+
+
+def _box_corners(box: Dict[str, Any]) -> tuple[float, float, float, float]:
+    x, y = float(box["x"]), float(box["y"])
+    return x, y, x + float(box["w"]), y + float(box["h"])
+
+
 class DatasetAutoLabelDetectionService:
     """Detection box pre-annotation with pretrained Ultralytics YOLOv8 models.
 
@@ -736,6 +745,30 @@ class DatasetAutoLabelDetectionService:
         if engine == "yolo" and model_size not in MODEL_SIZES:
             raise ValueError(f"Unknown model size: {model_size}")
 
+    @staticmethod
+    def select_model_classes(available: List[str], selected: Optional[List[str]]) -> List[str]:
+        if selected is None:
+            return list(available)
+        requested = {_normalize_name(name) for name in selected}
+        if not requested:
+            raise ValueError("Select at least one model class.")
+        known = {_normalize_name(name) for name in available}
+        if not requested <= known:
+            raise ValueError("Some selected classes are not available in this model.")
+        return [name for name in available if _normalize_name(name) in requested]
+
+    def _class_filter(self, engine: str, selected: Optional[List[str]]) -> Optional[set[str]]:
+        if selected is None:
+            return None
+        available = COCO_NAMES if engine == "yolo" else FOOTBALL_NAMES
+        return {_normalize_name(name) for name in self.select_model_classes(available, selected)}
+
+    @staticmethod
+    def _set_remaining_boxes(item: Dict[str, Any], boxes: List[Dict[str, Any]]) -> None:
+        item["boxes"] = boxes
+        item["unmapped_boxes"] = sum(not box.get("has_dataset_class") for box in boxes)
+        item["updated_at"] = _now()
+
     async def _broadcast_progress(
         self,
         project_id: str,
@@ -773,8 +806,10 @@ class DatasetAutoLabelDetectionService:
         conf: Optional[float] = None,
         iou: float = 0.45,
         engine: str = "yolo",
+        class_names: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         self._validate_engine(engine, model_size)
+        allowed_classes = self._class_filter(engine, class_names)
         model_key = self._model_key(engine, model_size)
         dataset = dataset_service.get_dataset(project_id)
         if str(dataset.get("task") or "classification") != "detection":
@@ -841,7 +876,11 @@ class DatasetAutoLabelDetectionService:
                         float(iou),
                         engine,
                     )
-                    boxes = [box for box in boxes if float(box.get("confidence") or 0.0) >= confidence_threshold]
+                    boxes = [
+                        box for box in boxes
+                        if float(box.get("confidence") or 0.0) >= confidence_threshold
+                        and _matches_model_class(box, allowed_classes)
+                    ]
                     boxes = self._map_to_dataset_classes(boxes, dataset_classes)
                     unmapped = sum(1 for box in boxes if not box.get("has_dataset_class"))
                     if not boxes:
@@ -913,8 +952,10 @@ class DatasetAutoLabelDetectionService:
         status: Optional[str] = "pending",
         only_unlabeled: bool = True,
         engine: str = "yolo",
+        class_names: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         self._validate_engine(engine, model_size)
+        allowed_classes = self._class_filter(engine, class_names)
         model_key = self._model_key(engine, model_size)
         async with self._manifest_lock:
             manifest = await self._load_manifest(project_id)
@@ -950,12 +991,85 @@ class DatasetAutoLabelDetectionService:
                 boxes = self._map_to_dataset_classes(
                     item.get("boxes") or [], dataset.get("classes") or []
                 )
+                if allowed_classes is not None:
+                    boxes = [
+                        {**box, "source_box_index": index}
+                        for index, box in enumerate(boxes)
+                        if _matches_model_class(box, allowed_classes)
+                    ]
+                    if not boxes:
+                        continue
                 filtered[str(image_id)] = {
                     **item,
                     "boxes": boxes,
                     "unmapped_boxes": sum(not box["has_dataset_class"] for box in boxes),
                 }
             return filtered
+
+    async def save_image_review(
+        self,
+        project_id: str,
+        image_id: str,
+        model_size: str,
+        engine: str = "yolo",
+        class_names: Optional[List[str]] = None,
+        include_suggestions: bool = True,
+        expected_suggestion_updated_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        self._validate_engine(engine, model_size)
+        allowed = self._class_filter(engine, class_names)
+        async with self._manifest_lock:
+            dataset = dataset_service.get_dataset(project_id)
+            if dataset.get("task") != "detection":
+                raise ValueError("Only detection images can be saved as reviewed.")
+            image = next((entry for entry in dataset.get("images", []) if entry["id"] == image_id), None)
+            if image is None:
+                raise ValueError("Image not found in the dataset.")
+
+            boxes = list(image.get("boxes") or [])
+            saved_geometry = [_box_corners(box) for box in boxes]
+            accepted = duplicates = unmapped = 0
+            remaining = []
+            documents = []
+            now = _now()
+            if include_suggestions:
+                manifest = await self._load_manifest(project_id)
+                items = manifest["detection"]["by_model"].get(self._model_key(engine, model_size), {})
+                suggestion = items.get(image_id)
+                if suggestion and suggestion.get("status") == "pending":
+                    for box in self._map_to_dataset_classes(suggestion.get("boxes") or [], dataset.get("classes") or []):
+                        if not _matches_model_class(box, allowed):
+                            remaining.append(box)
+                        elif any(inference_service._box_iou_xyxy(_box_corners(box), saved) >= 0.85 for saved in saved_geometry):
+                            # An existing manual or corrected annotation takes priority.
+                            duplicates += 1
+                        elif box["dataset_class_id"] is None:
+                            unmapped += 1
+                            remaining.append(box)
+                        else:
+                            boxes.append({
+                                "class_id": box["dataset_class_id"],
+                                **{field: float(box[field]) for field in ("x", "y", "w", "h")},
+                            })
+                            accepted += 1
+                    if accepted or duplicates:
+                        if expected_suggestion_updated_at is not None and suggestion.get("updated_at") != expected_suggestion_updated_at:
+                            raise ValueError("Suggestions changed. Review the current boxes and save again.")
+                        if remaining:
+                            self._set_remaining_boxes(suggestion, remaining)
+                        else:
+                            suggestion.update(status="accepted", updated_at=now, accepted_at=now)
+                        manifest["updated_at"] = now
+                        documents.append((self._manifest_path(project_id), manifest, None))
+
+            if accepted or not image.get("detection_done"):
+                image["boxes"] = boxes
+                image["detection_done"] = True
+                dataset["updated_at"] = now
+                documents.append((paths.get_dataset_manifest_path(project_id), dataset, "dataset"))
+            if documents:
+                manifests.save_manifests_atomically(documents)
+            return {"image": image, "boxes_accepted": accepted, "unmapped_boxes": unmapped}
 
     async def apply_detection_suggestions(
         self,
@@ -967,11 +1081,13 @@ class DatasetAutoLabelDetectionService:
         engine: str = "yolo",
         override_class_id: Optional[int] = None,
         expected_suggestion_updated_at: Optional[str] = None,
+        class_names: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         valid_actions = {"accept", "reject", "clear"}
         if action not in valid_actions:
             raise ValueError(f"Unsupported action: {action}")
         self._validate_engine(engine, model_size)
+        allowed_classes = self._class_filter(engine, class_names)
         model_key = self._model_key(engine, model_size)
 
         async with self._manifest_lock:
@@ -1016,7 +1132,7 @@ class DatasetAutoLabelDetectionService:
                 }
                 for image_id in target_ids:
                     item = model_items.get(image_id)
-                    if not item:
+                    if not item or (allowed_classes is not None and item.get("status") != "pending"):
                         missing += 1
                         continue
                     image = images_by_id.get(image_id)
@@ -1032,68 +1148,79 @@ class DatasetAutoLabelDetectionService:
                             and item.get("updated_at") != expected_suggestion_updated_at
                         ):
                             raise ValueError("Suggestions changed. Refresh and choose the box again.")
-                        # Accept a single suggested box (clicked on the canvas).
                         if box_index < 0 or box_index >= len(all_boxes):
                             missing += 1
                             continue
-                        candidate_boxes = [all_boxes[box_index]]
+                        considered = [(box_index, all_boxes[box_index])]
                     else:
-                        candidate_boxes = all_boxes
+                        considered = enumerate(all_boxes)
+                    candidate_boxes = [
+                        (index, box) for index, box in considered if _matches_model_class(box, allowed_classes)
+                    ]
                     # Keep only boxes mapped to a dataset class; a suggestion
                     # without a matching dataset class is never saved with an
                     # invalid class_id.
-                    new_boxes = [
-                        {
+                    accepted = {
+                        index: {
                             "class_id": override_class_id if override_class_id is not None else int(box["dataset_class_id"]),
                             "x": float(box["x"]),
                             "y": float(box["y"]),
                             "w": float(box["w"]),
                             "h": float(box["h"]),
                         }
-                        for box in candidate_boxes
+                        for index, box in candidate_boxes
                         if override_class_id is not None or box.get("dataset_class_id") is not None
-                    ]
-                    boxes_skipped_unmapped += len(candidate_boxes) - len(new_boxes)
-                    if not new_boxes:
+                    }
+                    boxes_skipped_unmapped += len(candidate_boxes) - len(accepted)
+                    if not accepted:
                         # Nothing mappable: keep the suggestion pending so the
                         # user can create the missing class first.
                         missing += 1
                         continue
-                    merged = list(image.get("boxes") or []) + new_boxes
+                    merged = list(image.get("boxes") or []) + list(accepted.values())
                     dataset_service.update_image_boxes(project_id, image_id, merged)
-                    if box_index is not None:
-                        # Remove just the accepted box from the suggestion;
-                        # the remaining boxes stay pending.
-                        remaining = [box for i, box in enumerate(all_boxes) if i != box_index]
-                        if remaining:
-                            item["boxes"] = remaining
-                            item["unmapped_boxes"] = sum(1 for box in remaining if not box.get("has_dataset_class"))
-                            item["updated_at"] = _now()
-                        else:
-                            item["status"] = "accepted"
-                            item["accepted_at"] = _now()
-                            item["updated_at"] = _now()
+                    remaining = []
+                    if box_index is not None or allowed_classes is not None:
+                        remaining = [box for index, box in enumerate(all_boxes) if index not in accepted]
+                    if remaining:
+                        self._set_remaining_boxes(item, remaining)
                     else:
                         item["status"] = "accepted"
                         item["accepted_at"] = _now()
                         item["updated_at"] = _now()
                     changed += 1
-                    boxes_accepted += len(new_boxes)
-            elif action == "reject":
-                for image_id in target_ids:
-                    item = model_items.get(image_id)
-                    if not item:
-                        missing += 1
-                        continue
-                    item["status"] = "rejected"
-                    item["updated_at"] = _now()
-                    changed += 1
+                    boxes_accepted += len(accepted)
             else:
                 for image_id in target_ids:
-                    if image_id not in model_items:
+                    item = model_items.get(image_id)
+                    if not item or (allowed_classes is not None and item.get("status") != "pending"):
                         missing += 1
                         continue
-                    del model_items[image_id]
+                    remaining = []
+                    if box_index is not None:
+                        if item.get("status") != "pending" or (
+                            expected_suggestion_updated_at is not None
+                            and item.get("updated_at") != expected_suggestion_updated_at
+                        ):
+                            raise ValueError("Suggestions changed. Refresh and choose the box again.")
+                        boxes = item.get("boxes") or []
+                        if not 0 <= box_index < len(boxes) or not _matches_model_class(boxes[box_index], allowed_classes):
+                            missing += 1
+                            continue
+                        remaining = [box for index, box in enumerate(boxes) if index != box_index]
+                    elif allowed_classes is not None:
+                        boxes = item.get("boxes") or []
+                        remaining = [box for box in boxes if not _matches_model_class(box, allowed_classes)]
+                        if len(remaining) == len(boxes):
+                            missing += 1
+                            continue
+                    if remaining:
+                        self._set_remaining_boxes(item, remaining)
+                    elif action == "reject":
+                        item["status"] = "rejected"
+                        item["updated_at"] = _now()
+                    else:
+                        del model_items[image_id]
                     changed += 1
 
             by_model[model_key] = model_items

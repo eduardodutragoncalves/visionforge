@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('ipcRenderer', {
     },
     openDirectory: () => ipcRenderer.invoke('dialog:openDirectory'),
     openFiles: () => ipcRenderer.invoke('dialog:openFiles'),
+    openLabeledDataset: () => ipcRenderer.invoke('dialog:openLabeledDataset'),
     openVideos: () => ipcRenderer.invoke('dialog:openVideos'),
     openPath: (targetPath: string) => ipcRenderer.invoke('shell:openPath', targetPath),
     revealPath: (targetPath: string) => ipcRenderer.invoke('shell:revealPath', targetPath),

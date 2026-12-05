@@ -9,6 +9,7 @@ declare global {
             invoke: (channel: string, ...args: any[]) => Promise<any>;
             openDirectory: () => Promise<string | null>;
             openFiles: () => Promise<string[]>;
+            openLabeledDataset: () => Promise<string | null>;
             openVideos: () => Promise<string[]>;
             openPath: (targetPath: string) => Promise<{ ok: boolean; message?: string }>;
             revealPath: (targetPath: string) => Promise<{ ok: boolean; message?: string }>;

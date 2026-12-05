@@ -359,7 +359,12 @@ class DatasetService:
                         self._register_source(dataset, "video", str(candidate))
 
                 if added:
-                    if source_type != "video":
+                    if source_type == "directory":
+                        folders = dict.fromkeys(Path(path) for path in source_paths if path.strip())
+                        for folder in folders:
+                            if any(candidate.is_relative_to(folder) for candidate, _ in staged):
+                                self._register_source(dataset, "directory", str(folder))
+                    elif source_type == "file":
                         self._register_source(dataset, source_type, ",".join(source_paths))
                     dataset_images.extend(added)
                     dataset["root_path"] = str(dataset_dir)
@@ -405,6 +410,70 @@ class DatasetService:
         if result["issues"]:
             raise ValueError(f"{video}: {result['issues'][0]['message']}")
         return result
+
+    def commit_labeled_import(
+        self,
+        project_id: str,
+        source: str,
+        prepared: List[Tuple[Path, str, List[Dict[str, Any]], bool]],
+        class_mapping: Dict[int, Optional[str]],
+    ) -> Dict[str, Any]:
+        dataset = self._load_or_create_dataset(project_id)
+        if dataset.get("task") != "detection":
+            raise ValueError("Labeled detection datasets require a detection project.")
+        dataset_dir, images_dir, _ = self._ensure_dataset_dirs(project_id)
+        classes = dataset.setdefault("classes", [])
+        class_ids = {entry["name"].strip().casefold(): entry["id"] for entry in classes}
+        next_id = self._next_dataset_class_id(dataset)
+        mapped_ids = {}
+        for source_id, target in class_mapping.items():
+            if target is None:
+                continue
+            key = target.casefold()
+            if key not in class_ids:
+                class_ids[key] = next_id
+                classes.append({"id": next_id, "name": target, "color": _assign_color(len(classes))})
+                next_id += 1
+            mapped_ids[source_id] = class_ids[key]
+
+        images = dataset.setdefault("images", [])
+        known_paths = {image["path"] for image in images}
+        published = []
+        box_count = 0
+        try:
+            for file, split, source_boxes, reviewed in prepared:
+                destination = self._unique_destination(images_dir, file.name, known_paths)
+                file.rename(destination)
+                published.append(destination)
+                known_paths.add(str(destination))
+                boxes = [
+                    {**box, "class_id": mapped_ids[box["class_id"]]}
+                    for box in source_boxes if box["class_id"] in mapped_ids
+                ]
+                box_count += len(boxes)
+                images.append({
+                    "id": _image_id(str(destination)),
+                    "path": str(destination),
+                    "split": split,
+                    "labels": [],
+                    "boxes": boxes,
+                    "detection_done": reviewed,
+                    "is_augmented": False,
+                    "augmentation_source_id": None,
+                })
+            dataset["root_path"] = str(dataset_dir)
+            dataset["next_class_id"] = next_id
+            dataset["updated_at"] = _now()
+            self._register_source(dataset, "file", source)
+            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset", marker_required=False)
+        except Exception:
+            for output in published:
+                try:
+                    output.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not clean up uncommitted dataset import file: %s", output, exc_info=True)
+            raise
+        return {"count": len(published), "boxes": box_count}
 
     def update_dataset_config(self, project_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)

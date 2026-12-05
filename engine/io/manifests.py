@@ -70,12 +70,18 @@ def _fetch_from_sqlite(path: Path) -> Optional[Dict[str, Any]]:
 
 
 def _upsert_to_sqlite(path: Path, data: Dict[str, Any], schema_name: Optional[str]) -> None:
-    doc_key = _json_doc_key(path)
-    payload_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    _upsert_documents_to_sqlite([(path, data, schema_name)])
+
+
+def _upsert_documents_to_sqlite(documents: list[tuple[Path, Dict[str, Any], Optional[str]]]) -> None:
     now = datetime.utcnow().isoformat()
+    rows = [
+        (_json_doc_key(path), json.dumps(data, ensure_ascii=False, separators=(",", ":")), schema_name, now)
+        for path, data, schema_name in documents
+    ]
     with connect() as conn:
         _ensure_json_document_table(conn)
-        conn.execute(
+        conn.executemany(
             """
             INSERT INTO json_documents (path, payload_json, schema_name, updated_at)
             VALUES (?, ?, ?, ?)
@@ -84,7 +90,7 @@ def _upsert_to_sqlite(path: Path, data: Dict[str, Any], schema_name: Optional[st
                 schema_name = excluded.schema_name,
                 updated_at = excluded.updated_at
             """,
-            (doc_key, payload_json, schema_name, now),
+            rows,
         )
         conn.commit()
 
@@ -154,6 +160,18 @@ def save_manifest(
         if marker_required:
             raise
         logger.warning("Manifest committed in SQLite; could not refresh marker for %s", normalized, exc_info=True)
+
+
+def save_manifests_atomically(documents: list[tuple[Path, Dict[str, Any], Optional[str]]]) -> None:
+    for _, data, schema_name in documents:
+        if schema_name:
+            validate(data, schema_name)
+    _upsert_documents_to_sqlite(documents)
+    for path, _, _ in documents:
+        try:
+            _touch_marker(path)
+        except OSError:
+            logger.warning("Manifest committed in SQLite; could not refresh marker for %s", path, exc_info=True)
 
 
 def load_manifest(path: Path) -> Dict[str, Any]:

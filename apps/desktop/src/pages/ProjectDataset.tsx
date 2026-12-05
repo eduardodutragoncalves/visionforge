@@ -6,6 +6,7 @@ import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
 import { Select } from '../components/ui/Select';
+import { LabeledDatasetImport } from '../components/dataset/LabeledDatasetImport';
 import { ENGINE_HTTP_URL, ENGINE_WS_URL } from '../lib/engine';
 
 interface DatasetClass {
@@ -27,6 +28,14 @@ type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 type InlineBoxTarget =
     | { kind: 'saved'; index: number; imageId: string; box: BoundingBox }
     | { kind: 'suggestion'; index: number; imageId: string; box: DetectionAutoLabelBox; updatedAt?: string };
+
+interface DrawingGesture {
+    clientX: number;
+    clientY: number;
+    x: number;
+    y: number;
+    target: InlineBoxTarget | null;
+}
 
 interface ResizeDragState {
     boxIndex: number;
@@ -63,6 +72,7 @@ interface Dataset {
     format?: 'yolo' | 'coco' | 'pascal' | 'tfrecord';
     classes: DatasetClass[];
     images: DatasetImage[];
+    sources?: { type: 'directory' | 'file' | 'video'; path: string }[];
 }
 
 type ClassificationAugmentedFilter = 'all' | 'original' | 'augmented';
@@ -138,6 +148,7 @@ interface DetectionAutoLabelBox {
     w: number;
     h: number;
     confidence: number;
+    source_box_index?: number;
 }
 
 interface DetectionAutoLabelSuggestion {
@@ -211,6 +222,16 @@ const getBoxOutlineHalo = (color: string) => {
 };
 
 const EMPTY_CLASSES: DatasetClass[] = [];
+const EMPTY_MODEL_CLASS_NAMES: string[] = [];
+
+const readModelClassSelection = (storageKey: string): string[] | null => {
+    try {
+        const value = JSON.parse(window.localStorage.getItem(storageKey) ?? 'null');
+        return Array.isArray(value) && value.every((name) => typeof name === 'string') ? value : null;
+    } catch {
+        return null;
+    }
+};
 const CLASSIFICATION_INITIAL_RENDER = 120;
 const CLASSIFICATION_RENDER_CHUNK = 80;
 const DETECTION_INITIAL_RENDER = 90;
@@ -402,6 +423,8 @@ export const ProjectDataset = () => {
     const acceptingSingleBoxRef = useRef<string | null>(null);
     const inlineBoxSelectRef = useRef<HTMLSelectElement | null>(null);
     const inlineBoxTriggerRef = useRef<HTMLButtonElement | null>(null);
+    const drawingGestureRef = useRef<DrawingGesture | null>(null);
+    const redrawDetectionRef = useRef<(() => void) | null>(null);
     const [imageAspect, setImageAspect] = useState<Record<string, 'portrait' | 'landscape' | 'square'>>({});
     const [imageMetadataById, setImageMetadataById] = useState<Record<string, ImageMetadata>>({});
     const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
@@ -431,9 +454,16 @@ export const ProjectDataset = () => {
     const [detectionEngine, setDetectionEngine] = useState<'yolo' | 'football'>('yolo');
     const [footballModel, setFootballModel] = useState<DetectionAutoLabelModelOption | null>(null);
     const [detectionReplacingClasses, setDetectionReplacingClasses] = useState(false);
-    const [detectionAddingFootballClasses, setDetectionAddingFootballClasses] = useState(false);
+    const [detectionAddingClasses, setDetectionAddingClasses] = useState(false);
+    const [detectionClassSearch, setDetectionClassSearch] = useState('');
+    const [modelClassSelection, setModelClassSelection] = useState<{ key: string; names: string[] } | null>(null);
+    const detectionSuggestionsRequestRef = useRef(0);
+    const detectionSuggestionsScopeRef = useRef('');
     const [detectionDevice, setDetectionDevice] = useState('');
     const [detectionSuggestionsByImage, setDetectionSuggestionsByImage] = useState<Record<string, DetectionAutoLabelSuggestion>>({});
+    const [detectionSuggestionsLoading, setDetectionSuggestionsLoading] = useState(false);
+    const [detectionReviewSaving, setDetectionReviewSaving] = useState(false);
+    const detectionReviewRequestRef = useRef<{ imageId: string } | null>(null);
     const [detectionLoadingModels, setDetectionLoadingModels] = useState(false);
     const [detectionDownloading, setDetectionDownloading] = useState(false);
     const [detectionRunning, setDetectionRunning] = useState(false);
@@ -501,6 +531,15 @@ export const ProjectDataset = () => {
     const flushRef = useRef(false);
     const undoRef = useRef<LabelChange[][]>([]);
     const classes = dataset?.classes ?? EMPTY_CLASSES;
+    const ingestSourceTotals = useMemo(() => {
+        let directories = 0;
+        let videos = 0;
+        for (const source of dataset?.sources ?? []) {
+            if (source.type === 'directory') directories += 1;
+            if (source.type === 'video') videos += 1;
+        }
+        return { directories, videos };
+    }, [dataset?.sources]);
 
     const classMap = useMemo(() => new Map(classes.map((cls) => [cls.id, cls.name])), [classes]);
     const classColorMap = useMemo(() => new Map(classes.map((cls) => [cls.id, getClassColor(cls.color)])), [classes]);
@@ -715,7 +754,48 @@ export const ProjectDataset = () => {
     const detectionModelMetadata = detectionEngine === 'football'
         ? footballModel
         : detectionModels.find((model) => model.id === detectionModelKey);
-    const detectionModelClasses = detectionModelMetadata?.classes ?? [];
+    const detectionModelClasses = detectionModelMetadata?.classes ?? EMPTY_MODEL_CLASS_NAMES;
+    const detectionClassSelectionKey = `vf:preannotation-model-classes:v1:${projectId}:${detectionEngine}:${detectionModelKey}`;
+    const storedModelClassSelection = useMemo(
+        () => readModelClassSelection(detectionClassSelectionKey),
+        [detectionClassSelectionKey]
+    );
+    const detectionClassFilter = useMemo(() => {
+        const saved = modelClassSelection?.key === detectionClassSelectionKey
+            ? modelClassSelection.names
+            : storedModelClassSelection;
+        if (!saved) return null;
+        const selectedNames = new Set(saved);
+        const available = detectionModelClasses.filter((name) => selectedNames.has(name));
+        return available.length === detectionModelClasses.length ? null : available;
+    }, [detectionClassSelectionKey, detectionModelClasses, modelClassSelection, storedModelClassSelection]);
+    const selectedDetectionModelClasses = detectionClassFilter ?? detectionModelClasses;
+    const visibleDetectionModelClasses = detectionModelClasses.filter(
+        (name) => name.toLowerCase().includes(detectionClassSearch.trim().toLowerCase())
+    );
+    const detectionModelControlsBusy = ingesting || detectionLoadingModels || detectionDownloading ||
+        detectionRunning || detectionReplacingClasses || detectionAddingClasses;
+    const detectionSuggestionsScope = JSON.stringify([detectionClassSelectionKey, detectionClassFilter, detectionTab]);
+    const detectionReviewBusy = detectionReviewSaving || inlineBoxSaving || detectionSuggestionsLoading ||
+        detectionRunning || saveStatus === 'saving';
+    useEffect(() => {
+        detectionSuggestionsScopeRef.current = detectionSuggestionsScope;
+        return () => {
+            detectionSuggestionsScopeRef.current = '';
+        };
+    }, [detectionSuggestionsScope]);
+
+    const updateModelClassSelection = (names: string[]) => {
+        setModelClassSelection({ key: detectionClassSelectionKey, names });
+        setDetectionSuggestionsByImage({});
+        setDetectionError(null);
+        setDetectionNotice(null);
+        try {
+            window.localStorage.setItem(detectionClassSelectionKey, JSON.stringify(names));
+        } catch {
+            // Keep this session's selection if local storage is unavailable.
+        }
+    };
     const selectedDetectionSuggestion = useMemo(
         () => (selectedImage ? detectionSuggestionsByImage[selectedImage.id] : undefined),
         [detectionSuggestionsByImage, selectedImage]
@@ -1549,6 +1629,7 @@ export const ProjectDataset = () => {
 
     const handleDetectionModelChange = useCallback(async (modelSize: string) => {
         setDetectionModelSize(modelSize);
+        setDetectionClassSearch('');
         setDetectionSuggestionsByImage({});
         setDetectionNotice(null);
         await ensureDetectionModelDownloaded(modelSize, 'yolo');
@@ -1556,6 +1637,7 @@ export const ProjectDataset = () => {
 
     const handleDetectionEngineChange = useCallback(async (engine: 'yolo' | 'football') => {
         setDetectionEngine(engine);
+        setDetectionClassSearch('');
         setDetectionSuggestionsByImage({});
         setDetectionNotice(null);
         setDetectionError(null);
@@ -1565,19 +1647,26 @@ export const ProjectDataset = () => {
     }, [footballModel]);
 
     const fetchDetectionSuggestions = useCallback(async (modelSize?: string, engine: 'yolo' | 'football' = detectionEngine) => {
-        if (!projectId) return;
+        if (!projectId || detectionSuggestionsScopeRef.current !== detectionSuggestionsScope) return;
+        const requestId = ++detectionSuggestionsRequestRef.current;
+        const isCurrentRequest = () =>
+            detectionSuggestionsRequestRef.current === requestId &&
+            detectionSuggestionsScopeRef.current === detectionSuggestionsScope;
         const resolvedSize = (modelSize || detectionModelKey || '').trim();
-        if (!resolvedSize) {
+        if (!resolvedSize || detectionClassFilter?.length === 0) {
             setDetectionSuggestionsByImage({});
+            setDetectionSuggestionsLoading(false);
             return;
         }
+        setDetectionSuggestionsLoading(true);
         try {
             const qs = new URLSearchParams({
                 model_size: resolvedSize,
                 engine,
                 status: 'pending',
-                only_unlabeled: 'true'
+                only_unlabeled: detectionTab === 'unlabeled' ? 'true' : 'false'
             });
+            detectionClassFilter?.forEach((name) => qs.append('class_names', name));
             const res = await fetch(
                 `${API_BASE_URL}/projects/${projectId}/dataset/autolabel/detection/suggestions?${qs.toString()}`
             );
@@ -1589,15 +1678,18 @@ export const ProjectDataset = () => {
             const suggestions = payload?.suggestions && typeof payload.suggestions === 'object'
                 ? payload.suggestions as Record<string, DetectionAutoLabelSuggestion>
                 : {};
-            setDetectionSuggestionsByImage(suggestions);
+            if (isCurrentRequest()) setDetectionSuggestionsByImage(suggestions);
         } catch (error: any) {
+            if (!isCurrentRequest()) return;
             setDetectionError(error?.message || 'Failed to load detection suggestions');
             setDetectionSuggestionsByImage({});
+        } finally {
+            if (isCurrentRequest()) setDetectionSuggestionsLoading(false);
         }
-    }, [detectionEngine, detectionModelKey, projectId]);
+    }, [detectionClassFilter, detectionEngine, detectionModelKey, detectionSuggestionsScope, detectionTab, projectId]);
 
     const runDetectionAutoLabel = useCallback(async () => {
-        if (!projectId || !detectionModelKey) return;
+        if (!projectId || !detectionModelKey || detectionClassFilter?.length === 0) return;
         const targetIds = preAnnotationScope.imageIds;
         if (targetIds.length === 0) {
             setDetectionNotice('No images without boxes available for pre-annotation.');
@@ -1624,7 +1716,8 @@ export const ProjectDataset = () => {
                     engine: detectionEngine,
                     image_ids: targetIds,
                     only_unlabeled: true,
-                    min_confidence: Math.max(0, Math.min(1, detectionMinConfidence))
+                    min_confidence: Math.max(0, Math.min(1, detectionMinConfidence)),
+                    class_names: detectionClassFilter ?? undefined
                 })
             });
             if (!res.ok) {
@@ -1650,10 +1743,10 @@ export const ProjectDataset = () => {
         } finally {
             setDetectionRunning(false);
         }
-    }, [detectionEngine, detectionMinConfidence, detectionModelKey, ensureDetectionModelDownloaded, fetchDetectionSuggestions, preAnnotationScope, projectId]);
+    }, [detectionClassFilter, detectionEngine, detectionMinConfidence, detectionModelKey, ensureDetectionModelDownloaded, fetchDetectionSuggestions, preAnnotationScope, projectId]);
 
     const handleApplyDetectionAction = useCallback(async (action: 'accept' | 'reject' | 'clear') => {
-        if (!projectId || !detectionModelKey) return;
+        if (!projectId || !detectionModelKey || detectionReviewRequestRef.current) return;
         if (selectedDetectionSuggestionIds.length === 0) {
             setDetectionNotice('Select images with suggestions before applying this action.');
             return;
@@ -1667,7 +1760,8 @@ export const ProjectDataset = () => {
                     model_size: detectionModelKey,
                     engine: detectionEngine,
                     image_ids: selectedDetectionSuggestionIds,
-                    action
+                    action,
+                    class_names: detectionClassFilter ?? undefined
                 })
             });
             if (!res.ok) {
@@ -1695,10 +1789,10 @@ export const ProjectDataset = () => {
         } catch (error: any) {
             setDetectionError(error?.message || 'Failed to apply detection action');
         }
-    }, [detectionEngine, detectionModelKey, fetchDataset, fetchDetectionSuggestions, projectId, selectedDetectionSuggestionIds]);
+    }, [detectionClassFilter, detectionEngine, detectionModelKey, fetchDataset, fetchDetectionSuggestions, projectId, selectedDetectionSuggestionIds]);
 
     const handleAcceptDetectionSuggestion = useCallback(async (imageId: string, modelSize?: string) => {
-        if (!projectId) return false;
+        if (!projectId || detectionReviewRequestRef.current) return false;
         const resolvedSize = String(modelSize || detectionModelKey || '').trim();
         if (!resolvedSize) return false;
         setDetectionError(null);
@@ -1710,7 +1804,8 @@ export const ProjectDataset = () => {
                     model_size: resolvedSize,
                     engine: detectionEngine,
                     image_ids: [imageId],
-                    action: 'accept'
+                    action: 'accept',
+                    class_names: detectionClassFilter ?? undefined
                 })
             });
             if (!res.ok) {
@@ -1743,12 +1838,12 @@ export const ProjectDataset = () => {
             setDetectionError(error?.message || 'Failed to accept suggestion');
             return false;
         }
-    }, [detectionEngine, detectionModelKey, fetchDataset, fetchDetectionSuggestions, projectId]);
+    }, [detectionClassFilter, detectionEngine, detectionModelKey, fetchDataset, fetchDetectionSuggestions, projectId]);
 
-    const handleAcceptSingleDetectionBox = useCallback(async (
-        boxIndex: number, overrideClassId?: number, expectedUpdatedAt?: string
+    const handleApplySingleDetectionBox = useCallback(async (
+        action: 'accept' | 'reject', boxIndex: number, overrideClassId?: number, expectedUpdatedAt?: string
     ) => {
-        if (!projectId || !selectedImage || acceptingSingleBoxRef.current) return false;
+        if (!projectId || !selectedImage || acceptingSingleBoxRef.current || detectionReviewRequestRef.current) return false;
         const suggestion = detectionSuggestionsByImage[selectedImage.id];
         const box = suggestion?.boxes[boxIndex];
         if (!box) return false;
@@ -1756,7 +1851,7 @@ export const ProjectDataset = () => {
             setDetectionError('Wait for the box edits to finish saving, then try again.');
             return false;
         }
-        if (overrideClassId === undefined && box.dataset_class_id === null) {
+        if (action === 'accept' && overrideClassId === undefined && box.dataset_class_id === null) {
             setDetectionError('This suggestion has no matching class. Click its label to choose a dataset class.');
             return false;
         }
@@ -1771,17 +1866,22 @@ export const ProjectDataset = () => {
                     model_size: detectionModelKey,
                     engine: detectionEngine,
                     image_ids: [selectedImage.id],
-                    action: 'accept',
-                    box_index: boxIndex,
+                    action,
+                    box_index: box.source_box_index ?? boxIndex,
+                    class_names: detectionClassFilter ?? undefined,
                     override_class_id: overrideClassId,
                     expected_suggestion_updated_at: expectedUpdatedAt ?? suggestion.updated_at
                 })
             });
             if (!res.ok) {
-                throw new Error(await readErrorMessage(res, 'Failed to accept suggested box'));
+                throw new Error(await readErrorMessage(res, 'Failed to update suggested box.'));
             }
             const payload = await res.json();
             await fetchDetectionSuggestions(detectionModelKey, detectionEngine);
+            if (action === 'reject') {
+                if (Number(payload?.changed || 0) !== 1) throw new Error('Suggestion changed. Select the box again.');
+                return true;
+            }
             if (Number(payload?.boxes_accepted || 0) !== 1) {
                 setDetectionError('Box not accepted. Check the current suggestions and try again.');
                 return false;
@@ -1804,24 +1904,24 @@ export const ProjectDataset = () => {
             }
             return true;
         } catch (error: any) {
-            setDetectionError(error?.message || 'Failed to accept suggested box');
+            setDetectionError(error?.message || 'Failed to update suggested box.');
             return false;
         } finally {
             acceptingSingleBoxRef.current = null;
             setInlineBoxSaving(false);
         }
-    }, [detectionEngine, detectionModelKey, detectionSuggestionsByImage, fetchDetectionSuggestions, projectId, selectedImage]);
+    }, [detectionClassFilter, detectionEngine, detectionModelKey, detectionSuggestionsByImage, fetchDetectionSuggestions, projectId, selectedImage]);
 
-    const handleAddFootballClasses = async () => {
-        if (!projectId || !dataset || detectionEngine !== 'football' || detectionAddingFootballClasses ||
-            detectionReplacingClasses || detectionModelClasses.length === 0) return;
+    const handleAddDetectionModelClasses = async () => {
+        if (!projectId || !dataset || detectionAddingClasses ||
+            detectionReplacingClasses || selectedDetectionModelClasses.length === 0) return;
         const existing = new Set(classes.map((entry) => entry.name.trim().toLowerCase()));
-        const missing = detectionModelClasses.filter((name) => !existing.has(name.toLowerCase()));
+        const missing = selectedDetectionModelClasses.filter((name) => !existing.has(name.toLowerCase()));
         if (missing.length === 0) {
-            setDetectionNotice('All football classes are already in this dataset.');
+            setDetectionNotice('The selected classes are already in this dataset.');
             return;
         }
-        setDetectionAddingFootballClasses(true);
+        setDetectionAddingClasses(true);
         setDetectionError(null);
         setDetectionNotice(null);
         try {
@@ -1830,25 +1930,25 @@ export const ProjectDataset = () => {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ classes: [...classes, ...missing.map((name) => ({ name }))] })
             });
-            if (!response.ok) throw new Error(await readErrorMessage(response, 'Failed to add football classes.'));
+            if (!response.ok) throw new Error(await readErrorMessage(response, 'Failed to add selected classes.'));
             setDataset(await response.json());
             await fetchDetectionSuggestions(detectionModelKey, detectionEngine);
-            setDetectionNotice(`Added ${missing.length} football class(es); existing classes kept.`);
+            setDetectionNotice(`Added ${missing.length} model class(es).`);
         } catch (error) {
-            setDetectionError(error instanceof Error ? error.message : 'Failed to add football classes.');
+            setDetectionError(error instanceof Error ? error.message : 'Failed to add selected classes.');
         } finally {
-            setDetectionAddingFootballClasses(false);
+            setDetectionAddingClasses(false);
         }
     };
 
     const handleUseDetectionModelClasses = async () => {
-        if (!projectId || !detectionModelMetadata || detectionModelClasses.length === 0 || detectionReplacingClasses) return;
+        if (!projectId || !detectionModelMetadata || selectedDetectionModelClasses.length === 0 || detectionReplacingClasses) return;
         if (flushRef.current || pendingRef.current.length > 0) {
             setDetectionError('Save pending annotations before changing the class list.');
             return;
         }
-        const listedNames = detectionModelClasses.slice(0, 8).join(', ');
-        const remaining = detectionModelClasses.length - 8;
+        const listedNames = selectedDetectionModelClasses.slice(0, 8).join(', ');
+        const remaining = selectedDetectionModelClasses.length - 8;
         const modelSummary = remaining > 0 ? `${listedNames} and ${remaining} more` : listedNames;
         if (!window.confirm(
             `Replace the dataset class list with ${detectionModelMetadata.label} classes?\n\n` +
@@ -1866,6 +1966,7 @@ export const ProjectDataset = () => {
                 body: JSON.stringify({
                     engine: detectionEngine,
                     model_size: detectionModelKey,
+                    class_names: selectedDetectionModelClasses,
                     expected_classes: classes.map(({ id, name }) => ({ id, name }))
                 })
             });
@@ -1874,7 +1975,7 @@ export const ProjectDataset = () => {
             setDetectionSuggestionsByImage({});
             setSelectedIds(new Set());
             await fetchDetectionSuggestions(detectionModelKey, detectionEngine);
-            setDetectionNotice(`Using ${detectionModelClasses.length} classes from ${detectionModelMetadata.label}.`);
+            setDetectionNotice(`Using ${selectedDetectionModelClasses.length} classes from ${detectionModelMetadata.label}.`);
         } catch (error: unknown) {
             setDetectionError(error instanceof Error ? error.message : 'Failed to replace the dataset classes.');
         } finally {
@@ -2007,8 +2108,12 @@ export const ProjectDataset = () => {
         });
         setDetectionModels([]);
         setDetectionModelSize('nano');
+        setDetectionClassSearch('');
         setDetectionDevice('');
         setDetectionSuggestionsByImage({});
+        setDetectionSuggestionsLoading(false);
+        detectionReviewRequestRef.current = null;
+        setDetectionReviewSaving(false);
         setDetectionError(null);
         setDetectionNotice(null);
         setDetectionRunning(false);
@@ -2176,6 +2281,10 @@ export const ProjectDataset = () => {
 
     useEffect(() => {
         setInlineBoxTarget(null);
+        drawingGestureRef.current = null;
+        setIsDrawing(false);
+        setDraftBox(null);
+        setResizeDrag(null);
     }, [projectId, isLabeling, selectedImageId, previewImageId, detectionEngine, detectionModelKey, detectionShowSuggestions]);
 
     useEffect(() => {
@@ -2823,8 +2932,8 @@ export const ProjectDataset = () => {
         if (!projectId) return;
         // The service accepts a suggestion by writing a complete box list.
         // Do not send a competing edit for the same image until it returns.
-        if (acceptingSingleBoxRef.current === imageId) {
-            setDetectionError('Wait for the selected suggestion to finish saving, then try again.');
+        if (acceptingSingleBoxRef.current === imageId || detectionReviewRequestRef.current?.imageId === imageId) {
+            setDetectionError('Wait for the current annotation to finish saving.');
             return;
         }
         setImages((prev) =>
@@ -2964,13 +3073,14 @@ export const ProjectDataset = () => {
         return null;
     };
 
-    const findSuggestedBoxIndexAtPoint = (
-        point: { x: number; y: number; width: number; height: number }
+    const findBoxIndexAtPoint = (
+        point: { x: number; y: number; width: number; height: number },
+        boxes: Pick<BoundingBox, 'x' | 'y' | 'w' | 'h'>[]
     ) => {
         const nx = point.x / point.width;
         const ny = point.y / point.height;
-        for (let index = canvasSuggestionBoxes.length - 1; index >= 0; index -= 1) {
-            const box = canvasSuggestionBoxes[index];
+        for (let index = boxes.length - 1; index >= 0; index -= 1) {
+            const box = boxes[index];
             if (nx >= box.x && nx <= box.x + box.w && ny >= box.y && ny <= box.y + box.h) return index;
         }
         return null;
@@ -3050,16 +3160,26 @@ export const ProjectDataset = () => {
     };
 
     useEffect(() => {
-        if (!isLabeling) return;
-        if (selectedImage) {
-            drawBoxes(selectedImage.boxes, draftBox);
-        }
+        redrawDetectionRef.current = isLabeling && selectedImage
+            ? () => drawBoxes(selectedImage.boxes, draftBox)
+            : null;
+        redrawDetectionRef.current?.();
     }, [isLabeling, selectedImage, draftBox, editingBoxIndex, editingBoxDraft, classColorMap, classMap, isDetectionPreviewOpen, canvasSuggestionBoxes]);
+
+    useEffect(() => {
+        if (!isLabeling || !selectedImageId) return;
+        const image = isDetectionPreviewOpen ? previewImageRef.current : imageRef.current;
+        if (!image) return;
+        const observer = new ResizeObserver(() => redrawDetectionRef.current?.());
+        observer.observe(image);
+        return () => observer.disconnect();
+    }, [isLabeling, isDetectionPreviewOpen, selectedImageId]);
 
     const getRelativePoint = (event: React.MouseEvent<HTMLDivElement, MouseEvent>, clampToImage = false) => {
         const { image: img } = getDrawingSurface();
         if (!img) return null;
         const rect = img.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) return null;
         const isOutside =
             event.clientX < rect.left ||
             event.clientX > rect.right ||
@@ -3075,49 +3195,50 @@ export const ProjectDataset = () => {
         return { x, y, width: rect.width, height: rect.height };
     };
 
+    const openInlineBoxPicker = (target: InlineBoxTarget, trigger: HTMLButtonElement | null = null) => {
+        inlineBoxTriggerRef.current = trigger;
+        setEditingBoxIndex(target.kind === 'saved' ? target.index : null);
+        setEditingBoxDraft(null);
+        setDetectionError(null);
+        setInlineBoxTarget(target);
+    };
+
     const handleMouseDown = (event: React.MouseEvent<HTMLDivElement, MouseEvent>) => {
         if (event.button !== 0) return;
-        if (!selectedImage || acceptingSingleBoxRef.current) return;
+        if (!selectedImage || acceptingSingleBoxRef.current || detectionReviewRequestRef.current) return;
         setInlineBoxTarget(null);
         event.preventDefault();
         const point = getRelativePoint(event);
         if (!point) return;
         const displayBoxes = getDisplayBoxes(selectedImage.boxes);
 
-        for (let index = displayBoxes.length - 1; index >= 0; index -= 1) {
-            const handle = getResizeHandleAtPoint(point, displayBoxes[index]);
-            if (handle) {
-                setEditingBoxIndex(index);
-                setResizeDrag({
-                    boxIndex: index,
-                    handle,
-                    sourceBox: { ...displayBoxes[index] }
-                });
-                setEditingBoxDraft({ ...displayBoxes[index] });
-                return;
-            }
+        const savedIndex = findBoxIndexAtPoint(point, displayBoxes);
+        const suggestionIndex = findBoxIndexAtPoint(point, canvasSuggestionBoxes);
+        const savedHit = savedIndex ?? (suggestionIndex === null ? findBoxIndexAtBorder(point, displayBoxes) : null);
+        let target: InlineBoxTarget | null = null;
+        if (savedHit !== null) {
+            target = { kind: 'saved', index: savedHit, imageId: selectedImage.id, box: selectedImage.boxes[savedHit] };
+        } else if (suggestionIndex !== null) {
+            target = {
+                kind: 'suggestion', index: suggestionIndex, imageId: selectedImage.id,
+                box: canvasSuggestionBoxes[suggestionIndex], updatedAt: selectedDetectionSuggestion?.updated_at
+            };
         }
+        const x = point.x / point.width;
+        const y = point.y / point.height;
+        drawingGestureRef.current = { clientX: event.clientX, clientY: event.clientY, x, y, target };
 
-        const hitBoxIndex = findBoxIndexAtBorder(point, displayBoxes);
-        if (hitBoxIndex !== null) {
-            setEditingBoxIndex(hitBoxIndex);
-            setEditingBoxDraft(null);
-            setIsDrawing(false);
-            setDraftBox(null);
-            return;
-        }
-
-        // Clicking a dashed suggested box keeps just that box (it becomes a
-        // normal box, editable with the handles like any other box).
-        const suggestedHitIndex = findSuggestedBoxIndexAtPoint(point);
-        if (suggestedHitIndex !== null) {
-            const box = canvasSuggestionBoxes[suggestedHitIndex];
-            setDetectionError(null);
-            if (box.dataset_class_id === null) {
-                setInlineBoxTarget({ kind: 'suggestion', index: suggestedHitIndex, imageId: selectedImage.id, box, updatedAt: selectedDetectionSuggestion?.updated_at });
-            } else {
-                void handleAcceptSingleDetectionBox(suggestedHitIndex);
+        const editingBox = editingBoxIndex === null ? null : displayBoxes[editingBoxIndex];
+        const handle = editingBox ? getResizeHandleAtPoint(point, editingBox) : null;
+        if (handle && editingBoxIndex !== null && editingBox) {
+            if (!target) {
+                drawingGestureRef.current.target = {
+                    kind: 'saved', index: editingBoxIndex, imageId: selectedImage.id,
+                    box: selectedImage.boxes[editingBoxIndex]
+                };
             }
+            setResizeDrag({ boxIndex: editingBoxIndex, handle, sourceBox: editingBox });
+            setEditingBoxDraft({ ...editingBox });
             return;
         }
 
@@ -3127,14 +3248,16 @@ export const ProjectDataset = () => {
         setIsDrawing(true);
         setDraftBox({
             class_id: activeClassId,
-            x: point.x / point.width,
-            y: point.y / point.height,
+            x,
+            y,
             w: 0,
             h: 0
         });
     };
 
     const handleMouseMove = (event: React.MouseEvent<HTMLDivElement, MouseEvent>) => {
+        const gesture = drawingGestureRef.current;
+        if (!gesture) return;
         if (resizeDrag && selectedImage) {
             if ((event.buttons & 1) !== 1) {
                 setResizeDrag(null);
@@ -3168,20 +3291,30 @@ export const ProjectDataset = () => {
         event.preventDefault();
         const point = getRelativePoint(event, true);
         if (!point) return;
-        const startX = draftBox.x * point.width;
-        const startY = draftBox.y * point.height;
-        const width = point.x - startX;
-        const height = point.y - startY;
+        const x = point.x / point.width;
+        const y = point.y / point.height;
         setDraftBox({
             ...draftBox,
-            w: Math.abs(width) / point.width,
-            h: Math.abs(height) / point.height,
-            x: Math.min(startX, point.x) / point.width,
-            y: Math.min(startY, point.y) / point.height
+            w: Math.abs(x - gesture.x),
+            h: Math.abs(y - gesture.y),
+            x: Math.min(gesture.x, x),
+            y: Math.min(gesture.y, y)
         });
     };
 
-    const handleMouseUp = async () => {
+    const handleMouseUp = async (event: React.MouseEvent<HTMLDivElement>) => {
+        const gesture = drawingGestureRef.current;
+        drawingGestureRef.current = null;
+        if (!gesture) return;
+        const distance = Math.hypot(event.clientX - gesture.clientX, event.clientY - gesture.clientY);
+        if (distance < 4) {
+            setIsDrawing(false);
+            setDraftBox(null);
+            setResizeDrag(null);
+            if (gesture.target) openInlineBoxPicker(gesture.target);
+            return;
+        }
+
         if (resizeDrag && selectedImage) {
             const sourceIndex = resizeDrag.boxIndex;
             const resized = editingBoxDraft;
@@ -3208,6 +3341,15 @@ export const ProjectDataset = () => {
         const nextBoxes = [...selectedImage.boxes, normalizeBox(draftBox)];
         setDraftBox(null);
         await updateBoxes(selectedImage.id, nextBoxes);
+    };
+
+    const cancelDrawingGesture = () => {
+        if (!drawingGestureRef.current) return;
+        drawingGestureRef.current = null;
+        if (resizeDrag) setEditingBoxDraft(null);
+        setResizeDrag(null);
+        setIsDrawing(false);
+        setDraftBox(null);
     };
 
     const handleRemoveBox = async (index: number) => {
@@ -3294,7 +3436,7 @@ export const ProjectDataset = () => {
                 setInlineBoxTarget(null);
                 return;
             }
-            if (await handleAcceptSingleDetectionBox(target.index, classId, target.updatedAt)) {
+            if (await handleApplySingleDetectionBox('accept', target.index, classId, target.updatedAt)) {
                 setInlineBoxTarget((current) => current === target ? null : current);
             }
         }
@@ -3330,21 +3472,16 @@ export const ProjectDataset = () => {
                             aria-expanded={current?.kind === target.kind && current.index === target.index}
                             title={`Change class: ${label}`}
                             disabled={inlineBoxSaving}
-                            className="absolute z-[1] flex max-w-[8rem] items-center gap-1 rounded border border-white/35 bg-[#101723] px-1 text-left text-[11px] font-semibold leading-[18px] text-white shadow-sm focus-visible:z-[3] focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
-                            style={labelStyle(target.box)}
+                            className={clsx(
+                                'plain-button absolute flex max-w-[8rem] items-center gap-1 rounded border border-white/35 bg-[#101723] px-1 text-left text-[11px] font-semibold leading-[18px] text-white shadow-sm focus-visible:z-[4] focus-visible:outline focus-visible:outline-2 focus-visible:outline-white',
+                                isSuggestion ? 'z-[1]' : 'z-[3]'
+                            )}
+                            style={labelStyle(!isSuggestion && editingBoxIndex === target.index && editingBoxDraft ? editingBoxDraft : target.box)}
                             onMouseDown={(event) => event.stopPropagation()}
                             onMouseUp={(event) => {
                                 if (!isDrawing && !resizeDrag) event.stopPropagation();
                             }}
-                            onClick={(event) => {
-                                inlineBoxTriggerRef.current = event.currentTarget;
-                                if (target.kind === 'saved') {
-                                    setEditingBoxIndex(target.index);
-                                    setEditingBoxDraft(null);
-                                }
-                                setDetectionError(null);
-                                setInlineBoxTarget(target);
-                            }}
+                            onClick={(event) => openInlineBoxPicker(target, event.currentTarget)}
                         >
                             <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full border border-white/50" style={{ backgroundColor: color }} />
                             <span className="truncate">{label}</span>
@@ -3388,6 +3525,20 @@ export const ProjectDataset = () => {
                             <option value="" disabled>{inlineBoxSaving ? 'Saving…' : (classes.length ? 'Choose class…' : 'Add a dataset class first')}</option>
                             {classes.map((cls) => <option key={cls.id} value={cls.id}>{cls.name}</option>)}
                         </select>
+                        {current.kind === 'suggestion' && (
+                            <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={inlineBoxSaving || detectionReviewSaving}
+                                onClick={async () => {
+                                    if (await handleApplySingleDetectionBox('reject', current.index, undefined, current.updatedAt)) {
+                                        setInlineBoxTarget((target) => target === current ? null : target);
+                                    }
+                                }}
+                            >
+                                Discard suggestion
+                            </Button>
+                        )}
                         {detectionError && <p role="alert" className="text-xs text-accent-error">{detectionError}</p>}
                     </div>
                 )}
@@ -3423,13 +3574,8 @@ export const ProjectDataset = () => {
         setDetectionSidebarWidth(380);
     };
 
-    const handleToggleDetectionDone = async () => {
-        if (!selectedImage) return;
-        await updateDetectionDone(selectedImage.id, !selectedImage.detection_done);
-    };
-
     const handleSaveDetectionDone = async () => {
-        if (!selectedImage) return;
+        if (!projectId || !selectedImage || detectionReviewBusy || detectionReviewRequestRef.current || acceptingSingleBoxRef.current) return;
         const currentImageId = selectedImage.id;
         const currentIndex = detectionVisibleImages.findIndex((image) => image.id === currentImageId);
         const nextImageId = currentIndex >= 0 && currentIndex < detectionVisibleImages.length - 1
@@ -3438,20 +3584,78 @@ export const ProjectDataset = () => {
                 ? detectionVisibleImages[currentIndex - 1].id
                 : null;
 
-        if (!selectedImage.detection_done) {
-            await updateDetectionDone(currentImageId, true);
-        }
-
-        if (previewImageId) {
-            setPreviewImageId(nextImageId);
-            setActiveImageId(nextImageId);
-            return;
-        }
-
-        if (nextImageId && nextImageId !== currentImageId) {
-            setActiveImageId(nextImageId);
+        const review = { imageId: currentImageId };
+        detectionReviewRequestRef.current = review;
+        setDetectionReviewSaving(true);
+        setDetectionError(null);
+        setDetectionNotice(null);
+        try {
+            if (pendingRef.current.length > 0) {
+                await flushPending();
+                if (pendingRef.current.length > 0 || detectionReviewRequestRef.current !== review) return;
+            }
+            const response = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset/images/${currentImageId}/review`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model_size: detectionModelKey,
+                    engine: detectionEngine,
+                    class_names: detectionClassFilter?.length ? detectionClassFilter : undefined,
+                    include_suggestions: detectionClassFilter?.length !== 0,
+                    expected_suggestion_updated_at: selectedDetectionSuggestion?.updated_at
+                })
+            });
+            if (!response.ok) throw new Error(await readErrorMessage(response, 'Could not save the reviewed image.'));
+            const result: { image: DatasetImage; boxes_accepted: number; unmapped_boxes: number } = await response.json();
+            if (detectionReviewRequestRef.current !== review) return;
+            setImages((images) => images.map((image) => image.id === currentImageId ? result.image : image));
+            setDetectionSuggestionsByImage((current) => {
+                const next = { ...current };
+                delete next[currentImageId];
+                return next;
+            });
+            if (result.boxes_accepted > 0 || result.unmapped_boxes > 0) {
+                setDetectionNotice(
+                    `${result.image.boxes.length} boxes saved.` +
+                    (result.unmapped_boxes > 0 ? ` ${result.unmapped_boxes} suggestions still need a dataset class.` : '')
+                );
+            }
+            setPreviewImageId((current) => current === currentImageId ? nextImageId : current);
+            setActiveImageId((current) => current === currentImageId ? nextImageId : current);
+            void fetchDetectionSuggestions(detectionModelKey, detectionEngine);
+        } catch (error) {
+            if (detectionReviewRequestRef.current === review) {
+                setDetectionError(error instanceof Error ? error.message : 'Could not save the reviewed image.');
+                void fetchDetectionSuggestions(detectionModelKey, detectionEngine);
+            }
+        } finally {
+            if (detectionReviewRequestRef.current === review) {
+                detectionReviewRequestRef.current = null;
+                setDetectionReviewSaving(false);
+            }
         }
     };
+
+    const renderDetectionReviewActions = (image: DatasetImage) => (
+        <>
+            {(!image.detection_done || (detectionSuggestionsByImage[image.id]?.boxes.length ?? 0) > 0) && (
+                <Button size="sm" variant="primary" disabled={detectionReviewBusy} onClick={() => void handleSaveDetectionDone()}>
+                    {detectionReviewSaving ? 'Saving review…' : 'Save and next (S)'}
+                </Button>
+            )}
+            {image.detection_done && (
+                <Button
+                    size="sm"
+                    variant="secondary"
+                    className="border-accent-success/60 text-accent-success"
+                    disabled={detectionReviewBusy}
+                    onClick={() => void updateDetectionDone(image.id, false)}
+                >
+                    Mark pending
+                </Button>
+            )}
+        </>
+    );
 
     const totalSelected = selectedIds.size;
 
@@ -3615,7 +3819,7 @@ export const ProjectDataset = () => {
             if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
             if (isEditableTarget(event.target)) return;
             if (event.key !== 'Delete') return;
-            if (!selectedImage) return;
+            if (!selectedImage || inlineBoxTarget) return;
             event.preventDefault();
             const hasSelectedBox =
                 editingBoxIndex !== null &&
@@ -3629,7 +3833,7 @@ export const ProjectDataset = () => {
         };
         window.addEventListener('keydown', handleDeleteDetection);
         return () => window.removeEventListener('keydown', handleDeleteDetection);
-    }, [isLabeling, dataset?.task, selectedImage, editingBoxIndex, handleDeleteImage, handleRemoveBox]);
+    }, [isLabeling, dataset?.task, selectedImage, editingBoxIndex, inlineBoxTarget, handleDeleteImage, handleRemoveBox]);
 
     useEffect(() => {
         setSelectedIds(new Set());
@@ -3825,6 +4029,20 @@ export const ProjectDataset = () => {
                                 </div>
                             </div>
 
+                            <dl aria-label="Dataset totals" aria-live="polite" className="grid grid-cols-3 gap-2 sm:gap-3">
+                                {([
+                                    ['Images', imageTotal],
+                                    ['Folders', ingestSourceTotals.directories],
+                                    ['Videos', ingestSourceTotals.videos],
+                                ] as const).map(([label, count]) => (
+                                    <div key={label} className="space-y-1 rounded-lg border border-graphite-700/70 bg-graphite-900/60 px-3 py-2">
+                                        <dt className="text-[11px] uppercase tracking-widest text-secondary">{label}</dt>
+                                        <dd className="text-xl font-semibold tabular-nums text-bone">{count.toLocaleString()}</dd>
+                                    </div>
+                                ))}
+                            </dl>
+                            <p className="text-xs text-secondary">Images include extracted video frames.</p>
+
                             <div className="max-w-xs">
                                 <Input
                                     label="Frame interval (video)"
@@ -3841,10 +4059,12 @@ export const ProjectDataset = () => {
                                 <p className="mt-1 text-xs text-secondary">Applies to every video, including videos in folders.</p>
                             </div>
 
-                            <div className="flex flex-wrap items-center justify-between gap-3">
-                                <span role="status" className="text-xs text-secondary">
-                                    {ingesting ? 'Importing media and extracting video frames…' : `${imageTotal} ${imageTotal === 1 ? 'image' : 'images'} in dataset`}
-                                </span>
+                            <div className="flex flex-wrap items-center justify-end gap-3">
+                                {ingesting && (
+                                    <span role="status" className="mr-auto text-xs text-secondary">
+                                        Importing media and extracting video frames…
+                                    </span>
+                                )}
                                 <Button size="sm" variant="secondary" onClick={handleValidate} disabled={isValidating || ingesting}>
                                     {isValidating ? 'Validating...' : 'Validate dataset'}
                                 </Button>
@@ -3872,6 +4092,10 @@ export const ProjectDataset = () => {
                                 </div>
                             )}
                         </Card>
+
+                        {projectId && dataset.task === 'detection' && (
+                            <LabeledDatasetImport key={projectId} projectId={projectId} onImported={fetchDataset} />
+                        )}
 
                         <Card className="space-y-4">
                             <div>
@@ -3957,7 +4181,7 @@ export const ProjectDataset = () => {
                                                 ]}
                                                 value={detectionEngine}
                                                 onChange={(e) => void handleDetectionEngineChange(e.target.value as 'yolo' | 'football')}
-                                                disabled={detectionLoadingModels || detectionDownloading || detectionRunning || detectionReplacingClasses || detectionAddingFootballClasses}
+                                                disabled={detectionModelControlsBusy}
                                             />
                                             {detectionEngine === 'yolo' ? (
                                                 <Select
@@ -3968,7 +4192,7 @@ export const ProjectDataset = () => {
                                                         : [{ value: '', label: detectionLoadingModels ? 'Loading models...' : 'No YOLO model available' }]}
                                                     value={detectionModelSize}
                                                     onChange={(e) => void handleDetectionModelChange(e.target.value)}
-                                                    disabled={detectionLoadingModels || detectionDownloading || detectionRunning || detectionReplacingClasses || detectionAddingFootballClasses}
+                                                    disabled={detectionModelControlsBusy}
                                                 />
                                             ) : (
                                                 <div>
@@ -4005,7 +4229,7 @@ export const ProjectDataset = () => {
                                                 size="sm"
                                                 variant="secondary"
                                                 onClick={runDetectionAutoLabel}
-                                                disabled={ingesting || detectionLoadingModels || !detectionModelKey || detectionRunning || detectionDownloading || detectionReplacingClasses || detectionAddingFootballClasses || preAnnotationTargetCount === 0}
+                                                disabled={detectionModelControlsBusy || !detectionModelKey || detectionClassFilter?.length === 0 || preAnnotationTargetCount === 0}
                                             >
                                                 {detectionRunning ? 'Suggesting...' : detectionDownloading ? 'Downloading model...' : 'Suggest boxes'}
                                             </Button>
@@ -4043,39 +4267,68 @@ export const ProjectDataset = () => {
                                                 Football detector: ball, goalkeeper, player, referee. The model downloads on first use (about 38.7 MB, AGPL-3.0 — {footballModel?.source || 'Hugging Face — cdqqqqqq/yolo-football-player-detection'}).
                                                 Suggested boxes are only saved after you accept them.
                                             </div>
-                                            <div className="flex flex-wrap items-center gap-2">
-                                                <Button
-                                                    size="sm"
-                                                    variant="ghost"
-                                                    onClick={() => void handleAddFootballClasses()}
-                                                    disabled={ingesting || detectionModelClasses.length === 0 || detectionAddingFootballClasses || detectionReplacingClasses || detectionRunning}
-                                                >
-                                                    {detectionAddingFootballClasses ? 'Adding classes...' : 'Add football classes'}
-                                                </Button>
-                                            </div>
                                         </div>
                                     )}
                                     {detectionModelClasses.length > 0 && (
-                                        <div className="mt-2 flex flex-wrap items-center gap-2">
-                                            <Button
-                                                size="sm"
-                                                variant="secondary"
-                                                onClick={() => void handleUseDetectionModelClasses()}
-                                                disabled={ingesting || detectionAddingFootballClasses || detectionReplacingClasses || detectionRunning || detectionDownloading}
-                                            >
-                                                {detectionReplacingClasses ? 'Updating classes...' : 'Use model classes'}
-                                            </Button>
-                                            {detectionModelClasses.length <= 8 ? (
-                                                <span className="text-[11px] text-secondary">
-                                                    Classes: {detectionModelClasses.join(', ')}
-                                                </span>
-                                            ) : (
-                                                <details className="text-[11px] text-secondary">
-                                                    <summary className="cursor-pointer">Preview {detectionModelClasses.length} classes</summary>
-                                                    <p className="mt-1">{detectionModelClasses.join(', ')}</p>
-                                                </details>
-                                            )}
-                                        </div>
+                                        <details key={detectionClassSelectionKey} className="rounded-lg border border-graphite-700/70 bg-graphite-900/50 p-3 text-sm">
+                                            <summary className="cursor-pointer">
+                                                Model classes <span className="ml-2 text-xs text-secondary">{selectedDetectionModelClasses.length} of {detectionModelClasses.length} selected</span>
+                                            </summary>
+                                            <div className="mt-3 space-y-3">
+                                                <p className="text-xs text-secondary">Pre-annotation shows suggestions for the selected classes.</p>
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <div className="w-full sm:max-w-xs">
+                                                        <Input
+                                                            aria-label="Search model classes"
+                                                            placeholder="Search classes"
+                                                            value={detectionClassSearch}
+                                                            onChange={(event) => setDetectionClassSearch(event.target.value)}
+                                                        />
+                                                    </div>
+                                                    <Button size="sm" variant="ghost" disabled={detectionModelControlsBusy} onClick={() => updateModelClassSelection(detectionModelClasses)}>
+                                                        Select all
+                                                    </Button>
+                                                    <Button size="sm" variant="ghost" disabled={detectionModelControlsBusy} onClick={() => updateModelClassSelection([])}>
+                                                        Clear all
+                                                    </Button>
+                                                </div>
+                                                <div role="group" aria-label="Model class choices" className="grid max-h-52 grid-cols-2 gap-x-3 gap-y-1 overflow-y-auto text-xs md:grid-cols-3 xl:grid-cols-4">
+                                                    {visibleDetectionModelClasses.map((name) => (
+                                                        <label key={name} className="flex min-w-0 items-center gap-2 rounded px-2 py-1.5 hover:bg-graphite-800">
+                                                            <input
+                                                                type="checkbox"
+                                                                className="shrink-0 accent-accent-primary"
+                                                                checked={selectedDetectionModelClasses.includes(name)}
+                                                                disabled={detectionModelControlsBusy}
+                                                                onChange={(event) => updateModelClassSelection(event.target.checked
+                                                                    ? [...selectedDetectionModelClasses, name]
+                                                                    : selectedDetectionModelClasses.filter((selected) => selected !== name))}
+                                                            />
+                                                            <span>{name}</span>
+                                                        </label>
+                                                    ))}
+                                                    {visibleDetectionModelClasses.length === 0 && <p className="col-span-full text-secondary">No matching classes.</p>}
+                                                </div>
+                                                <div className="flex flex-wrap gap-2">
+                                                    <Button
+                                                        size="sm"
+                                                        variant="ghost"
+                                                        onClick={() => void handleAddDetectionModelClasses()}
+                                                        disabled={detectionModelControlsBusy || selectedDetectionModelClasses.length === 0}
+                                                    >
+                                                        {detectionAddingClasses ? 'Adding classes...' : 'Add selected classes'}
+                                                    </Button>
+                                                    <Button
+                                                        size="sm"
+                                                        variant="secondary"
+                                                        onClick={() => void handleUseDetectionModelClasses()}
+                                                        disabled={detectionModelControlsBusy || selectedDetectionModelClasses.length === 0}
+                                                    >
+                                                        {detectionReplacingClasses ? 'Updating classes...' : 'Replace with selected classes'}
+                                                    </Button>
+                                                </div>
+                                            </div>
+                                        </details>
                                     )}
                                 </>
                             )}
@@ -5131,20 +5384,7 @@ export const ProjectDataset = () => {
                                             value={activeClassId !== null ? String(activeClassId) : ''}
                                             onChange={(event) => setActiveClassId(Number(event.target.value))}
                                         />
-                                        <Button
-                                            size="sm"
-                                            variant={detectionPreviewImage.detection_done ? 'secondary' : 'primary'}
-                                            className={detectionPreviewImage.detection_done ? 'border-accent-success/60 text-accent-success' : undefined}
-                                            onClick={() => {
-                                                if (detectionPreviewImage.detection_done) {
-                                                    void updateDetectionDone(detectionPreviewImage.id, false);
-                                                    return;
-                                                }
-                                                void handleSaveDetectionDone();
-                                            }}
-                                        >
-                                            {detectionPreviewImage.detection_done ? 'Mark pending' : 'Save and next (S)'}
-                                        </Button>
+                                        {renderDetectionReviewActions(detectionPreviewImage)}
                                         <Button
                                             size="sm"
                                             variant="secondary"
@@ -5156,17 +5396,14 @@ export const ProjectDataset = () => {
                                     </div>
                                 </div>
 
+                                {detectionError && <p role="alert" className="mt-2 text-xs text-error">{detectionError}</p>}
                                 <div className="modal-image-frame">
                                     <div
                                         className="relative flex min-h-[620px] items-center justify-center border-2 border-graphite-700 bg-graphite-900 p-3"
                                         onMouseDown={handleMouseDown}
                                         onMouseMove={handleMouseMove}
                                         onMouseUp={handleMouseUp}
-                                        onMouseLeave={() => {
-                                            if (!isDrawing) return;
-                                            setIsDrawing(false);
-                                            setDraftBox(null);
-                                        }}
+                                        onMouseLeave={cancelDrawingGesture}
                                     >
                                         {selectedImage && selectedImage.id === detectionPreviewImage.id ? (
                                             <div className="relative inline-block max-w-full">
@@ -5181,7 +5418,7 @@ export const ProjectDataset = () => {
                                                         drawBoxes(selectedImage.boxes, draftBox);
                                                     }}
                                                 />
-                                                <canvas ref={previewCanvasRef} className="absolute left-0 top-0 pointer-events-none" />
+                                                <canvas ref={previewCanvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
                                                 {renderInlineBoxLabels(selectedImage, true)}
                                                 <button
                                                     type="button"
@@ -5341,7 +5578,7 @@ export const ProjectDataset = () => {
                                         size="sm"
                                         variant="primary"
                                         onClick={() => handleApplyDetectionAction('accept')}
-                                        disabled={selectedDetectionSuggestionCount === 0}
+                                        disabled={selectedDetectionSuggestionCount === 0 || detectionReviewSaving}
                                     >
                                         Accept selected suggestions
                                     </Button>
@@ -5349,7 +5586,7 @@ export const ProjectDataset = () => {
                                         size="sm"
                                         variant="secondary"
                                         onClick={() => handleApplyDetectionAction('reject')}
-                                        disabled={selectedDetectionSuggestionCount === 0}
+                                        disabled={selectedDetectionSuggestionCount === 0 || detectionReviewSaving}
                                     >
                                         Reject selected suggestions
                                     </Button>
@@ -5357,7 +5594,7 @@ export const ProjectDataset = () => {
                                         size="sm"
                                         variant="ghost"
                                         onClick={() => handleApplyDetectionAction('clear')}
-                                        disabled={selectedDetectionSuggestionCount === 0}
+                                        disabled={selectedDetectionSuggestionCount === 0 || detectionReviewSaving}
                                     >
                                         Clear selected suggestions
                                     </Button>
@@ -5366,7 +5603,7 @@ export const ProjectDataset = () => {
                                             size="sm"
                                             variant="secondary"
                                             onClick={() => void handleAcceptDetectionSuggestion(selectedDetectionSuggestion.image_id)}
-                                            disabled={detectionRunning}
+                                            disabled={detectionRunning || detectionReviewSaving}
                                         >
                                             Accept boxes on this image
                                         </Button>
@@ -5384,14 +5621,19 @@ export const ProjectDataset = () => {
                                         This image: {selectedDetectionSuggestion.boxes.length} suggested box(es)
                                         {selectedDetectionUnmappedCount > 0 && (
                                             <span className="text-error">
-                                                {' '}· {selectedDetectionUnmappedCount} without a matching class in this dataset — create the class first or they will be skipped.
+                                                {' '}· {selectedDetectionUnmappedCount} still need a dataset class.
                                             </span>
                                         )}
                                     </div>
                                 )}
                                 <div className="mt-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
-                                    Tip: click a box label on the image to change its class. Click the body of a dashed box to keep its suggested class.
+                                    Click a box or its label to choose a class. Drag a handle on a saved box to resize it.
                                 </div>
+                                {selectedDetectionSuggestion && (
+                                    <p className="mt-2 text-xs text-secondary">
+                                        Save and next keeps your edits and the remaining suggestions that have a dataset class.
+                                    </p>
+                                )}
                             </div>
 
                             <div
@@ -5607,7 +5849,9 @@ export const ProjectDataset = () => {
                                                 >
                                                     <span className="mb-1 flex min-h-6 items-center gap-2 pr-8">
                                                         <span className="text-[10px] tabular-nums text-secondary">{index + 1}</span>
-                                                        {image.detection_done && (
+                                                        {image.detection_done && detectionSuggestionsByImage[image.id]?.boxes.length ? (
+                                                            <span className="truncate text-[10px] uppercase text-accent-warning">Pending suggestions</span>
+                                                        ) : image.detection_done && (
                                                             <span className="truncate text-[10px] uppercase text-accent-success">Done</span>
                                                         )}
                                                         {detectionDeleteSelection.has(image.id) && (
@@ -5678,23 +5922,7 @@ export const ProjectDataset = () => {
                                             Image {activeDetectionIndex >= 0 ? activeDetectionIndex + 1 : 0} / {detectionVisibleImages.length}
                                         </div>
                                         <div className="flex items-center gap-2">
-                                            {selectedImage && (
-                                                <Button
-                                                    size="sm"
-                                                    variant={selectedImage.detection_done ? 'secondary' : 'primary'}
-                                                    className={selectedImage.detection_done ? 'border-accent-success/60 text-accent-success' : undefined}
-                                                    onClick={() => {
-                                                        if (selectedImage.detection_done) {
-                                                            void handleToggleDetectionDone();
-                                                            return;
-                                                        }
-                                                        void handleSaveDetectionDone();
-                                                    }}
-                                                    title="Shortcut: S"
-                                                >
-                                                    {selectedImage.detection_done ? 'Mark pending' : 'Save and next (S)'}
-                                                </Button>
-                                            )}
+                                            {selectedImage && renderDetectionReviewActions(selectedImage)}
                                             {selectedImage && (
                                                 <Button
                                                     size="sm"
@@ -5778,11 +6006,7 @@ export const ProjectDataset = () => {
                                         onMouseDown={handleMouseDown}
                                         onMouseMove={handleMouseMove}
                                         onMouseUp={handleMouseUp}
-                                        onMouseLeave={() => {
-                                            if (!isDrawing) return;
-                                            setIsDrawing(false);
-                                            setDraftBox(null);
-                                        }}
+                                        onMouseLeave={cancelDrawingGesture}
                                     >
                                         {selectedImage ? (
                                             <div className="relative inline-block max-w-full">
@@ -5797,7 +6021,7 @@ export const ProjectDataset = () => {
                                                         drawBoxes(selectedImage.boxes, draftBox);
                                                     }}
                                                 />
-                                                <canvas ref={canvasRef} className="absolute left-0 top-0 pointer-events-none" />
+                                                <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
                                                 {renderInlineBoxLabels(selectedImage)}
                                             </div>
                                         ) : (

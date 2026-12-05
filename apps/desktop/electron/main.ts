@@ -169,6 +169,20 @@ async function handleOpenFiles() {
     return filePaths
 }
 
+async function handleOpenLabeledDataset() {
+    const options: OpenDialogOptions = {
+        title: 'Select a labeled dataset',
+        properties: ['openFile'],
+    }
+    if (process.platform !== 'darwin') {
+        options.filters = [{ name: 'Labeled datasets', extensions: ['zip', 'ndjson'] }]
+    }
+    const { canceled, filePaths } = win
+        ? await dialog.showOpenDialog(win, options)
+        : await dialog.showOpenDialog(options)
+    return canceled ? null : filePaths[0] ?? null
+}
+
 const VIDEO_EXTENSIONS = ['mp4', 'mov', 'avi', 'mkv', 'm4v', 'webm', 'mpg', 'mpeg', 'mts', 'm2ts', 'ts', '3gp', 'wmv', 'flv']
 
 async function handleOpenVideos() {
@@ -297,6 +311,7 @@ function createWindow() {
 app.whenReady().then(() => {
     ipcMain.handle('dialog:openDirectory', handleOpenDirectory)
     ipcMain.handle('dialog:openFiles', handleOpenFiles)
+    ipcMain.handle('dialog:openLabeledDataset', handleOpenLabeledDataset)
     ipcMain.handle('dialog:openVideos', handleOpenVideos)
     ipcMain.handle('shell:openPath', (_event, targetPath: string) => handleOpenPath(targetPath))
     ipcMain.handle('shell:revealPath', (_event, targetPath: string) => handleRevealPath(targetPath))

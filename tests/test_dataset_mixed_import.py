@@ -73,6 +73,20 @@ class MixedDatasetImportTest(unittest.IsolatedAsyncioTestCase):
         result = await self.service.ingest_directories(self.project, [str(self.input)], frame_interval=2)
         self.assert_committed_media(prior, result)
 
+    async def test_source_totals_record_each_folder_with_imported_media(self):
+        another = self.root / "another, source"
+        empty = self.root / "empty"
+        another.mkdir()
+        empty.mkdir()
+        shutil.copyfile(self.still, another / "second.png")
+        result = await self.service.ingest_directories(
+            self.project, [str(self.input), str(another), str(empty)], frame_interval=2
+        )
+        sources = self.service.get_dataset(self.project)["sources"]
+        self.assertEqual(result["count"], 5)
+        self.assertEqual([item["path"] for item in sources if item["type"] == "directory"], [str(self.input), str(another)])
+        self.assertEqual([item["path"] for item in sources if item["type"] == "video"], [str(self.clip)])
+
     async def test_precommit_failure_preserves_existing_and_rolls_back_new_files(self):
         prior = await self.seed()
         with patch.object(manifests, "_upsert_to_sqlite", side_effect=OSError("injected database error")):
