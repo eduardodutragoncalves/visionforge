@@ -1,9 +1,11 @@
-import { app, BrowserWindow, shell, ipcMain, dialog, type OpenDialogOptions } from 'electron'
+import { app, BrowserWindow, shell, ipcMain, dialog, type IpcMainInvokeEvent, type OpenDialogOptions } from 'electron'
 import path from 'node:path'
 import { release } from 'node:os'
 import http from 'node:http'
 import fs from 'node:fs'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
+import { catalogTokenStatus, requestDatasetCatalog, saveCatalogToken } from './datasetCatalog'
 
 app.setName('VisionForge')
 
@@ -17,6 +19,7 @@ if (process.platform === 'win32') {
 const DIST_ELECTRON = path.join(__dirname, '../dist-electron')
 const DIST = path.join(__dirname, '../dist')
 const PUBLIC = app.isPackaged ? DIST : path.join(__dirname, '../public')
+const APP_ICON = path.join(PUBLIC, 'branding', 'ai-brain-icon-256.png')
 
 process.env.DIST_ELECTRON = DIST_ELECTRON
 process.env.DIST = DIST
@@ -183,6 +186,15 @@ async function handleOpenLabeledDataset() {
     return canceled ? null : filePaths[0] ?? null
 }
 
+async function handleOpenModelWeights() {
+    const options: OpenDialogOptions = { title: 'Select model weights', properties: ['openFile'] }
+    if (process.platform !== 'darwin') {
+        options.filters = [{ name: 'YOLO checkpoints', extensions: ['pt'] }]
+    }
+    const { canceled, filePaths } = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
+    return canceled ? null : filePaths[0] ?? null
+}
+
 const VIDEO_EXTENSIONS = ['mp4', 'mov', 'avi', 'mkv', 'm4v', 'webm', 'mpg', 'mpeg', 'mts', 'm2ts', 'ts', '3gp', 'wmv', 'flv']
 
 async function handleOpenVideos() {
@@ -243,7 +255,7 @@ async function handleReadTextFile(targetPath: string) {
 
 function createWindow() {
     win = new BrowserWindow({
-        icon: path.join(PUBLIC, 'branding', 'ai-brain-icon-256.png'),
+        icon: APP_ICON,
         title: 'VisionForge',
         width: 1200,
         height: 800,
@@ -308,11 +320,33 @@ function createWindow() {
     }
 }
 
+function assertCatalogSender(event: IpcMainInvokeEvent) {
+    const frame = event.senderFrame
+    const page = isDev ? DEFAULT_DEV_SERVER_URL : pathToFileURL(path.join(DIST, 'index.html')).href
+    if (event.sender !== win?.webContents || !frame || frame.parent || frame.url.split('#')[0] !== page) {
+        throw new Error('This window cannot access dataset catalog settings.')
+    }
+}
+
 app.whenReady().then(() => {
+    app.dock?.setIcon(APP_ICON)
     ipcMain.handle('dialog:openDirectory', handleOpenDirectory)
     ipcMain.handle('dialog:openFiles', handleOpenFiles)
     ipcMain.handle('dialog:openLabeledDataset', handleOpenLabeledDataset)
+    ipcMain.handle('dialog:openModelWeights', handleOpenModelWeights)
     ipcMain.handle('dialog:openVideos', handleOpenVideos)
+    ipcMain.handle('dataset-catalog:status', (event) => {
+        assertCatalogSender(event)
+        return catalogTokenStatus()
+    })
+    ipcMain.handle('dataset-catalog:save-token', (event, provider, token) => {
+        assertCatalogSender(event)
+        return saveCatalogToken(provider, token)
+    })
+    ipcMain.handle('dataset-catalog:request', (event, request) => {
+        assertCatalogSender(event)
+        return requestDatasetCatalog(ENGINE_PORT, request)
+    })
     ipcMain.handle('shell:openPath', (_event, targetPath: string) => handleOpenPath(targetPath))
     ipcMain.handle('shell:revealPath', (_event, targetPath: string) => handleRevealPath(targetPath))
     ipcMain.handle('fs:readTextFile', (_event, targetPath: string) => handleReadTextFile(targetPath))

@@ -18,6 +18,7 @@ function startVisionForge({ startup }: { startup: (args: string[], options: { cw
 
 // https://vitejs.dev/config/
 export default defineConfig({
+  base: './',
   server: { host: '127.0.0.1', port: 5173, strictPort: true },
   plugins: [
     react(),

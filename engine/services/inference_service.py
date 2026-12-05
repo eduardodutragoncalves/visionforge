@@ -4,6 +4,7 @@ import logging
 import threading
 from pathlib import Path
 from PIL import Image, ImageOps
+from engine.io import manifests
 
 try:
     from ultralytics import YOLO
@@ -88,6 +89,35 @@ class InferenceService:
                 kept.append(candidate)
         return kept
 
+    def _model_class_mapping(self, variant_path: Path):
+        manifest = variant_path / "variant.json"
+        if not manifest.is_file():
+            return None
+        return manifests.load_manifest(manifest).get("catalog_import", {}).get("mapping")
+
+    def _map_model_classes(self, variant_path: Path, predictions):
+        mapping = self._model_class_mapping(variant_path)
+        if mapping is None:
+            return predictions
+        mapped = []
+        for prediction in predictions:
+            label = mapping.get(str(prediction["class_id"]))
+            if label is not None:
+                mapped.append({**prediction, **label})
+        return mapped
+
+    def _map_classification(self, probs, mapping):
+        data = getattr(probs, "data", probs)
+        values = data.tolist() if hasattr(data, "tolist") else list(data)
+        predictions = {}
+        for source_id, probability in enumerate(values):
+            target = mapping.get(str(source_id))
+            if target is None:
+                continue
+            entry = predictions.setdefault(target["class_id"], {**target, "confidence": 0.0})
+            entry["confidence"] += float(probability)
+        return sorted(predictions.values(), key=lambda entry: entry["confidence"], reverse=True)[:5]
+
     def run_inference(
         self,
         variant_path: Path,
@@ -130,7 +160,10 @@ class InferenceService:
             if getattr(results, "probs", None) is not None:
                 task = "classify"
                 probs = results.probs
-                if hasattr(probs, "top5") and hasattr(probs, "top5conf"):
+                mapping = self._model_class_mapping(variant_path)
+                if mapping is not None:
+                    predictions = self._map_classification(probs, mapping)
+                elif hasattr(probs, "top5") and hasattr(probs, "top5conf"):
                     for cls_id, conf in zip(probs.top5, probs.top5conf):
                         predictions.append({
                             "confidence": float(conf),
@@ -158,6 +191,7 @@ class InferenceService:
                         "class_id": int(box.cls),
                         "class_name": results.names[int(box.cls)]
                     })
+                predictions = self._map_model_classes(variant_path, predictions)
                 predictions = self._dedupe_predictions(predictions, iou_threshold=0.85)
 
             return {

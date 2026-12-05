@@ -227,12 +227,15 @@ class DatasetService:
             counter += 1
         return candidate
 
-    def _register_source(self, dataset: Dict[str, Any], source_type: str, source_path: str):
+    def _register_source(
+        self, dataset: Dict[str, Any], source_type: str, source_path: str, **metadata: Any
+    ):
         sources = dataset.get("sources", [])
         sources.append({
             "type": source_type,
             "path": source_path,
-            "added_at": _now()
+            "added_at": _now(),
+            **metadata,
         })
         dataset["sources"] = sources
 
@@ -415,12 +418,14 @@ class DatasetService:
         self,
         project_id: str,
         source: str,
-        prepared: List[Tuple[Path, str, List[Dict[str, Any]], bool]],
+        prepared: List[Tuple[Path, str, List[Dict[str, Any]], bool, List[int]]],
         class_mapping: Dict[int, Optional[str]],
+        labeled_dataset: Dict[str, Any],
     ) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
-        if dataset.get("task") != "detection":
-            raise ValueError("Labeled detection datasets require a detection project.")
+        task = labeled_dataset["task"]
+        if dataset.get("task") != task:
+            raise ValueError("The project task changed during import. Inspect the dataset again.")
         dataset_dir, images_dir, _ = self._ensure_dataset_dirs(project_id)
         classes = dataset.setdefault("classes", [])
         class_ids = {entry["name"].strip().casefold(): entry["id"] for entry in classes}
@@ -440,8 +445,9 @@ class DatasetService:
         known_paths = {image["path"] for image in images}
         published = []
         box_count = 0
+        label_count = 0
         try:
-            for file, split, source_boxes, reviewed in prepared:
+            for file, split, source_boxes, reviewed, source_labels in prepared:
                 destination = self._unique_destination(images_dir, file.name, known_paths)
                 file.rename(destination)
                 published.append(destination)
@@ -451,11 +457,13 @@ class DatasetService:
                     for box in source_boxes if box["class_id"] in mapped_ids
                 ]
                 box_count += len(boxes)
+                labels = sorted({mapped_ids[source_id] for source_id in source_labels if source_id in mapped_ids})
+                label_count += len(labels)
                 images.append({
                     "id": _image_id(str(destination)),
                     "path": str(destination),
                     "split": split,
-                    "labels": [],
+                    "labels": labels,
                     "boxes": boxes,
                     "detection_done": reviewed,
                     "is_augmented": False,
@@ -464,7 +472,11 @@ class DatasetService:
             dataset["root_path"] = str(dataset_dir)
             dataset["next_class_id"] = next_id
             dataset["updated_at"] = _now()
-            self._register_source(dataset, "file", source)
+            self._register_source(dataset, "file", source, labeled_dataset={
+                **labeled_dataset,
+                "image_count": len(published),
+                "box_count": box_count,
+            })
             manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset", marker_required=False)
         except Exception:
             for output in published:
@@ -473,7 +485,10 @@ class DatasetService:
                 except OSError:
                     logger.warning("Could not clean up uncommitted dataset import file: %s", output, exc_info=True)
             raise
-        return {"count": len(published), "boxes": box_count}
+        result = {"count": len(published), "boxes": box_count}
+        if task == "classification":
+            result["labels"] = label_count
+        return result
 
     def update_dataset_config(self, project_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
@@ -488,6 +503,7 @@ class DatasetService:
     def update_classes(self, project_id: str, classes: List[Dict[str, Any]]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
         existing = {c["name"]: c for c in dataset.get("classes", [])}
+        existing_by_id = {c["id"]: c for c in dataset.get("classes", [])}
         next_id = self._next_dataset_class_id(dataset)
 
         normalized = []
@@ -503,13 +519,80 @@ class DatasetService:
                 class_id = next_id
                 next_id += 1
             color = item.get("color") or (existing_class.get("color") if existing_class else None) or _assign_color(idx)
-            normalized.append({"id": class_id, "name": name, "color": color})
+            normalized_class = {"id": class_id, "name": name, "color": color}
+            previous = existing_by_id.get(class_id)
+            if previous and previous.get("merged_from"):
+                normalized_class["merged_from"] = previous["merged_from"]
+            normalized.append(normalized_class)
 
         dataset["classes"] = normalized
         dataset["next_class_id"] = max([next_id, *(cls["id"] + 1 for cls in normalized)])
         dataset["updated_at"] = _now()
         manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
         return dataset
+
+    def create_dataset_class(
+        self, project_id: str, name: str, source_ids: List[int], expected_classes: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        name = name.strip()
+        if not name or len(name) > 120:
+            raise ValueError("Enter a class name with 1–120 characters.")
+        dataset = self._load_or_create_dataset(project_id)
+        classes = dataset.get("classes", [])
+        if [{"id": entry["id"], "name": entry["name"]} for entry in classes] != expected_classes:
+            raise ValueError("The classes changed while this dialog was open. Reopen it and try again.")
+        source_set = set(source_ids)
+        sources = [entry for entry in classes if entry["id"] in source_set]
+        if {entry["id"] for entry in sources} != source_set:
+            raise ValueError("A selected class no longer exists.")
+        retained = [entry for entry in classes if entry["id"] not in source_set]
+        if any(entry["name"].strip().casefold() == name.casefold() for entry in retained):
+            raise ValueError("This class name is already in use. Select that class to migrate it too, or choose another name.")
+
+        target_id = self._next_dataset_class_id(dataset)
+        target = {
+            "id": target_id,
+            "name": name,
+            "color": (sources[0].get("color") if sources else None) or _assign_color(len(retained)),
+        }
+        migrated = 0
+        if sources:
+            merged_from = {}
+            for entry in sources:
+                merged_from[entry["id"]] = {"id": entry["id"], "name": entry["name"]}
+                for previous in entry.get("merged_from", []):
+                    merged_from[previous["id"]] = previous
+            target["merged_from"] = list(merged_from.values())
+            for image in dataset.get("images", []):
+                labels = image.get("labels") or []
+                boxes = image.get("boxes") or []
+                changed_labels = source_set.intersection(labels)
+                changed_boxes = any(box["class_id"] in source_set for box in boxes)
+                if changed_labels:
+                    image["labels"] = sorted({target_id if label in source_set else label for label in labels})
+                if changed_boxes:
+                    for box in boxes:
+                        if box["class_id"] in source_set:
+                            box["class_id"] = target_id
+                migrated += bool(changed_labels or changed_boxes)
+
+        dataset["classes"] = [*retained, target]
+        dataset["next_class_id"] = target_id + 1
+        dataset["updated_at"] = _now()
+        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset", marker_required=False)
+        return {"class": target, "migrated_images": migrated}
+
+    @staticmethod
+    def class_migration_targets(classes: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+        return {entry["id"]: target for target in classes for entry in target.get("merged_from", [])}
+
+    @staticmethod
+    def classes_by_name(classes: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        by_name = {entry["name"].strip().casefold(): entry for entry in classes}
+        for target in classes:
+            for source in target.get("merged_from", []):
+                by_name.setdefault(source["name"].strip().casefold(), target)
+        return by_name
 
     def update_class_color(self, project_id: str, class_id: int, color: str) -> Dict[str, Any]:
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
@@ -595,11 +678,14 @@ class DatasetService:
             else:
                 class_id = next_id
                 next_id += 1
-            replacement.append({
+            replacement_class = {
                 "id": class_id,
                 "name": name,
                 "color": (existing or {}).get("color") or _assign_color(index),
-            })
+            }
+            if existing and existing.get("merged_from"):
+                replacement_class["merged_from"] = existing["merged_from"]
+            replacement.append(replacement_class)
 
         if replacement == current:
             return dataset
@@ -625,9 +711,10 @@ class DatasetService:
     def update_image_labels(self, project_id: str, image_id: str, labels: List[int]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
         images = dataset.get("images", [])
+        migrated = self.class_migration_targets(dataset.get("classes", []))
         for image in images:
             if image["id"] == image_id:
-                image["labels"] = sorted(set(labels))
+                image["labels"] = sorted({migrated[label]["id"] if label in migrated else label for label in labels})
                 dataset["updated_at"] = _now()
                 manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
                 return image
@@ -636,10 +723,12 @@ class DatasetService:
     def update_images_labels(self, project_id: str, image_ids: List[str], labels: List[int]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
         images = dataset.get("images", [])
+        migrated = self.class_migration_targets(dataset.get("classes", []))
+        resolved_labels = sorted({migrated[label]["id"] if label in migrated else label for label in labels})
         updated = 0
         for image in images:
             if image["id"] in image_ids:
-                image["labels"] = sorted(set(labels))
+                image["labels"] = resolved_labels
                 updated += 1
         if updated:
             dataset["updated_at"] = _now()
@@ -650,7 +739,9 @@ class DatasetService:
         dataset = self._load_or_create_dataset(project_id)
         images = dataset.get("images", [])
         images_by_id = {str(image.get("id") or ""): image for image in images}
-        valid_class_ids = {int(cls.get("id")) for cls in (dataset.get("classes") or []) if "id" in cls}
+        classes = dataset.get("classes") or []
+        valid_class_ids = {int(cls.get("id")) for cls in classes if "id" in cls}
+        migrated = self.class_migration_targets(classes)
 
         updated_ids: List[str] = []
         missing = 0
@@ -667,6 +758,8 @@ class DatasetService:
             except Exception:
                 invalid_class += 1
                 continue
+            if normalized_class_id in migrated:
+                normalized_class_id = migrated[normalized_class_id]["id"]
             if normalized_class_id not in valid_class_ids:
                 invalid_class += 1
                 continue
@@ -691,14 +784,16 @@ class DatasetService:
     def update_image_boxes(self, project_id: str, image_id: str, boxes: List[Dict[str, Any]]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
         images = dataset.get("images", [])
+        migrated = self.class_migration_targets(dataset.get("classes", []))
 
         def _clamp(value: float) -> float:
             return max(0.0, min(1.0, value))
 
         normalized_boxes = []
         for box in boxes:
+            class_id = int(box["class_id"])
             normalized_boxes.append({
-                "class_id": int(box["class_id"]),
+                "class_id": migrated[class_id]["id"] if class_id in migrated else class_id,
                 "x": _clamp(float(box["x"])),
                 "y": _clamp(float(box["y"])),
                 "w": _clamp(float(box["w"])),

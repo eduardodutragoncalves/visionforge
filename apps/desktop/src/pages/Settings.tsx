@@ -18,7 +18,9 @@ import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
 import { Select } from '../components/ui/Select';
+import { CatalogSettings } from '../components/settings/CatalogSettings';
 import { ENGINE_HTTP_URL } from '../lib/engine';
+import { useDatasetPreferences } from '../store/datasetPreferences';
 
 type ProviderId = 'openrouter' | 'openai' | 'groq' | 'google';
 type UseCaseId = 'preclassification' | 'chatbot' | 'image_validation';
@@ -112,6 +114,8 @@ const normalizeForActiveProvider = (rawSettings: LlmSettings, providers: Provide
 };
 
 export const Settings = () => {
+    const confirmImageDeletion = useDatasetPreferences((state) => state.confirmImageDeletion);
+    const setConfirmImageDeletion = useDatasetPreferences((state) => state.setConfirmImageDeletion);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -231,10 +235,23 @@ export const Settings = () => {
 
     return (
         <div className="animate-fade-in space-y-6">
+            <h1 className="text-3xl font-semibold">Settings</h1>
+            <Card className="space-y-3">
+                <h2 className="text-lg font-semibold">Labeling preferences</h2>
+                <label className="flex items-center gap-2 text-sm text-secondary">
+                    <input
+                        type="checkbox"
+                        className="accent-accent-primary"
+                        checked={confirmImageDeletion}
+                        onChange={(event) => setConfirmImageDeletion(event.target.checked)}
+                    />
+                    Confirm before deleting images
+                </label>
+            </Card>
+            <CatalogSettings />
             <header className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
                 <div>
-                    <div className="text-xs uppercase tracking-[0.6em] text-haze">Settings</div>
-                    <h2 className="text-3xl font-semibold">Multimodal LLM Configuration</h2>
+                    <h2 className="text-2xl font-semibold">Multimodal LLM Configuration</h2>
                     <p className="text-secondary text-sm mt-2">
                         Configure multimodal providers, models, and use cases for the app.
                     </p>

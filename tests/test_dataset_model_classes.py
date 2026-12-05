@@ -8,11 +8,13 @@ from unittest.mock import patch
 from fastapi import HTTPException
 
 from engine.api.datasets import (
+    CreateDatasetClassRequest,
     DetectionAutoLabelApplyRequest,
     DetectionAutoLabelRunRequest,
     DetectionReviewRequest,
     ReplaceWithModelClassesRequest,
     apply_autolabel_detection,
+    create_dataset_class,
     list_autolabel_detection_suggestions,
     run_autolabel_detection,
     save_detection_review,
@@ -54,6 +56,48 @@ class DatasetModelClassesTests(unittest.IsolatedAsyncioTestCase):
         return await use_detection_model_classes(self.project, ReplaceWithModelClassesRequest(
             engine=engine, model_size=model_size, expected_classes=current, class_names=class_names
         ))
+
+    async def test_create_class_merges_existing_classes_and_preserves_other_annotations(self):
+        current = [
+            {"id": 5, "name": "ball", "color": "#112233"},
+            {"id": 12, "name": "football"},
+            {"id": 28, "name": "player"},
+        ]
+        boxes = [
+            {"class_id": class_id, "x": x, "y": .3, "w": .2, "h": .1}
+            for class_id, x in [(5, .1), (12, .4), (28, .7)]
+        ]
+        before = self.seed(current, labels=[5, 12, 28], boxes=boxes)
+        before["images"][0].update(split="val", detection_done=True)
+        manifests.save_manifest(paths.get_dataset_manifest_path(self.project), before, "dataset")
+        request = CreateDatasetClassRequest(name="ball", source_ids=[5, 12], expected_classes=current)
+        result = await create_dataset_class(self.project, request)
+        target = result["class"]
+        self.assertGreater(target["id"], 28)
+        self.assertEqual(target["color"], "#112233")
+        self.assertEqual(result["migrated_images"], 1)
+        updated = dataset_service.get_dataset(self.project)
+        self.assertEqual(updated["classes"], [current[2], target])
+        self.assertEqual(updated["images"], [{**before["images"][0],
+            "labels": [28, target["id"]],
+            "boxes": [{**boxes[0], "class_id": target["id"]}, {**boxes[1], "class_id": target["id"]}, boxes[2]],
+        }])
+        self.assertEqual(dataset_service.classes_by_name(updated["classes"])["football"], target)
+        late = dataset_service.update_image_boxes(self.project, "test-image", boxes)
+        self.assertEqual(late["boxes"], updated["images"][0]["boxes"])
+        with self.assertRaises(HTTPException):
+            await create_dataset_class(self.project, request)
+
+    async def test_create_class_with_no_migration_preserves_existing_labels(self):
+        current = [{"id": 5, "name": "player"}]
+        before = self.seed(current, labels=[5], task="classification")
+        result = await create_dataset_class(self.project, CreateDatasetClassRequest(
+            name="Spectator", expected_classes=current
+        ))
+        updated = dataset_service.get_dataset(self.project)
+        self.assertEqual(result["migrated_images"], 0)
+        self.assertEqual(updated["classes"], [*current, result["class"]])
+        self.assertEqual(updated["images"], before["images"])
 
     async def test_use_only_selected_model_classes_and_keep_existing_annotations(self):
         current = [{"id": 5, "name": "player"}, {"id": 8, "name": "unused"}]

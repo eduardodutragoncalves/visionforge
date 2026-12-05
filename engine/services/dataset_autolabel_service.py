@@ -130,10 +130,7 @@ class DatasetAutoLabelService:
 
     @staticmethod
     def _classes_by_name(dataset: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-        return {
-            cls["name"].strip().casefold(): cls
-            for cls in dataset.get("classes", [])
-        }
+        return dataset_service.classes_by_name(dataset.get("classes", []))
 
     async def _broadcast_progress(
         self,
@@ -370,6 +367,7 @@ class DatasetAutoLabelService:
 
             dataset = dataset_service.get_dataset(project_id)
             images = dataset.get("images") or []
+            migrated = dataset_service.class_migration_targets(dataset.get("classes", []))
             image_by_id = {
                 str(image.get("id") or ""): image
                 for image in images
@@ -385,7 +383,10 @@ class DatasetAutoLabelService:
                     continue
                 if only_unlabeled and len(image.get("labels") or []) > 0:
                     continue
-                filtered[str(image_id)] = item
+                target = migrated.get(item.get("predicted_class_id"))
+                filtered[str(image_id)] = {
+                    **item, "predicted_class_id": target["id"], "predicted_class_name": target["name"],
+                } if target else item
             return filtered
 
     async def apply_classification_suggestions(

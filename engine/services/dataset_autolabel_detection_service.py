@@ -706,14 +706,10 @@ class DatasetAutoLabelDetectionService:
         flagged, so the UI can offer to create the class — they are never
         saved with an invalid class_id.
         """
-        by_name = {
-            _normalize_name(cls.get("name")): cls
-            for cls in dataset_classes
-            if _normalize_name(cls.get("name"))
-        }
+        by_name = dataset_service.classes_by_name(dataset_classes)
         mapped: List[Dict[str, Any]] = []
         for box in boxes:
-            dataset_class = by_name.get(_normalize_name(box.get("class_name")))
+            dataset_class = by_name.get(str(box.get("class_name") or "").strip().casefold())
             item = dict(box)
             if dataset_class is not None:
                 try:

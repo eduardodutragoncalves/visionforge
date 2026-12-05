@@ -17,7 +17,28 @@
                 "properties": {
                     "type": { "type": "string", "enum": ["directory", "file", "video"] },
                     "path": { "type": "string" },
-                    "added_at": { "type": "string" }
+                    "added_at": { "type": "string" },
+                    "labeled_dataset": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "task": { "type": "string", "enum": ["classification", "detection"] },
+                            "format": { "type": "string", "enum": ["yolo", "coco", "voc", "ndjson", "folders"] },
+                            "image_count": { "type": "integer", "minimum": 0 },
+                            "box_count": { "type": "integer", "minimum": 0 },
+                            "catalog": {
+                                "type": "object",
+                                "properties": {
+                                    "provider": { "type": "string", "enum": ["kaggle", "ultralytics", "roboflow"] },
+                                    "owner": { "type": "string" },
+                                    "slug": { "type": "string" },
+                                    "url": { "type": "string" }
+                                },
+                                "required": ["provider", "owner", "slug", "url"]
+                            }
+                        },
+                        "required": ["name", "format", "image_count", "box_count"]
+                    }
                 },
                 "required": ["type", "path"]
             },
@@ -30,7 +51,18 @@
                 "properties": {
                     "id": { "type": "integer" },
                     "name": { "type": "string" },
-                    "color": { "type": "string" }
+                    "color": { "type": "string" },
+                    "merged_from": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "integer" },
+                                "name": { "type": "string" }
+                            },
+                            "required": ["id", "name"]
+                        }
+                    }
                 },
                 "required": ["id", "name"]
             },

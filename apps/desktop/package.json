@@ -2,6 +2,17 @@
     "name": "visionforge-desktop",
     "version": "0.1.0",
     "main": "dist-electron/main.js",
+    "build": {
+        "appId": "com.visionforge.desktop",
+        "productName": "VisionForge",
+        "files": [
+            "dist/**",
+            "dist-electron/**"
+        ],
+        "mac": {
+            "icon": "build/icon.png"
+        }
+    },
     "scripts": {
         "dev": "vite",
         "build": "tsc && vite build && electron-builder",

@@ -20,14 +20,16 @@ class ImportDatasetRequest(BaseModel):
     path: str
 
 class DatasetCatalogSearchRequest(BaseModel):
-    provider: Literal["ultralytics", "kaggle"]
+    provider: Literal["ultralytics", "kaggle", "roboflow"]
     query: str = Field(min_length=1, max_length=200)
+    page: int = Field(default=1, ge=1)
     api_key: Optional[SecretStr] = None
 
 class DatasetCatalogDownloadRequest(BaseModel):
-    provider: Literal["ultralytics", "kaggle"]
+    provider: Literal["ultralytics", "kaggle", "roboflow"]
     owner: str
     slug: str
+    version: int | None = Field(default=None, ge=1)
     api_key: Optional[SecretStr] = None
 
 class LabeledDatasetImportRequest(BaseModel):
@@ -56,6 +58,11 @@ class UpdateClassColorRequest(BaseModel):
 class ExistingClassReference(BaseModel):
     id: int
     name: str
+
+class CreateDatasetClassRequest(BaseModel):
+    name: str
+    source_ids: list[int] = Field(default_factory=list)
+    expected_classes: list[ExistingClassReference]
 
 class ReplaceWithModelClassesRequest(BaseModel):
     engine: Literal["yolo", "football"]
@@ -276,6 +283,16 @@ async def update_dataset_class_color(project_id: str, class_id: int, request: Up
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+@router.post("/projects/{project_id}/dataset/classes")
+async def create_dataset_class(project_id: str, request: CreateDatasetClassRequest):
+    try:
+        return dataset_service.create_dataset_class(
+            project_id, request.name, request.source_ids,
+            [{"id": entry.id, "name": entry.name} for entry in request.expected_classes],
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 @router.post("/projects/{project_id}/dataset/classes/use-model")
 async def use_detection_model_classes(project_id: str, request: ReplaceWithModelClassesRequest):
     try:
@@ -371,8 +388,10 @@ async def ingest_videos(project_id: str, request: IngestVideosRequest):
 async def search_labeled_datasets(project_id: str, request: DatasetCatalogSearchRequest):
     try:
         secret = request.api_key.get_secret_value() if request.api_key else None
-        results = await asyncio.to_thread(dataset_labeled_import_service.search, request.provider, request.query, secret)
-        return {"datasets": results}
+        task = dataset_service.get_dataset(project_id)["task"]
+        return await asyncio.to_thread(
+            dataset_labeled_import_service.search, request.provider, request.query, secret, request.page, task,
+        )
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -380,8 +399,10 @@ async def search_labeled_datasets(project_id: str, request: DatasetCatalogSearch
 async def download_labeled_dataset(project_id: str, request: DatasetCatalogDownloadRequest):
     try:
         secret = request.api_key.get_secret_value() if request.api_key else None
+        task = dataset_service.get_dataset(project_id)["task"]
         return await asyncio.to_thread(
             dataset_labeled_import_service.download, project_id, request.provider, request.owner, request.slug, secret,
+            task, request.version,
         )
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -389,7 +410,8 @@ async def download_labeled_dataset(project_id: str, request: DatasetCatalogDownl
 @router.post("/projects/{project_id}/dataset/labeled-import/preview")
 async def preview_labeled_dataset(project_id: str, request: ImportDatasetRequest):
     try:
-        return await asyncio.to_thread(dataset_labeled_import_service.preview, request.path)
+        task = dataset_service.get_dataset(project_id)["task"]
+        return await asyncio.to_thread(dataset_labeled_import_service.preview, request.path, task)
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

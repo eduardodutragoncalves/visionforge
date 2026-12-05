@@ -1,4 +1,4 @@
-export {};
+import type { CatalogProvider, CatalogRequest, CatalogResponse, CatalogTokenStatus } from './datasetCatalog';
 
 declare global {
     interface Window {
@@ -10,6 +10,10 @@ declare global {
             openDirectory: () => Promise<string | null>;
             openFiles: () => Promise<string[]>;
             openLabeledDataset: () => Promise<string | null>;
+            openModelWeights: () => Promise<string | null>;
+            catalogTokenStatus: () => Promise<CatalogTokenStatus>;
+            saveCatalogToken: (provider: CatalogProvider, token: string | null) => Promise<CatalogTokenStatus>;
+            requestDatasetCatalog: (request: CatalogRequest) => Promise<CatalogResponse>;
             openVideos: () => Promise<string[]>;
             openPath: (targetPath: string) => Promise<{ ok: boolean; message?: string }>;
             revealPath: (targetPath: string) => Promise<{ ok: boolean; message?: string }>;
