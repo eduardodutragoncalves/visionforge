@@ -630,6 +630,62 @@ class DatasetService:
         self._save_dataset(project_id, dataset)
         return {"class": target, "migrated_images": migrated}
 
+    def rename_class(
+        self, project_id: str, class_id: int, name: str, expected_classes: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Give a class another name, updating every annotation that uses it.
+
+        Annotations reference classes by id, so a new name is a one-row change.
+        When the name already belongs to another class (e.g. `player1` -> `player`),
+        the two are merged instead: labels and boxes move to the existing class,
+        which records the source in `merged_from` so stale ids keep resolving.
+        """
+        name = " ".join(name.split())
+        if not name or len(name) > 120:
+            raise ValueError("Enter a class name with 1–120 characters.")
+        dataset = self._load_or_create_dataset(project_id)
+        classes = dataset.get("classes", [])
+        if [{"id": entry["id"], "name": entry["name"]} for entry in classes] != expected_classes:
+            raise ValueError("The classes changed while you were editing. Reload and try again.")
+        source = next((entry for entry in classes if entry["id"] == class_id), None)
+        if source is None:
+            raise ValueError("This class no longer exists in the project.")
+
+        def uses(image: Dict[str, Any]) -> bool:
+            return class_id in (image.get("labels") or []) or any(
+                box["class_id"] == class_id for box in image.get("boxes") or []
+            )
+
+        affected = [image for image in dataset.get("images", []) if uses(image)]
+        target = next(
+            (entry for entry in classes if entry["id"] != class_id and entry["name"].strip().casefold() == name.casefold()),
+            None,
+        )
+        if target is None:
+            if source["name"] == name:
+                return {"class": source, "merged": False, "updated_images": 0}
+            source["name"] = name
+            self._save_dataset(project_id, dataset)
+            return {"class": source, "merged": False, "updated_images": len(affected)}
+
+        target_id = target["id"]
+        for image in affected:
+            if class_id in (image.get("labels") or []):
+                image["labels"] = sorted({target_id if label == class_id else label for label in image["labels"]})
+            for box in image.get("boxes") or []:
+                if box["class_id"] == class_id:
+                    box["class_id"] = target_id
+        merged_from = {previous["id"]: previous for previous in target.get("merged_from", [])}
+        merged_from[class_id] = {"id": class_id, "name": source["name"]}
+        for previous in source.get("merged_from", []):
+            merged_from[previous["id"]] = previous
+        target["merged_from"] = list(merged_from.values())
+        dataset["classes"] = [entry for entry in classes if entry["id"] != class_id]
+        # The retired id must never be handed to a new class.
+        dataset["next_class_id"] = max(self._next_dataset_class_id(dataset), class_id + 1)
+        self._save_dataset(project_id, dataset)
+        return {"class": target, "merged": True, "updated_images": len(affected)}
+
     @staticmethod
     def class_migration_targets(classes: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
         return {entry["id"]: target for target in classes for entry in target.get("merged_from", [])}

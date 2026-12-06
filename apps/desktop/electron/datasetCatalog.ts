@@ -67,7 +67,7 @@ export async function requestDatasetCatalog(port: string, request: CatalogReques
     const input = request.resource === 'models'
         ? (operation === 'search' ? { query: request.query, cursor: request.cursor } : { reference: request.reference })
         : (operation === 'search'
-            ? { query: request.query, page: request.page }
+            ? { query: request.query, classes: request.classes, page: request.page }
             : { owner: request.owner, slug: request.slug, version: request.version });
     const url = `http://127.0.0.1:${port}/projects/${projectId}/${resource}/${operation}`;
     const response = await fetch(url, {

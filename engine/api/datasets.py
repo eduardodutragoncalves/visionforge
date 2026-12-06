@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, SecretStr
 from typing import Annotated, List, Optional, Literal
 
 from engine.services.dataset_service import dataset_service
+from engine.services.dataset_compatibility import check_compatibility
 from engine.services.dataset_autolabel_service import dataset_autolabel_service
 from engine.services.dataset_autolabel_detection_service import dataset_autolabel_detection_service
 from engine.services.dataset_labeled_import_service import dataset_labeled_import_service
@@ -22,7 +23,10 @@ class ImportDatasetRequest(BaseModel):
 
 class DatasetCatalogSearchRequest(BaseModel):
     provider: Literal["ultralytics", "kaggle", "roboflow"]
-    query: str = Field(min_length=1, max_length=200)
+    # Theme (e.g. "football"); may be empty when `classes` is given.
+    query: str = Field(default="", max_length=200)
+    # Wanted class names; results are ranked by how many of them a dataset has.
+    classes: List[Annotated[str, Field(max_length=80)]] = Field(default_factory=list, max_length=20)
     page: int = Field(default=1, ge=1)
     api_key: Optional[SecretStr] = None
 
@@ -63,6 +67,10 @@ class ExistingClassReference(BaseModel):
 class CreateDatasetClassRequest(BaseModel):
     name: str
     source_ids: list[int] = Field(default_factory=list)
+    expected_classes: list[ExistingClassReference]
+
+class RenameDatasetClassRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
     expected_classes: list[ExistingClassReference]
 
 class ReplaceWithModelClassesRequest(BaseModel):
@@ -298,6 +306,27 @@ async def create_dataset_class(project_id: str, request: CreateDatasetClassReque
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+@router.post("/projects/{project_id}/dataset/classes/{class_id}/rename")
+async def rename_dataset_class(project_id: str, class_id: int, request: RenameDatasetClassRequest):
+    """Rename a class; if the name is taken, merge into that class. Annotations follow."""
+    try:
+        return await asyncio.to_thread(
+            dataset_service.rename_class, project_id, class_id, request.name,
+            [{"id": entry.id, "name": entry.name} for entry in request.expected_classes],
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+@router.get("/projects/{project_id}/dataset/compatibility")
+async def get_dataset_training_compatibility(project_id: str):
+    """Whether the dataset can be trained with the models offered today, and why not."""
+    try:
+        return await asyncio.to_thread(
+            lambda: check_compatibility(dataset_service.get_dataset(project_id))
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 @router.post("/projects/{project_id}/dataset/classes/use-model")
 async def use_detection_model_classes(project_id: str, request: ReplaceWithModelClassesRequest):
     try:
@@ -396,6 +425,7 @@ async def search_labeled_datasets(project_id: str, request: DatasetCatalogSearch
         task = dataset_service.get_dataset(project_id)["task"]
         return await asyncio.to_thread(
             dataset_labeled_import_service.search, request.provider, request.query, secret, request.page, task,
+            request.classes,
         )
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

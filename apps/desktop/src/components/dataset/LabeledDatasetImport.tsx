@@ -8,6 +8,7 @@ import { ClassMappingDialog, type ClassMapping, type ImportClass } from './Class
 import { Card } from '../ui/Card';
 import { Input } from '../ui/Input';
 import { Select } from '../ui/Select';
+import { TrainingCompatibility } from './TrainingCompatibility';
 import { ENGINE_HTTP_URL } from '../../lib/engine';
 import {
     DATASET_CATALOGS, type CatalogProvider, type CatalogRequest, type DatasetSource, type LabeledDatasetFormat, type VisionTask,
@@ -27,6 +28,12 @@ type CatalogDataset = {
     format_hint: FormatHint;
     version?: number | null;
     duplicate_key?: string | null;
+    /** Class names, when the catalog exposes them before download. */
+    classes?: string[] | null;
+    /** False when `classes` may be only part of the list. */
+    classes_complete?: boolean;
+    /** The wanted classes this dataset has (only when classes were searched for). */
+    matched_classes?: string[];
 };
 type ImportPreview = {
     path: string;
@@ -38,7 +45,7 @@ type ImportPreview = {
     classes: ImportClass[];
 };
 type CatalogPage = { datasets: CatalogDataset[]; next_page: number | null };
-type CatalogSearch = { query: string; results: CatalogDataset[]; nextPage: number | null };
+type CatalogSearch = { query: string; classes: string[]; results: CatalogDataset[]; nextPage: number | null };
 type CatalogDownload = { provider: CatalogProvider; dataset: CatalogDataset } & (
     { status: 'downloading' } | { status: 'ready'; preview: ImportPreview } | { status: 'failed'; message: string }
 );
@@ -72,6 +79,20 @@ const FORMAT_HINTS: Record<FormatHint, string> = {
     tabular: 'Tabular data · no images or detection annotations',
     unknown: 'Format unverified · inspect the download to confirm',
 };
+
+const MAX_WANTED_CLASSES = 20;
+const VISIBLE_CLASSES = 12;
+
+/** "player, ball; referee" → ["player", "ball", "referee"] (case-insensitively unique). */
+function parseClasses(value: string): string[] {
+    const seen = new Set<string>();
+    return value.split(/[,;\n]/).map((name) => name.trim().replace(/\s+/g, ' ')).filter((name) => {
+        const key = name.toLowerCase();
+        if (!name || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    }).slice(0, MAX_WANTED_CLASSES);
+}
 
 const catalogKey = (provider: CatalogProvider, owner: string, slug: string) =>
     `${provider}:${owner}/${slug}`.toLowerCase();
@@ -112,6 +133,8 @@ export const LabeledDatasetImport = ({
 }) => {
     const [provider, setProvider] = useState<CatalogProvider>('ultralytics');
     const [query, setQuery] = useState('');
+    const [classQuery, setClassQuery] = useState('');
+    const [revision, setRevision] = useState(0);
     const [search, setSearch] = useState<CatalogSearch | null>(null);
     const [pendingPage, setPendingPage] = useState<number | null>(null);
     const [searchError, setSearchError] = useState('');
@@ -164,25 +187,35 @@ export const LabeledDatasetImport = ({
                 groups.set(group, dataset);
             }
         }
-        return [...groups.values()];
+        const unique = [...groups.values()];
+        if (!search?.classes.length) return unique;
+        // Each page arrives ranked; re-rank the accumulated list so a later page's
+        // better match still surfaces first. Array.sort is stable, so ties keep order.
+        const rank = (dataset: CatalogDataset) => [dataset.matched_classes?.length ?? 0, dataset.classes ? 0 : 1];
+        return unique.sort((a, b) => {
+            const [matchedA, unknownA] = rank(a);
+            const [matchedB, unknownB] = rank(b);
+            return matchedB - matchedA || unknownB - unknownA;
+        });
     }, [downloads, imported, search, provider]);
 
     const visibleKeys = new Set(rows.map((dataset) => catalogKey(provider, dataset.owner, dataset.slug)));
     const otherDownloads = Object.entries(downloads).filter(([key]) => !visibleKeys.has(key));
 
-    const fetchPage = useCallback(async (term: string, page: number) => {
-        const target = JSON.stringify([provider, term, page]);
+    const fetchPage = useCallback(async (term: string, classes: string[], page: number) => {
+        const target = JSON.stringify([provider, term, classes, page]);
         if (pendingSearch.current === target) return;
         const requestId = ++searchRequest.current;
         pendingSearch.current = target;
         setPendingPage(page);
         setSearchError('');
-        if (page === 1) setSearch({ query: term, results: [], nextPage: null });
+        if (page === 1) setSearch({ query: term, classes, results: [], nextPage: null });
         try {
-            const result = await catalogRequest<CatalogPage>({ projectId, operation: 'search', provider, query: term, page });
+            const result = await catalogRequest<CatalogPage>({ projectId, operation: 'search', provider, query: term, classes, page });
             if (requestId !== searchRequest.current) return;
             setSearch((current) => ({
                 query: term,
+                classes,
                 results: [...(page > 1 ? current?.results ?? [] : []), ...result.datasets],
                 nextPage: result.next_page ?? null,
             }));
@@ -205,7 +238,7 @@ export const LabeledDatasetImport = ({
         const observer = new IntersectionObserver(([entry]) => {
             if (!entry?.isIntersecting) return;
             observer.disconnect();
-            void fetchPage(search.query, page);
+            void fetchPage(search.query, search.classes, page);
         }, { root: resultArea.current, rootMargin: '0px 0px 80px 0px' });
         observer.observe(loadMarker.current);
         return () => observer.disconnect();
@@ -213,7 +246,8 @@ export const LabeledDatasetImport = ({
 
     const submitSearch = (event: FormEvent) => {
         event.preventDefault();
-        if (query.trim() && pendingPage !== 1) void fetchPage(query.trim(), 1);
+        const classes = parseClasses(classQuery);
+        if ((query.trim() || classes.length) && pendingPage !== 1) void fetchPage(query.trim(), classes, 1);
     };
 
     const openPreview = (inspected: ImportPreview, downloadKey?: string) => {
@@ -277,11 +311,64 @@ export const LabeledDatasetImport = ({
                 `${annotations.toLocaleString()} ${unit}.`
             );
             await onImported();
+            setRevision((current) => current + 1);
         } catch (error) {
             setError(error instanceof Error ? error.message : 'Could not import this dataset.');
         } finally {
             setOperation(null);
         }
+    };
+
+    const renderClasses = (dataset: CatalogDataset) => {
+        const wanted = search?.classes ?? [];
+        const matched = new Set((dataset.matched_classes ?? []).map((name) => name.toLowerCase()));
+        if (!dataset.classes?.length) {
+            return (
+                <p className="mt-1 text-xs text-secondary">
+                    {wanted.length > 0 && <span className="text-accent-warning">Match unknown · </span>}
+                    Classes not listed by the catalog · download and inspect to see them
+                </p>
+            );
+        }
+        // Show the wanted classes this dataset has first, so a long list never hides a match.
+        const simplify = (name: string) => name.toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+        const wantedKeys = wanted.filter((name) => matched.has(name.toLowerCase())).map(simplify);
+        const isMatch = (name: string) => wantedKeys.some((key) => {
+            const candidate = simplify(name);
+            return candidate === key || candidate === `${key}s` || `${candidate}s` === key
+                || candidate.replace(/ies$/, 'y') === key.replace(/ies$/, 'y');
+        });
+        const ordered = wanted.length
+            ? [...dataset.classes.filter(isMatch), ...dataset.classes.filter((name) => !isMatch(name))]
+            : dataset.classes;
+        const hidden = ordered.length - VISIBLE_CLASSES;
+        return (
+            <div className="mt-1.5">
+                {wanted.length > 0 && (
+                    <p className={clsx('text-xs', matched.size === wanted.length ? 'text-accent-success' : matched.size ? 'text-accent-warning' : 'text-secondary')}>
+                        Has {matched.size} of {wanted.length} wanted {wanted.length === 1 ? 'class' : 'classes'}
+                        {matched.size < wanted.length && ` · missing ${wanted.filter((name) => !matched.has(name.toLowerCase())).join(', ')}`}
+                    </p>
+                )}
+                <ul aria-label={`Classes in ${dataset.name}`} className="mt-1 flex flex-wrap gap-1">
+                    {ordered.slice(0, VISIBLE_CLASSES).map((name) => (
+                        <li
+                            key={name}
+                            className={clsx(
+                                'rounded-md border px-1.5 py-0.5 text-xs',
+                                wanted.length && isMatch(name)
+                                    ? 'border-accent-success/60 bg-accent-success/10 text-accent-success'
+                                    : 'border-graphite-700/70 text-secondary',
+                            )}
+                        >
+                            {name}
+                        </li>
+                    ))}
+                    {hidden > 0 && <li className="px-1 py-0.5 text-xs text-secondary" title={ordered.slice(VISIBLE_CLASSES).join(', ')}>+{hidden} more</li>}
+                    {dataset.classes_complete === false && <li className="px-1 py-0.5 text-xs text-secondary">· partial list</li>}
+                </ul>
+            </div>
+        );
     };
 
     const renderResult = (dataset: CatalogDataset, sourceProvider: CatalogProvider) => {
@@ -303,6 +390,7 @@ export const LabeledDatasetImport = ({
                     </p>
                     {dataset.description && <p className="mt-1 text-xs text-secondary">{dataset.description}</p>}
                     <p className="mt-1 text-xs text-secondary">{FORMAT_HINTS[dataset.format_hint] ?? FORMAT_HINTS.unknown}</p>
+                    {renderClasses(dataset)}
                     {imported.has(key) && (
                         <p className="mt-1 flex items-center gap-1 text-xs text-accent-success">
                             <Check size={13} aria-hidden="true" /> Imported in this project
@@ -357,7 +445,7 @@ export const LabeledDatasetImport = ({
                 </Button>
             </div>
 
-            <form className="grid items-end gap-2 sm:grid-cols-[10rem_minmax(0,1fr)_auto]" onSubmit={submitSearch}>
+            <form className="grid items-end gap-2 sm:grid-cols-[10rem_minmax(0,1fr)_minmax(0,1fr)_auto]" onSubmit={submitSearch}>
                 <Select
                     label="Catalog"
                     aria-label="Dataset catalog"
@@ -380,7 +468,16 @@ export const LabeledDatasetImport = ({
                     value={query}
                     onChange={(event) => setQuery(event.target.value)}
                 />
-                <Button type="submit" variant="secondary" disabled={!query.trim() || pendingPage === 1}>
+                <Input
+                    label="Classes (optional)"
+                    aria-label="Wanted classes, separated by commas"
+                    placeholder="player, ball, referee…"
+                    title="Datasets that have more of these classes are listed first."
+                    maxLength={400}
+                    value={classQuery}
+                    onChange={(event) => setClassQuery(event.target.value)}
+                />
+                <Button type="submit" variant="secondary" disabled={(!query.trim() && !parseClasses(classQuery).length) || pendingPage === 1}>
                     {pendingPage === 1 ? 'Searching…' : 'Search datasets'}
                 </Button>
             </form>
@@ -421,6 +518,9 @@ export const LabeledDatasetImport = ({
                     </ul>
                 )}
             </section>
+            {(history.length > 0 || revision > 0) && (
+                <TrainingCompatibility projectId={projectId} revision={revision} onChanged={onImported} />
+            )}
             {otherDownloads.length > 0 && (
                 <section aria-label="Other dataset downloads" className="rounded-xl border border-graphite-700/70 px-3">
                     <h4 className="pt-2 text-sm font-semibold">Downloads</h4>
@@ -430,7 +530,7 @@ export const LabeledDatasetImport = ({
                 </section>
             )}
             {search && rows.length === 0 && !search.nextPage && !pendingPage && !searchError && (
-                <p className="text-sm text-secondary">No datasets found for this topic.</p>
+                <p className="text-sm text-secondary">No datasets found for this search.</p>
             )}
             {search && (rows.length > 0 || search.nextPage) && (
                 <div ref={resultArea} className="max-h-[min(55vh,36rem)] overflow-y-auto pr-2" tabIndex={0} aria-label="Dataset search results">
@@ -440,7 +540,7 @@ export const LabeledDatasetImport = ({
                     {search.nextPage && (
                         <div ref={loadMarker} className="flex justify-center py-3">
                             <Button size="sm" variant="secondary" disabled={pendingPage !== null} onClick={() => {
-                                if (search.nextPage) void fetchPage(search.query, search.nextPage);
+                                if (search.nextPage) void fetchPage(search.query, search.classes, search.nextPage);
                             }}>
                                 {pendingPage ? 'Loading more…' : searchError ? 'Retry loading results' : 'Load more results'}
                             </Button>

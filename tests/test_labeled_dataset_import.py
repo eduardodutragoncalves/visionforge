@@ -228,7 +228,7 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
             rows = [{"ref": f"owner/item-{i}"} for i in range(20)] if page == 1 else [{"ref": "owner/item-20"}]
             return io.BytesIO(json.dumps(rows).encode())
 
-        with patch.object(import_module.opener, "open", side_effect=list_datasets), patch.object(importer, "_kaggle_format", return_value="yolo"):
+        with patch.object(import_module.opener, "open", side_effect=list_datasets), patch.object(importer, "_kaggle_inspect", return_value={"format_hint": "yolo", "classes": None, "classes_complete": False}):
             pages = [importer.search("kaggle", "football yolo", None, page) for page in range(1, 4)]
         self.assertEqual([row["slug"] for page in pages for row in page["datasets"]], [f"item-{i}" for i in range(21)])
         self.assertEqual([page["next_page"] for page in pages], [2, 3, None])

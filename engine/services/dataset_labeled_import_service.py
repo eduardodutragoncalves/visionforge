@@ -12,7 +12,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from itertools import zip_longest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -22,11 +22,15 @@ from zipfile import ZipFile
 
 from engine.io import paths
 from engine.services import roboflow_catalog
+from engine.services.catalog_classes import (
+    MAX_CLASS_FILE_BYTES, MAX_COCO_CLASS_FILE_BYTES, class_names, classes_from_coco_file, classes_from_yolo_file,
+    folder_classes, rank_by_classes, wanted_classes, yolo_config_candidates,
+)
 from engine.services.catalog_http import (
     NETWORK_TIMEOUT, PROVIDER_NAMES, _open_download, _provider_error, _provider_headers, _read_json_response, opener,
 )
 from engine.services.dataset_detection_formats import (
-    MAX_METADATA_BYTES, LabeledImage, catalog_format, parse_dataset, read_limited,
+    MAX_METADATA_BYTES, LabeledImage, _coco_filename, catalog_format, parse_dataset, read_limited,
 )
 from engine.services.catalog_tasks import ULTRALYTICS_TASKS, declared_task, kaggle_vision_task
 from engine.services.dataset_service import dataset_service
@@ -71,7 +75,25 @@ def _duplicate_key(item: dict[str, Any], name: str, description: str) -> str | N
 
 
 class DatasetLabeledImportService:
-    def search(self, provider: str, query: str, api_key: str | None, page: int = 1, task: str = "detection") -> dict[str, Any]:
+    def search(
+        self, provider: str, query: str, api_key: str | None, page: int = 1, task: str = "detection",
+        classes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Search a catalog by theme and/or wanted classes.
+
+        Results carry each dataset's class names when the provider exposes them.
+        With `classes`, results are ranked by how many of them a dataset has.
+        """
+        wanted = wanted_classes(classes)
+        if not query.strip():
+            if not wanted:
+                raise ValueError("Enter a theme or at least one class to search for.")
+            query = " ".join(wanted)
+        result = self._search(provider, query, api_key, page, task)
+        result["datasets"] = rank_by_classes(result["datasets"], wanted)
+        return result
+
+    def _search(self, provider: str, query: str, api_key: str | None, page: int, task: str) -> dict[str, Any]:
         query = re.sub(r"\b(futball|futebol|futbol)\b", "football", query.strip(), flags=re.I)
         if provider == "roboflow":
             results, more = roboflow_catalog.universe_search(query, task, page, "dataset", api_key)
@@ -85,6 +107,8 @@ class DatasetLabeledImportService:
                     "name": name, "description": description[:220], "image_count": item.get("images"),
                     "license": item.get("license"), "format_hint": "folders" if task == "classification" else "yolo",
                     "duplicate_key": _duplicate_key(item, name, description),
+                    "classes": item.get("classes"),
+                    "classes_complete": item.get("classes") is not None,
                 })
             return {"datasets": datasets, "next_page": page + 1 if more else None}
         headers = _provider_headers(provider, api_key)
@@ -131,17 +155,23 @@ class DatasetLabeledImportService:
                     if result is not None:
                         unique.setdefault((result["owner"].casefold(), result["slug"].casefold()), result)
             results = [item for item in unique.values() if item["declared_task"] in {None, task}]
-            hints = workers.map(lambda result: self._kaggle_format(result["owner"], result["slug"], headers), results)
+            inspected = workers.map(lambda result: self._kaggle_inspect(result["owner"], result["slug"], headers), results)
             compatible = {"folders"} if task == "classification" else {"yolo", "coco", "voc"}
-            results = [{**item, "format_hint": hint} for item, hint in zip(results, hints, strict=True)
-                       if hint in compatible or (hint == "unknown" and item["declared_task"] == task)]
+            results = [{**item, **details} for item, details in zip(results, inspected, strict=True)
+                       if details["format_hint"] in compatible
+                       or (details["format_hint"] == "unknown" and item["declared_task"] == task)]
         return {
             "datasets": sorted(results, key=lambda result: result["format_hint"] == "unknown"),
             "next_page": page + 1 if more else None,
         }
 
     @staticmethod
-    def _kaggle_format(owner: str, slug: str, headers: dict[str, str]) -> str:
+    def _kaggle_listing(owner: str, slug: str, headers: dict[str, str]) -> tuple[list[str], str, bool] | None:
+        """(file names, format hint, listing complete) for a Kaggle dataset, or None.
+
+        Reads at most two listing pages; the hint only rules out formats when the
+        listing was complete (see `catalog_format`).
+        """
         names = []
         token = ""
         url = f"{KAGGLE_API}/datasets/list/{owner}/{slug}"
@@ -153,20 +183,76 @@ class DatasetLabeledImportService:
                 with opener.open(Request(f"{url}?{urlencode(params)}", headers=headers), timeout=KAGGLE_FORMAT_TIMEOUT) as response:
                     payload = _read_json_response(response)
             except (OSError, ValueError):
-                return "unknown"
+                return None
             if not isinstance(payload, dict) or payload.get("errorMessage"):
-                return "unknown"
+                return None
             files = payload.get("datasetFiles")
             if not isinstance(files, list) or not all(
                 isinstance(file, dict) and isinstance(file.get("name"), str) and file["name"] for file in files
             ):
-                return "unknown"
+                return None
             names.extend(file["name"] for file in files)
             token = payload.get("nextPageToken")
             hint = catalog_format(names, complete=not token)
             if hint != "unknown" or not token:
-                return hint
-        return "unknown"
+                return names, hint, not token
+        return names, "unknown", False
+
+    @classmethod
+    def _kaggle_format(cls, owner: str, slug: str, headers: dict[str, str]) -> str:
+        listing = cls._kaggle_listing(owner, slug, headers)
+        return listing[1] if listing else "unknown"
+
+    @staticmethod
+    def _kaggle_file(owner: str, slug: str, name: str, headers: dict[str, str], limit: int) -> bytes | None:
+        """One small file out of a Kaggle dataset, without downloading the archive."""
+        url = f"{KAGGLE_API}/datasets/download/{owner}/{slug}?{urlencode({'fileName': name})}"
+        try:
+            try:
+                response = opener.open(Request(url, headers=headers), timeout=KAGGLE_FORMAT_TIMEOUT)
+            except HTTPError as exc:
+                location = exc.headers.get("Location")
+                exc.close()
+                if exc.code not in (301, 302, 303, 307, 308) or not location:
+                    return None
+                response = _open_download(urljoin(url, location))
+            with response:
+                return read_limited(response, limit)
+        except (OSError, ValueError):
+            return None
+
+    @classmethod
+    def _kaggle_inspect(cls, owner: str, slug: str, headers: dict[str, str]) -> dict[str, Any]:
+        """Format hint and class names of a Kaggle dataset, from its file listing.
+
+        YOLO: the first data.yaml / classes.txt. COCO: the categories of a small
+        annotation file. Folders: the class folder names (complete only when the
+        whole listing was read). VOC keeps its classes inside per-image XML, so they
+        stay unknown until the dataset is downloaded.
+        """
+        listing = cls._kaggle_listing(owner, slug, headers)
+        if listing is None:
+            return {"format_hint": "unknown", "classes": None, "classes_complete": False}
+        names, hint, complete = listing
+        classes = None
+        classes_complete = False
+        if hint == "yolo":
+            for name in yolo_config_candidates(names)[:2]:
+                content = cls._kaggle_file(owner, slug, name, headers, MAX_CLASS_FILE_BYTES)
+                if content and (classes := classes_from_yolo_file(name, content)):
+                    classes_complete = True
+                    break
+        elif hint == "coco":
+            # One small annotation file per result keeps the search responsive; any
+            # split's file lists every category.
+            name = next((n for n in names if _coco_filename(PurePosixPath(n.lower()))), None)
+            content = name and cls._kaggle_file(owner, slug, name, headers, MAX_COCO_CLASS_FILE_BYTES)
+            if content and (classes := classes_from_coco_file(content)):
+                classes_complete = True
+        elif hint == "folders":
+            classes = folder_classes(names)
+            classes_complete = classes is not None and complete
+        return {"format_hint": hint, "classes": classes, "classes_complete": classes_complete}
 
     def _catalog_results(
         self, provider: str, query: str, headers: dict[str, str], page: int, task: str
@@ -207,6 +293,10 @@ class DatasetLabeledImportService:
                 "name": name, "description": description[:220],
                 "image_count": item.get("imageCount"),
                 "class_count": item.get("classCount"),
+                # Ultralytics lists names in search results; Kaggle's are filled in by
+                # `_kaggle_inspect` from the dataset's files.
+                "classes": class_names(item.get("classNames")) if provider == "ultralytics" else None,
+                "classes_complete": provider == "ultralytics" and class_names(item.get("classNames")) is not None,
                 "license": item.get("licenseName") or item.get("license"),
                 "size_bytes": item.get("totalBytes"),
                 "duplicate_key": _duplicate_key(item, name, description),

@@ -36,7 +36,7 @@ export type ModelReference = {
 };
 
 export type CatalogRequest = { projectId: string; provider: CatalogProvider } & (
-    { resource?: 'datasets'; operation: 'search'; query: string; page?: number } |
+    { resource?: 'datasets'; operation: 'search'; query: string; classes?: string[]; page?: number } |
     { resource?: 'datasets'; operation: 'download'; owner: string; slug: string; version?: number } |
     { resource: 'models'; operation: 'search'; query: string; cursor?: string } |
     { resource: 'models'; operation: 'download'; reference: ModelReference }
