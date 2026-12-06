@@ -1,0 +1,45 @@
+name: Installer smoke checks
+on:
+  push:
+    branches: [main, fix/isolated-installers]
+    paths: ['install-*', 'scripts/*install*', 'scripts/bootstrap_visionforge.py', '.github/workflows/installers.yml']
+  pull_request:
+    paths: ['install-*', 'scripts/*install*', 'scripts/bootstrap_visionforge.py', '.github/workflows/installers.yml']
+permissions:
+  contents: read
+jobs:
+  entrypoints:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: 'VisionForge installer test'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Unit tests
+        working-directory: 'VisionForge installer test'
+        run: python -m unittest discover -s scripts -p test_installers.py -v
+      - name: Linux launcher
+        if: runner.os == 'Linux'
+        working-directory: 'VisionForge installer test'
+        run: bash ./install-linux.sh --check
+      - name: macOS launcher
+        if: runner.os == 'macOS'
+        working-directory: 'VisionForge installer test'
+        run: bash ./install-macos.sh --check
+      - name: Windows batch launcher
+        if: runner.os == 'Windows'
+        working-directory: 'VisionForge installer test'
+        shell: cmd
+        run: call install-windows.bat --check
+      - name: Windows PowerShell launcher
+        if: runner.os == 'Windows'
+        working-directory: 'VisionForge installer test'
+        shell: pwsh
+        run: ./install-windows.ps1 --check

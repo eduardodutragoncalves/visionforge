@@ -26,7 +26,7 @@ export const Sidebar = () => {
             <div className="logo-container">
                 <div className="logo-icon">
                     <img
-                        src="/branding/ai-brain-icon.png"
+                        src={`${import.meta.env.BASE_URL}branding/ai-brain-icon.png`}
                         alt="VisionForge"
                         className="logo-image"
                         onError={(event) => {

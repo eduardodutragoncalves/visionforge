@@ -8,8 +8,15 @@ from engine.core.events import manager
 from engine.io import manifests, paths
 from engine.services.dataset_service import dataset_service
 from engine.services.inference_service import inference_service
+from engine.services.preclassify_service import preclassify_service
 
 logger = logging.getLogger("VisionForge.DatasetAutoLabel")
+
+BUILTIN_CLASSIFIERS = {
+    "builtin:yolov8n-cls.pt": ("yolov8n-cls.pt", "YOLOv8 Nano (ImageNet)"),
+    "builtin:yolov8s-cls.pt": ("yolov8s-cls.pt", "YOLOv8 Small (ImageNet)"),
+    "builtin:yolov8m-cls.pt": ("yolov8m-cls.pt", "YOLOv8 Medium (ImageNet)"),
+}
 
 
 def _now() -> str:
@@ -93,10 +100,9 @@ class DatasetAutoLabelService:
 
     def list_classification_models(self, project_id: str) -> List[Dict[str, Any]]:
         variants_root = paths.get_variants_dir(project_id)
-        if not variants_root.exists():
-            return []
         models: List[Dict[str, Any]] = []
-        for variant_dir in variants_root.iterdir():
+        variant_dirs = variants_root.iterdir() if variants_root.exists() else ()
+        for variant_dir in variant_dirs:
             if not variant_dir.is_dir():
                 continue
             model_path = variant_dir / "model.pt"
@@ -119,7 +125,15 @@ class DatasetAutoLabelService:
                 "created_at": variant.get("created_at"),
             })
         models.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+        models.extend(
+            {"id": key, "name": name, "base_model": file, "builtin": True}
+            for key, (file, name) in BUILTIN_CLASSIFIERS.items()
+        )
         return models
+
+    @staticmethod
+    def _classes_by_name(dataset: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        return dataset_service.classes_by_name(dataset.get("classes", []))
 
     async def _broadcast_progress(
         self,
@@ -156,14 +170,22 @@ class DatasetAutoLabelService:
         if str(dataset.get("task") or "classification") != "classification":
             raise ValueError("Auto-classification is available only for classification datasets")
 
-        variant_manifest = self._load_variant_manifest(project_id, variant_id)
-        if not self._is_classification_variant(variant_manifest):
-            raise ValueError("Selected model is not a classification variant")
-
-        variant_dir = paths.get_variant_dir(project_id, variant_id)
-        model_path = variant_dir / "model.pt"
-        if not model_path.exists():
-            raise ValueError("Model weights not found for selected variant")
+        builtin = BUILTIN_CLASSIFIERS.get(variant_id)
+        builtin_path = None
+        run_id = None
+        if builtin:
+            classes_by_name = self._classes_by_name(dataset)
+            if not classes_by_name:
+                raise ValueError("Add dataset classes before running the standard YOLO classifier")
+            builtin_path = str(paths.get_autolabel_models_dir() / builtin[0])
+        else:
+            variant_manifest = self._load_variant_manifest(project_id, variant_id)
+            if not self._is_classification_variant(variant_manifest):
+                raise ValueError("Selected model is not a classification variant")
+            variant_dir = paths.get_variant_dir(project_id, variant_id)
+            if not (variant_dir / "model.pt").exists():
+                raise ValueError("Model weights not found for selected variant")
+            run_id = variant_manifest.get("run_id")
 
         images = dataset.get("images") or []
         by_id = {
@@ -196,6 +218,9 @@ class DatasetAutoLabelService:
         )
 
         async with self._manifest_lock:
+            if builtin_path and targets:
+                paths.ensure_dirs(Path(builtin_path).parent)
+                await asyncio.to_thread(preclassify_service.load_model, builtin_path)
             manifest = await self._load_manifest(project_id)
             by_variant = (((manifest.get("classification") or {}).get("by_variant")) or {})
             if not isinstance(by_variant, dict):
@@ -217,23 +242,50 @@ class DatasetAutoLabelService:
                     continue
 
                 try:
-                    image_bytes = await asyncio.to_thread(image_path.read_bytes)
-                    infer_result = await asyncio.to_thread(
-                        inference_service.run_inference,
-                        variant_dir,
-                        image_bytes,
-                        0.0,
-                        0.45,
-                        False,
-                    )
-                    if str(infer_result.get("task") or "") != "classify":
-                        raise ValueError("Selected variant did not return classification predictions")
-                    predictions = infer_result.get("predictions") or []
+                    if builtin_path:
+                        result = await asyncio.to_thread(
+                            preclassify_service.preclassify_images,
+                            [(image_id, str(image_path))],
+                            builtin_path,
+                            1,
+                        )
+                        result = result[image_id]
+                        if result.get("error"):
+                            raise ValueError(result["error"])
+                        predictions = result.get("predictions", [])
+                    else:
+                        image_bytes = await asyncio.to_thread(image_path.read_bytes)
+                        infer_result = await asyncio.to_thread(
+                            inference_service.run_inference,
+                            variant_dir,
+                            image_bytes,
+                            0.0,
+                            0.45,
+                            False,
+                        )
+                        if str(infer_result.get("task") or "") != "classify":
+                            raise ValueError("Selected variant did not return classification predictions")
+                        predictions = infer_result.get("predictions") or []
+
                     top = None
                     for prediction in predictions:
                         confidence = float(prediction.get("confidence") or 0.0)
                         if confidence < confidence_threshold:
                             continue
+                        if builtin_path:
+                            class_names = str(prediction.get("class_name") or "").split(",")
+                            candidates = (classes_by_name.get(name.strip().casefold()) for name in class_names)
+                            matching_class = next(
+                                (candidate for candidate in candidates if candidate is not None),
+                                None,
+                            )
+                            if matching_class is None:
+                                continue
+                            prediction = {
+                                **prediction,
+                                "class_id": matching_class["id"],
+                                "class_name": matching_class["name"],
+                            }
                         top = prediction
                         break
 
@@ -246,7 +298,7 @@ class DatasetAutoLabelService:
                         variant_suggestions[image_id] = {
                             "image_id": image_id,
                             "variant_id": variant_id,
-                            "run_id": variant_manifest.get("run_id"),
+                            "run_id": run_id,
                             "predicted_class_id": int(top.get("class_id", -1)),
                             "predicted_class_name": str(top.get("class_name") or ""),
                             "confidence": float(top.get("confidence") or 0.0),
@@ -318,6 +370,7 @@ class DatasetAutoLabelService:
 
             dataset = dataset_service.get_dataset(project_id)
             images = dataset.get("images") or []
+            migrated = dataset_service.class_migration_targets(dataset.get("classes", []))
             image_by_id = {
                 str(image.get("id") or ""): image
                 for image in images
@@ -333,7 +386,10 @@ class DatasetAutoLabelService:
                     continue
                 if only_unlabeled and len(image.get("labels") or []) > 0:
                     continue
-                filtered[str(image_id)] = item
+                target = migrated.get(item.get("predicted_class_id"))
+                filtered[str(image_id)] = {
+                    **item, "predicted_class_id": target["id"], "predicted_class_name": target["name"],
+                } if target else item
             return filtered
 
     async def apply_classification_suggestions(
@@ -370,12 +426,26 @@ class DatasetAutoLabelService:
             missing = 0
 
             if action == "accept":
+                builtin = variant_id in BUILTIN_CLASSIFIERS
+                if builtin:
+                    dataset = dataset_service.get_dataset(project_id)
+                    classes_by_name = self._classes_by_name(dataset)
+                    unlabeled_ids = {
+                        str(image["id"]) for image in dataset.get("images", []) if not image.get("labels")
+                    }
                 for image_id in target_ids:
                     item = variant_items.get(image_id)
                     if not item:
                         missing += 1
                         continue
                     class_id = item.get("predicted_class_id")
+                    if builtin:
+                        name = str(item.get("predicted_class_name") or "").strip().casefold()
+                        dataset_class = classes_by_name.get(name)
+                        if item.get("status") != "pending" or image_id not in unlabeled_ids or dataset_class is None:
+                            missing += 1
+                            continue
+                        class_id = dataset_class["id"]
                     try:
                         assignments[image_id] = int(class_id)
                     except Exception:

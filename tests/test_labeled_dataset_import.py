@@ -1,0 +1,281 @@
+"""Labeled detection imports preserve boxes, project classes, and train/val splits."""
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+from zipfile import ZipFile
+
+from PIL import Image
+
+from engine.db.repositories.dataset_repository import dataset_repository
+from engine.io import paths
+from engine.services import dataset_labeled_import_service as import_module
+from engine.services.dataset_labeled_import_service import dataset_labeled_import_service as importer
+from engine.services.dataset_service import dataset_service
+
+
+class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
+    project = "test-labeled-import"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        for override in (
+            patch.object(paths, "WORKSPACE_ROOT", self.root / "workspace"),
+            patch.dict(os.environ, {"VISIONFORGE_DB_PATH": str(self.root / "fixture.db")}),
+        ):
+            override.start()
+            self.addCleanup(override.stop)
+        dataset = dataset_service.get_dataset(self.project)
+        dataset["task"] = "detection"
+        dataset["classes"] = [{"id": 17, "name": "player", "color": "#112233"}]
+        dataset_repository.replace(self.project, dataset)
+        image = io.BytesIO()
+        Image.new("RGB", (32, 32), "green").save(image, format="PNG")
+        self.image = image.getvalue()
+
+    async def test_yolo_import_merges_player_classes_and_excludes_goal(self):
+        source = self.root / "match.zip"
+        with ZipFile(source, "w") as archive:
+            archive.writestr("dataset/data.yaml", "names: [player1, player2, goal]\ndownload: echo ignored\n")
+            archive.writestr("dataset/train/images/game.png", self.image)
+            archive.writestr("dataset/train/labels/game.txt", "0 0.25 0.25 0.125 0.125\n1 0.75 0.75 0.125 0.125\n2 0.5 0.5 0.5 0.25\n")
+            archive.writestr("dataset/valid/images/game.png", self.image)
+        preview = importer.preview(str(source))
+        self.assertEqual([entry["boxes"] for entry in preview["classes"]], [1, 1, 1])
+        with self.assertRaisesRegex(ValueError, "each source class"):
+            await importer.import_file(self.project, preview["path"], preview["signature"], {0: "player"})
+        self.assertEqual(dataset_service.get_dataset(self.project)["images"], [])
+        imported = await importer.import_file(
+            self.project, preview["path"], preview["signature"], {0: "player", 1: "PLAYER", 2: None}
+        )
+        self.assertEqual(imported, {"count": 2, "boxes": 2})
+        dataset = dataset_service.get_dataset(self.project)
+        self.assertEqual(dataset["classes"], [{"id": 17, "name": "player", "color": "#112233"}])
+        train, val = dataset["images"]
+        self.assertEqual((train["split"], val["split"]), ("train", "val"))
+        self.assertTrue(train["detection_done"])
+        self.assertFalse(val["detection_done"])
+        self.assertEqual([entry["class_id"] for entry in train["boxes"]], [17, 17])
+        self.assertEqual(train["boxes"][0]["x"], .1875)
+        self.assertNotEqual(train["path"], val["path"])
+        self.assertTrue(Path(train["path"]).is_file() and Path(val["path"]).is_file())
+
+    async def test_ndjson_renames_annotations_and_retains_negative_frame(self):
+        (self.root / "frame.png").write_bytes(self.image)
+        source = self.root / "football.ndjson"
+        records = [
+            {"type": "dataset", "task": "detect", "name": "Football", "class_names": {"4": "player1", "9": "goal"}},
+            {"type": "image", "file": "frame.png", "split": "test", "annotations": {"boxes": [[4, .5, .4, .2, .25]]}},
+            {"type": "image", "file": "frame.png", "metadata": {"reviewed": True}, "annotations": {"boxes": [[9, .5, .5, .4, .4]]}},
+        ]
+        source.write_text("\n".join(map(json.dumps, records)))
+        preview = importer.preview(str(source))
+        result = await importer.import_file(
+            self.project, preview["path"], preview["signature"], {4: "forward", 9: None}
+        )
+        self.assertEqual(result, {"count": 2, "boxes": 1})
+        dataset = dataset_service.get_dataset(self.project)
+        self.assertEqual([item["name"] for item in dataset["classes"]], ["player", "forward"])
+        self.assertEqual(dataset["images"][0]["split"], "test")
+        self.assertEqual(dataset["images"][0]["boxes"][0]["class_id"], dataset["classes"][1]["id"])
+        self.assertEqual(dataset["images"][1]["boxes"], [])
+        self.assertTrue(dataset["images"][1]["detection_done"])
+
+    async def test_coco_converts_split_annotations_before_class_mapping(self):
+        source = self.root / "match-coco.zip"
+        game = {"id": 10, "file_name": "game.png", "width": 32, "height": 32}
+        with ZipFile(source, "w") as archive:
+            archive.writestr("dataset/images/train2017/game.png", self.image)
+            archive.writestr("dataset/images/val2017/game.png", self.image)
+            archive.writestr("dataset/images/val2017/unreviewed.png", self.image)
+            archive.writestr("dataset/annotations/instances_train2017.json", json.dumps({
+                "images": [game],
+                "categories": [{"id": 17, "name": "player1"}, {"id": 44, "name": "goal"}],
+                "annotations": [
+                    {"image_id": 10, "category_id": 17, "bbox": [4, 8, 12, 16]},
+                    {"image_id": 10, "category_id": 44, "bbox": [16, 8, 20, 12]},
+                ],
+            }))
+            archive.writestr("dataset/annotations/instances_val2017.json", json.dumps({
+                "images": [game],
+                "categories": [{"id": 17, "name": "player2"}],
+                "annotations": [{"image_id": 10, "category_id": 17, "bbox": [0, 0, 8, 12]}],
+            }))
+
+        preview = importer.preview(str(source))
+        self.assertEqual((preview["format"], preview["image_count"], preview["box_count"]), ("coco", 3, 3))
+        self.assertEqual({row["name"]: row["boxes"] for row in preview["classes"]}, {"player1": 1, "player2": 1, "goal": 1})
+        mapping = {row["id"]: None if row["name"] == "goal" else "player" for row in preview["classes"]}
+        result = await importer.import_file(self.project, preview["path"], preview["signature"], mapping)
+
+        self.assertEqual(result, {"count": 3, "boxes": 2})
+        train, val, unreviewed = dataset_service.get_dataset(self.project)["images"]
+        self.assertEqual([train["split"], val["split"], unreviewed["split"]], ["train", "val", "val"])
+        self.assertEqual(train["boxes"], [{"class_id": 17, "x": .125, "y": .25, "w": .375, "h": .5}])
+        self.assertEqual(val["boxes"], [{"class_id": 17, "x": 0, "y": 0, "w": .25, "h": .375}])
+        self.assertFalse(unreviewed["detection_done"])
+
+    async def test_pascal_voc_preserves_boxes_and_image_set(self):
+        source = self.root / "match-voc.zip"
+        with ZipFile(source, "w") as archive:
+            archive.writestr("VOC2012/JPEGImages/frame.png", self.image)
+            archive.writestr("VOC2012/ImageSets/Main/val.txt", "frame\n")
+            archive.writestr("VOC2012/Annotations/frame.xml", """
+                <annotation><filename>frame.png</filename><size><width>32</width><height>32</height></size>
+                <object><name>referee</name><difficult>1</difficult><bndbox>
+                <xmin>5</xmin><ymin>9</ymin><xmax>12</xmax><ymax>24</ymax>
+                </bndbox></object></annotation>
+            """.strip())
+
+        preview = importer.preview(str(source))
+        self.assertEqual((preview["format"], preview["box_count"]), ("voc", 1))
+        await importer.import_file(self.project, preview["path"], preview["signature"], {0: "player"})
+        image = dataset_service.get_dataset(self.project)["images"][0]
+        self.assertEqual(image["split"], "val")
+        self.assertTrue(image["detection_done"])
+        self.assertEqual(image["boxes"], [{"class_id": 17, "x": .125, "y": .25, "w": .25, "h": .5}])
+
+    async def test_classification_folder_import_keeps_splits_and_remaps_labels(self):
+        dataset = dataset_service.get_dataset(self.project)
+        dataset["task"] = "classification"
+        dataset_repository.replace(self.project, dataset)
+        source = self.root / "classification.zip"
+        with ZipFile(source, "w") as archive:
+            archive.writestr("train/player1/game.png", self.image)
+            archive.writestr("valid/player2/game.png", self.image)
+            archive.writestr("test/goal/game.png", self.image)
+        preview = importer.preview(str(source), "classification")
+        self.assertEqual(preview["format"], "folders")
+        self.assertEqual(sum(item["image_count"] for item in preview["classes"]), 3)
+        mapping = {entry["id"]: None if entry["name"] == "goal" else "player" for entry in preview["classes"]}
+        result = await importer.import_file(self.project, preview["path"], preview["signature"], mapping)
+        self.assertEqual(result, {"count": 3, "boxes": 0, "labels": 2})
+        images = {entry["split"]: entry for entry in dataset_service.get_dataset(self.project)["images"]}
+        self.assertEqual(images["train"]["labels"], [17])
+        self.assertEqual(images["val"]["labels"], [17])
+        self.assertEqual(images["test"]["labels"], [])
+
+    def test_catalog_search_uses_project_classification_task(self):
+        def list_datasets(request, timeout):
+            query = parse_qs(urlsplit(request.full_url).query)
+            self.assertEqual(query["task"], ["classify"])
+            return io.BytesIO(json.dumps({"datasets": [
+                {"owner": "team", "dataset": "positions", "task": "classify"},
+                {"owner": "team", "dataset": "boxes", "task": "detect"},
+            ], "hasMore": False}).encode())
+        with patch.object(import_module.opener, "open", side_effect=list_datasets):
+            result = importer.search("ultralytics", "Soccer", None, task="classification")
+        self.assertEqual([item["slug"] for item in result["datasets"]], ["positions"])
+
+    def test_tables_get_specific_import_feedback(self):
+        source = self.root / "stats.zip"
+        with ZipFile(source, "w") as archive:
+            archive.writestr("database.sqlite", b"")
+        with self.assertRaisesRegex(ValueError, "tables or databases"):
+            importer.preview(str(source))
+
+    def test_kaggle_format_requires_complete_listing_to_rule_out_detection(self):
+        def list_files(request, timeout):
+            page = parse_qs(urlsplit(request.full_url).query).get("pageToken")
+            if page:
+                names = ["train/images/game.jpg", "train/_annotations.coco.json"]
+                token = ""
+            else:
+                names = ["metadata.csv"]
+                token = "second-page"
+            return io.BytesIO(json.dumps({
+                "datasetFiles": [{"name": name} for name in names], "nextPageToken": token,
+            }).encode())
+
+        with patch.object(import_module.opener, "open", side_effect=list_files) as read:
+            self.assertEqual(importer._kaggle_format("owner", "dataset", {}), "coco")
+            self.assertEqual(read.call_count, 2)
+
+    def test_ultralytics_pagination_gives_copies_a_stable_metadata_key(self):
+        def list_models(request, timeout):
+            query = parse_qs(urlsplit(request.full_url).query)
+            offset = int(query["offset"][0])
+            item = {
+                "owner": f"owner-{offset}", "dataset": "football-player", "name": "Football player",
+                "description": "Detection of players", "imageCount": 11800, "classCount": 2,
+                "classNames": ["player", "referee"], "totalBytes": 1704276055,
+            }
+            return io.BytesIO(json.dumps({
+                "datasets": [item, {**item, "dataset": "different", "totalBytes": 1704276056}],
+                "hasMore": offset == 0,
+            }).encode())
+
+        with patch.object(import_module.opener, "open", side_effect=list_models):
+            first = importer.search("ultralytics", "Football player", None)
+            second = importer.search("ultralytics", "Football player", None, first["next_page"])
+        self.assertEqual(first["next_page"], 2)
+        self.assertIsNone(second["next_page"])
+        self.assertNotEqual(first["datasets"][0]["owner"], second["datasets"][0]["owner"])
+        self.assertEqual(first["datasets"][0]["duplicate_key"], second["datasets"][0]["duplicate_key"])
+        self.assertNotEqual(first["datasets"][0]["duplicate_key"], first["datasets"][1]["duplicate_key"])
+
+    def test_kaggle_paginates_all_results_in_an_upstream_page(self):
+        def list_datasets(request, timeout):
+            query = parse_qs(urlsplit(request.full_url).query)
+            page = int(query["page"][0])
+            rows = [{"ref": f"owner/item-{i}"} for i in range(20)] if page == 1 else [{"ref": "owner/item-20"}]
+            return io.BytesIO(json.dumps(rows).encode())
+
+        with patch.object(import_module.opener, "open", side_effect=list_datasets), patch.object(importer, "_kaggle_format", return_value="yolo"):
+            pages = [importer.search("kaggle", "football yolo", None, page) for page in range(1, 4)]
+        self.assertEqual([row["slug"] for page in pages for row in page["datasets"]], [f"item-{i}" for i in range(21)])
+        self.assertEqual([page["next_page"] for page in pages], [2, 3, None])
+
+    async def test_catalog_history_is_saved_only_after_import_and_is_project_scoped(self):
+        source = io.BytesIO()
+        with ZipFile(source, "w") as archive:
+            archive.writestr("data.yaml", "names: [player]\n")
+            archive.writestr("images/frame.png", self.image)
+            archive.writestr("labels/frame.txt", "0 0.5 0.5 0.2 0.2\n")
+        source.seek(0)
+        with patch.object(import_module.opener, "open", return_value=source):
+            preview = importer.download(self.project, "kaggle", "club", "players", None)
+        self.assertEqual(dataset_service.get_dataset(self.project)["sources"], [])
+
+        await importer.import_file(self.project, preview["path"], preview["signature"], {0: "player"})
+        Path(preview["path"]).unlink()
+
+        register, = dataset_service.get_dataset(self.project)["sources"]
+        self.assertEqual(register["labeled_dataset"], {
+            "name": "club/players",
+            "format": "yolo",
+            "task": "detection",
+            "image_count": 1,
+            "box_count": 1,
+            "catalog": {
+                "provider": "kaggle", "owner": "club", "slug": "players",
+                "url": "https://www.kaggle.com/datasets/club/players",
+            },
+        })
+        self.assertEqual(dataset_service.get_dataset("different-project")["sources"], [])
+
+    async def test_refuses_unsafe_paths_or_files_changed_after_preview(self):
+        source = self.root / "match.zip"
+        with ZipFile(source, "w") as archive:
+            archive.writestr("data.yaml", "names: [person]\n")
+            archive.writestr("images/frame.png", self.image)
+            archive.writestr("../other.png", self.image)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            importer.preview(str(source))
+
+        with ZipFile(source, "w") as archive:
+            archive.writestr("data.yaml", "names: [person]\n")
+            archive.writestr("images/frame.png", self.image)
+        preview = importer.preview(str(source))
+        with source.open("ab") as archive:
+            archive.write(b"changed")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            await importer.import_file(self.project, preview["path"], preview["signature"], {0: "player"})
+        self.assertEqual(dataset_service.get_dataset(self.project)["images"], [])

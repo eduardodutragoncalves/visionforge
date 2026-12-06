@@ -70,11 +70,14 @@ class RuntimeBuilder:
                 docker_args.append(translate_path(arg))
                 
             container_script_path = translate_path(script_path)
+            use_nvidia_gpus = sys.platform != "darwin"
+            if "--device" in args and args[args.index("--device") + 1].lower() == "cpu":
+                use_nvidia_gpus = False
             
             docker_cmd = [
                 "docker", "run", "--rm",
                 "--ipc=host", # Shared memory for PyTorch
-                "--gpus", "all", # GPU support
+                *(["--gpus", "all"] if use_nvidia_gpus else []),
                 "-v", f"{local_workspace}:/workspace",
                 "-v", f"{engine_parent}:/app",
                 "-w", os.path.dirname(container_script_path), # Workdir

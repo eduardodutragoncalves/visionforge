@@ -25,6 +25,7 @@ import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { StatusPill } from '../../components/ui/StatusPill';
+import { ModelCatalogImport, type ImportedModel } from '../../components/models/ModelCatalogImport';
 import { ENGINE_HTTP_URL } from '../../lib/engine';
 
 type DeploymentTarget = {
@@ -70,7 +71,7 @@ interface ValidationSummary {
     last_tested_at?: string | null;
 }
 
-interface Variant {
+interface Variant extends ImportedModel {
     id: string;
     name: string;
     created_at: string;
@@ -191,6 +192,7 @@ const asMetricNumber = (value: unknown): number | null => {
 };
 
 const resolveVariantTask = (variant: Variant, fallbackTask: DatasetTask | null): DatasetTask => {
+    if (variant.catalog_import) return variant.catalog_import.task ?? 'detection';
     const modelName = String(variant.base_model || '').toLowerCase();
     if (modelName.includes('-cls')) return 'classification';
     if (fallbackTask) return fallbackTask;
@@ -464,6 +466,7 @@ export const ProjectModels = () => {
     const [deploymentSortBy, setDeploymentSortBy] = useState<DeploymentSortBy>('newest');
     const [deletingDeploymentKey, setDeletingDeploymentKey] = useState<string | null>(null);
     const [datasetTask, setDatasetTask] = useState<DatasetTask | null>(null);
+    const [projectLabels, setProjectLabels] = useState<string[]>([]);
 
     const fetchVariants = useCallback(async () => {
         if (!projectId) return;
@@ -486,6 +489,7 @@ export const ProjectModels = () => {
                 const data = await res.json();
                 const task = data?.task === 'classification' ? 'classification' : 'detection';
                 setDatasetTask(task);
+                setProjectLabels(Array.isArray(data?.classes) ? data.classes.map((entry: { name: string }) => entry.name) : []);
             } catch {
                 // ignore
             }
@@ -971,6 +975,10 @@ export const ProjectModels = () => {
                 </div>
                 <StatusPill status="running" label={`MODELS: ${variants.length}`} pulsing={activeDeployEntries.length > 0} />
             </header>
+
+            {projectId && datasetTask && (
+                <ModelCatalogImport key={`${projectId}:${datasetTask}`} projectId={projectId} task={datasetTask} models={variants} projectLabels={projectLabels} onImported={fetchVariants} />
+            )}
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-5">
                 <SummaryMetricCard

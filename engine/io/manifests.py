@@ -61,6 +61,8 @@ def _ensure_json_document_table(conn) -> None:
     with _SCHEMA_LOCK:
         if _SCHEMA_READY:
             return
+        # Never commit a transaction the caller opened (save_manifests_in_transaction).
+        callers_transaction = conn.in_transaction
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS json_documents (
@@ -77,7 +79,8 @@ def _ensure_json_document_table(conn) -> None:
             ON json_documents(updated_at)
             """
         )
-        conn.commit()
+        if not callers_transaction:
+            conn.commit()
         _SCHEMA_READY = True
 
 
@@ -110,23 +113,54 @@ def _fetch_from_sqlite(path: Path) -> Optional[Dict[str, Any]]:
 
 
 def _upsert_to_sqlite(path: Path, data: Dict[str, Any], schema_name: Optional[str]) -> None:
-    doc_key = _json_doc_key(path)
-    payload_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    now = datetime.utcnow().isoformat()
+    _upsert_documents_to_sqlite([(path, data, schema_name)])
+
+
+def _upsert_documents_to_sqlite(documents: list[tuple[Path, Dict[str, Any], Optional[str]]]) -> None:
     with connect() as conn:
-        _ensure_json_document_table(conn)
-        conn.execute(
-            """
-            INSERT INTO json_documents (path, payload_json, schema_name, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(path) DO UPDATE SET
-                payload_json = excluded.payload_json,
-                schema_name = excluded.schema_name,
-                updated_at = excluded.updated_at
-            """,
-            (doc_key, payload_json, schema_name, now),
-        )
+        _write_documents(conn, documents)
         conn.commit()
+
+
+def save_manifests_in_transaction(conn, documents: list[tuple[Path, Dict[str, Any], Optional[str]]]) -> None:
+    """Validate and write documents on the caller's connection, without committing.
+
+    Lets a caller commit JSON documents together with relational rows (e.g. a
+    reviewed dataset image and the suggestion manifest it consumed) in one
+    transaction. The caller refreshes markers with `touch_markers` after commit.
+    """
+    for _, data, schema_name in documents:
+        if schema_name:
+            validate(data, schema_name)
+    _write_documents(conn, documents)
+
+
+def touch_markers(paths_to_touch) -> None:
+    for path in paths_to_touch:
+        try:
+            _touch_marker(path)
+        except OSError:
+            logger.warning("Manifest committed in SQLite; could not refresh marker for %s", path, exc_info=True)
+
+
+def _write_documents(conn, documents: list[tuple[Path, Dict[str, Any], Optional[str]]]) -> None:
+    now = datetime.utcnow().isoformat()
+    rows = [
+        (_json_doc_key(path), json.dumps(data, ensure_ascii=False, separators=(",", ":")), schema_name, now)
+        for path, data, schema_name in documents
+    ]
+    _ensure_json_document_table(conn)
+    conn.executemany(
+        """
+        INSERT INTO json_documents (path, payload_json, schema_name, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(path) DO UPDATE SET
+            payload_json = excluded.payload_json,
+            schema_name = excluded.schema_name,
+            updated_at = excluded.updated_at
+        """,
+        rows,
+    )
 
 
 def _touch_marker(path: Path) -> None:
@@ -181,12 +215,31 @@ def manifest_exists(path: Path) -> bool:
     return True
 
 
-def save_manifest(path: Path, data: Dict[str, Any], schema_name: Optional[str] = None):
+def save_manifest(
+    path: Path, data: Dict[str, Any], schema_name: Optional[str] = None, *, marker_required: bool = True
+):
     if schema_name:
         validate(data, schema_name)
     normalized = _normalize_path(path)
     _upsert_to_sqlite(normalized, data, schema_name)
-    _touch_marker(normalized)
+    try:
+        _touch_marker(normalized)
+    except OSError:
+        if marker_required:
+            raise
+        logger.warning("Manifest committed in SQLite; could not refresh marker for %s", normalized, exc_info=True)
+
+
+def save_manifests_atomically(documents: list[tuple[Path, Dict[str, Any], Optional[str]]]) -> None:
+    for _, data, schema_name in documents:
+        if schema_name:
+            validate(data, schema_name)
+    _upsert_documents_to_sqlite(documents)
+    for path, _, _ in documents:
+        try:
+            _touch_marker(path)
+        except OSError:
+            logger.warning("Manifest committed in SQLite; could not refresh marker for %s", path, exc_info=True)
 
 
 def load_manifest(path: Path) -> Dict[str, Any]:

@@ -4,5 +4,10 @@ websockets>=12.0
 python-multipart
 jsonschema>=4.19.0
 Pillow>=10.0.0
-ultralytics>=8.4.12
-opencv-python-headless>=4.9.0
+PyYAML>=6.0
+ultralytics>=8.4.67
+# Ultralytics already requires opencv-python; avoid installing two cv2 distributions.
+opencv-python>=4.9.0
+# Needed only by the football-detector .onnx alternative
+# (engine "football-onnx"); the default football .pt uses Ultralytics.
+onnxruntime>=1.17.0

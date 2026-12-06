@@ -85,6 +85,13 @@ def get_dataset_manifest_path(project_id: str) -> Path:
 def get_dataset_autolabel_manifest_path(project_id: str) -> Path:
     return get_project_dir(project_id) / "dataset_autolabel.json"
 
+def get_models_dir() -> Path:
+    """Local cache for models downloaded on demand (never committed)."""
+    return get_workspace_root() / "models"
+
+def get_autolabel_models_dir() -> Path:
+    return get_models_dir() / "autolabel"
+
 def get_dataset_versions_manifest_path(project_id: str) -> Path:
     return get_project_dir(project_id) / "dataset_versions.json"
 

@@ -35,6 +35,7 @@ interface ProjectSummary {
 interface CapabilitiesResponse {
     gpu_available: boolean;
     gpu_name: string;
+    mps_available?: boolean;
     frameworks: string[];
     version: string;
 }
@@ -518,9 +519,11 @@ export const Dashboard = () => {
                 </div>
                 {!hasGpuMetrics ? (
                     <div className="text-secondary text-sm">
-                        {capabilities?.gpu_available
-                            ? `GPU detected (${fallbackGpuName}). Waiting for live telemetry...`
-                            : 'No GPU detected yet.'}
+                        {capabilities?.mps_available
+                            ? 'Apple GPU (Metal/MPS) is available for training.'
+                            : capabilities?.gpu_available
+                                ? `GPU detected (${fallbackGpuName}). Waiting for live telemetry...`
+                                : 'No GPU detected yet.'}
                     </div>
                 ) : (
                     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4 text-sm">

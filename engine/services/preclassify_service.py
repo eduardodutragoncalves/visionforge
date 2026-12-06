@@ -13,7 +13,7 @@ class PreclassifyService:
     def __init__(self):
         self._models: Dict[str, Any] = {}
 
-    def _get_model(self, model_name: str):
+    def load_model(self, model_name: str):
         if YOLO is None:
             raise RuntimeError("Ultralytics is not installed in the engine environment.")
         if model_name not in self._models:
@@ -54,11 +54,11 @@ class PreclassifyService:
         model_name: str,
         topk: int
     ) -> Dict[str, Any]:
-        model = self._get_model(model_name)
+        model = self.load_model(model_name)
         output: Dict[str, Any] = {}
         for image_id, image_path in image_paths:
             try:
-                results = model(image_path)[0]
+                results = model(image_path, verbose=False)[0]
                 output[image_id] = {
                     "predictions": self._parse_predictions(results, topk)
                 }

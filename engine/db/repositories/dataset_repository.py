@@ -11,9 +11,11 @@ The dict shapes returned here are byte-compatible with the old blob format --
 
 from __future__ import annotations
 
+import contextlib
+import json
 import sqlite3
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 from engine.db.connection import transaction
 from engine.db.repositories.base import BaseRepository
@@ -24,6 +26,31 @@ DEFAULT_FORMAT = "yolo"
 
 def _now() -> str:
     return datetime.utcnow().isoformat()
+
+
+def _class_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    entry = {"id": int(row["class_id"]), "name": row["name"]}
+    if row["color"] is not None:
+        # Absent rather than null, as in the blob format: the schema types it as a string.
+        entry["color"] = row["color"]
+    if row["merged_from_json"]:
+        entry["merged_from"] = json.loads(row["merged_from_json"])
+    return entry
+
+
+def _source_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    # Extra keys (e.g. `labeled_dataset`) live in metadata_json; the core columns win.
+    source = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
+    source.update({"type": row["source_type"], "path": row["source_path"], "added_at": row["added_at"]})
+    return source
+
+
+_SOURCE_CORE_KEYS = {"type", "path", "added_at"}
+
+
+def _source_metadata_json(source: Dict[str, Any]) -> Optional[str]:
+    extra = {key: value for key, value in source.items() if key not in _SOURCE_CORE_KEYS}
+    return json.dumps(extra, ensure_ascii=False) if extra else None
 
 
 def _image_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
@@ -132,18 +159,11 @@ class DatasetRepository(BaseRepository):
             if meta is None:
                 return None
 
-            classes = [
-                {"id": int(row["class_id"]), "name": row["name"], "color": row["color"]}
-                for row in conn.execute(
-                    "SELECT class_id, name, color FROM dataset_classes "
-                    "WHERE project_id = ? ORDER BY class_index, class_id",
-                    (project_id,),
-                )
-            ]
+            classes = self._fetch_classes(conn, project_id)
             sources = [
-                {"type": row["source_type"], "path": row["source_path"], "added_at": row["added_at"]}
+                _source_row_to_dict(row)
                 for row in conn.execute(
-                    "SELECT source_type, source_path, added_at FROM dataset_sources "
+                    "SELECT source_type, source_path, added_at, metadata_json FROM dataset_sources "
                     "WHERE project_id = ? ORDER BY id",
                     (project_id,),
                 )
@@ -161,7 +181,7 @@ class DatasetRepository(BaseRepository):
 
             self._attach_labels_and_boxes(conn, project_id, images_by_id)
 
-        return {
+        dataset = {
             "id": meta["dataset_id"],
             "project_id": project_id,
             "root_path": meta["root_path"],
@@ -173,8 +193,39 @@ class DatasetRepository(BaseRepository):
             "classes": classes,
             "images": images,
         }
+        if meta["next_class_id"] is not None:
+            dataset["next_class_id"] = int(meta["next_class_id"])
+        return dataset
 
-    def replace(self, project_id: str, dataset: Dict[str, Any]) -> None:
+    @staticmethod
+    def _fetch_classes(conn: sqlite3.Connection, project_id: str) -> List[Dict[str, Any]]:
+        return [
+            _class_row_to_dict(row)
+            for row in conn.execute(
+                "SELECT class_id, name, color, merged_from_json FROM dataset_classes "
+                "WHERE project_id = ? ORDER BY class_index, class_id",
+                (project_id,),
+            )
+        ]
+
+    def get_classes(self, project_id: str) -> List[Dict[str, Any]]:
+        """Class list alone -- for hot paths that must not load every image."""
+        with self.connection() as conn:
+            return self._fetch_classes(conn, project_id)
+
+    @contextlib.contextmanager
+    def _write_connection(self, conn: Optional[sqlite3.Connection]) -> Iterator[sqlite3.Connection]:
+        if conn is not None:
+            # Caller owns the connection and its transaction (atomic multi-store writes).
+            with transaction(conn):
+                yield conn
+            return
+        with self.connection() as own, transaction(own):
+            yield own
+
+    def replace(
+        self, project_id: str, dataset: Dict[str, Any], conn: Optional[sqlite3.Connection] = None
+    ) -> None:
         """Persist a complete dataset, replacing whatever was stored before.
 
         Used by bulk operations (ingestion, augmentation, class edits) where the
@@ -186,18 +237,22 @@ class DatasetRepository(BaseRepository):
         classes = dataset.get("classes") or []
         sources = dataset.get("sources") or []
 
-        with self.connection() as conn, transaction(conn):
+        next_class_id = dataset.get("next_class_id")
+
+        with self._write_connection(conn) as conn:
             conn.execute(
                 """
                 INSERT INTO datasets
-                    (project_id, dataset_id, root_path, task, format, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (project_id, dataset_id, root_path, task, format, created_at, updated_at,
+                     next_class_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(project_id) DO UPDATE SET
                     dataset_id = excluded.dataset_id,
                     root_path = excluded.root_path,
                     task = excluded.task,
                     format = excluded.format,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    next_class_id = excluded.next_class_id
                 """,
                 (
                     project_id,
@@ -207,6 +262,7 @@ class DatasetRepository(BaseRepository):
                     dataset.get("format") or DEFAULT_FORMAT,
                     dataset.get("created_at") or now,
                     dataset.get("updated_at") or now,
+                    int(next_class_id) if next_class_id is not None else None,
                 ),
             )
 
@@ -217,19 +273,34 @@ class DatasetRepository(BaseRepository):
             conn.execute("DELETE FROM dataset_sources WHERE project_id = ?", (project_id,))
 
             conn.executemany(
-                "INSERT INTO dataset_classes (project_id, class_id, name, color, class_index) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO dataset_classes "
+                "(project_id, class_id, name, color, class_index, merged_from_json) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 [
-                    (project_id, int(cls["id"]), cls.get("name") or "", cls.get("color"), index)
+                    (
+                        project_id,
+                        int(cls["id"]),
+                        cls.get("name") or "",
+                        cls.get("color"),
+                        index,
+                        json.dumps(cls["merged_from"], ensure_ascii=False) if cls.get("merged_from") else None,
+                    )
                     for index, cls in enumerate(classes)
                     if cls.get("id") is not None
                 ],
             )
             conn.executemany(
-                "INSERT INTO dataset_sources (project_id, source_type, source_path, added_at) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO dataset_sources "
+                "(project_id, source_type, source_path, added_at, metadata_json) "
+                "VALUES (?, ?, ?, ?, ?)",
                 [
-                    (project_id, source.get("type") or "", source.get("path") or "", source.get("added_at"))
+                    (
+                        project_id,
+                        source.get("type") or "",
+                        source.get("path") or "",
+                        source.get("added_at"),
+                        _source_metadata_json(source),
+                    )
                     for source in sources
                 ],
             )
@@ -433,9 +504,20 @@ class DatasetRepository(BaseRepository):
         return len(known)
 
     def set_image_boxes(
-        self, project_id: str, image_id: str, boxes: List[Dict[str, Any]]
+        self,
+        project_id: str,
+        image_id: str,
+        boxes: List[Dict[str, Any]],
+        *,
+        detection_done: Optional[bool] = None,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> Optional[Dict[str, Any]]:
-        with self.connection() as conn, transaction(conn):
+        """Replace one image's boxes (and optionally its review flag).
+
+        Pass `conn` to join a caller's transaction, e.g. to commit a reviewed image
+        together with the suggestion manifest it consumed.
+        """
+        with self._write_connection(conn) as conn:
             exists = conn.execute(
                 "SELECT 1 FROM dataset_images WHERE project_id = ? AND image_id = ?",
                 (project_id, image_id),
@@ -464,8 +546,20 @@ class DatasetRepository(BaseRepository):
                     for index, box in enumerate(boxes)
                 ],
             )
+            if detection_done is not None:
+                conn.execute(
+                    "UPDATE dataset_images SET detection_done = ?, updated_at = ? "
+                    "WHERE project_id = ? AND image_id = ?",
+                    (1 if detection_done else 0, _now(), project_id, image_id),
+                )
             self._touch(conn, project_id)
-        return self.get_image(project_id, image_id)
+            row = conn.execute(
+                "SELECT * FROM dataset_images WHERE project_id = ? AND image_id = ?",
+                (project_id, image_id),
+            ).fetchone()
+            image = _image_row_to_dict(row)
+            self._attach_labels_and_boxes(conn, project_id, {image_id: image}, [image_id])
+        return image
 
     def set_image_detection_done(
         self, project_id: str, image_id: str, detection_done: bool

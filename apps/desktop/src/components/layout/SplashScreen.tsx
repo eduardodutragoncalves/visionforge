@@ -48,7 +48,7 @@ export const SplashScreen = () => {
         <div className={`splash-overlay ${isExiting ? 'splash-overlay-exit' : 'splash-overlay-enter'}`}>
             <div className="splash-overlay-card">
                 <div className="splash-brand">
-                    <img src="/branding/ai-brain-icon.png" alt="VisionForge" className="splash-brand-image" />
+                    <img src={`${import.meta.env.BASE_URL}branding/ai-brain-icon.png`} alt="VisionForge" className="splash-brand-image" />
                 </div>
                 <div className="splash-inline-title">Connecting to engine</div>
                 <div className="splash-loader">

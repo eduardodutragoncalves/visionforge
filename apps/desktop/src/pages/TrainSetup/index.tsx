@@ -97,6 +97,7 @@ type DatasetVersionResolution = 'any' | 'hd' | 'fhd' | 'qhd' | 'uhd';
 type DatasetTask = 'classification' | 'detection';
 
 type NumericConfigField = 'epochs' | 'img_size';
+type TrainingAccelerators = { mps_available?: boolean; cuda_devices?: Array<{ index: number; name: string }> };
 type HistoryStatusFilter = 'all' | 'running' | 'completed' | 'failed' | 'other';
 type HistoryValidationFilter = 'all' | 'validated' | 'not_validated';
 type HistoryOnnxFilter = 'all' | 'onnx' | 'without_onnx';
@@ -221,7 +222,8 @@ export const TrainSetup = () => {
     const { projectId } = useParams();
     const navigate = useNavigate();
     const resetRun = useTrainingStore(state => state.resetRun);
-    const { gpu, gpus } = useEngineStore(state => ({ gpu: state.gpu, gpus: state.gpus }));
+    const gpus = useEngineStore(state => state.gpus);
+    const isConnected = useEngineStore(state => state.isConnected);
     const activeRuns = useTrainingStore(state =>
         Object.values(state.runs).filter((run) =>
             run.projectId === projectId &&
@@ -242,8 +244,8 @@ export const TrainSetup = () => {
     const [target, setTarget] = useState('local');
     const [runtime, setRuntime] = useState<'local' | 'conda' | 'docker'>('local');
     const [runtimeName, setRuntimeName] = useState('');
-    const [advice, setAdvice] = useState<string | null>(null);
-    const [gpuSelection, setGpuSelection] = useState<'gpu0' | 'gpu1' | 'dual'>('gpu0');
+    const [deviceSelection, setDeviceSelection] = useState('auto');
+    const [accelerators, setAccelerators] = useState<TrainingAccelerators | null>(null);
     const [runHistory, setRunHistory] = useState<RunHistoryItem[]>([]);
     const [runOnnxMap, setRunOnnxMap] = useState<Record<string, boolean>>({});
     const [runValidationMap, setRunValidationMap] = useState<Record<string, ValidationSummary>>({});
@@ -295,25 +297,42 @@ export const TrainSetup = () => {
         setSplitTestPct(next);
     }, []);
 
-    const gpuDevices = gpuSelection === 'dual' ? [0, 1] : [gpuSelection === 'gpu1' ? 1 : 0];
-    const vramScale = gpuSelection === 'dual' ? 2 : 1;
-    const primaryGpu = gpus[0] ?? gpu;
-    const displayMemoryTotal = (primaryGpu.memoryTotal || 0) * vramScale;
-    const displayMemoryUsed = (primaryGpu.memoryUsed || 0) * vramScale;
-    const memoryPct = Math.min(100, (displayMemoryUsed / (displayMemoryTotal || 1)) * 100);
+    const canUseMps = accelerators?.mps_available === true && runtime !== 'docker';
+    const cudaDevices = accelerators?.cuda_devices ?? [];
+    const allCudaDevices = cudaDevices.map((gpu) => gpu.index).join(',');
+    const deviceOptions = [
+        { value: 'auto', label: 'Automatic' },
+        ...(canUseMps ? [{ value: 'mps', label: 'Apple GPU (Metal/MPS)' }] : []),
+        { value: 'cpu', label: 'CPU' },
+        ...cudaDevices.map((gpu) => ({ value: String(gpu.index), label: `GPU ${gpu.index} (${gpu.name})` })),
+        ...(cudaDevices.length > 1 ? [{ value: allCudaDevices, label: 'All CUDA GPUs (Data Parallel)' }] : []),
+    ];
+    const selectedDevice = deviceOptions.find((option) => option.value === deviceSelection) ?? deviceOptions[0];
+    const gpuDevices = /^\d+(,\d+)*$/.test(selectedDevice.value) ? selectedDevice.value.split(',').map(Number) : [];
+    const monitoredDevices = selectedDevice.value === 'auto' ? cudaDevices.slice(0, 1) : cudaDevices.filter((gpu) => gpuDevices.includes(gpu.index));
+    const monitoredGpus = gpus.filter((gpu) => monitoredDevices.some((device) => device.index === gpu.index && device.name === gpu.name));
+    const displayMemoryTotal = monitoredGpus.reduce((total, gpu) => total + gpu.memoryTotal, 0);
+    const displayMemoryUsed = monitoredGpus.reduce((total, gpu) => total + gpu.memoryUsed, 0);
+    const memoryPct = displayMemoryTotal > 0 ? Math.min(100, (displayMemoryUsed / displayMemoryTotal) * 100) : 0;
+    const highBatchSize = monitoredGpus.some((gpu) => gpu.memoryTotal > 0 &&
+        (config.batch_size / monitoredGpus.length) * 0.15 > (gpu.memoryTotal / 1024) * 0.8);
 
     useEffect(() => {
-        if (target === 'local') {
-            const vramRequiredEst = config.batch_size * 0.15;
-            const vramAvailable = ((primaryGpu.memoryTotal || 10) * vramScale) / 1024;
-
-            if (vramRequiredEst > vramAvailable * 0.8) {
-                setAdvice('Warning: High batch size for available VRAM. OOM likely.');
-            } else {
-                setAdvice(null);
-            }
+        if (!isConnected) {
+            setAccelerators(null);
+            return;
         }
-    }, [config.batch_size, primaryGpu.memoryTotal, target, vramScale]);
+        const controller = new AbortController();
+        void fetch(`${ENGINE_HTTP_URL}/capabilities`, { signal: controller.signal })
+            .then((response) => response.ok ? response.json() : null)
+            .then((capabilities: TrainingAccelerators | null) => {
+                if (!controller.signal.aborted) setAccelerators(capabilities);
+            })
+            .catch(() => {
+                if (!controller.signal.aborted) setAccelerators(null);
+            });
+        return () => controller.abort();
+    }, [isConnected]);
 
     useEffect(() => {
         if (!projectId) return;
@@ -540,13 +559,8 @@ export const TrainSetup = () => {
         } else {
             setRuntimeName('');
         }
-        if (Array.isArray(cfg.gpu_devices) && cfg.gpu_devices.length > 1) {
-            setGpuSelection('dual');
-        } else if (Array.isArray(cfg.gpu_devices) && cfg.gpu_devices[0] === 1) {
-            setGpuSelection('gpu1');
-        } else if (Array.isArray(cfg.gpu_devices)) {
-            setGpuSelection('gpu0');
-        }
+        const savedGpuDevices = Array.isArray(cfg.gpu_devices) ? cfg.gpu_devices.join(',') : '';
+        setDeviceSelection(String(cfg.device ?? (savedGpuDevices || 'auto')));
         if (typeof cfg.split_train === 'number') {
             setSplitTrainPct(cfg.split_train);
         }
@@ -718,8 +732,9 @@ export const TrainSetup = () => {
             runtime,
             dataset_format: datasetFormatForTraining,
             dataset_version_id: selectedDatasetVersionId || undefined,
-            gpu_devices: gpuDevices,
-            gpu_mode: gpuSelection === 'dual' ? 'multi' : 'single',
+            device: target === 'local' ? selectedDevice.value : 'auto',
+            gpu_devices: target === 'local' ? gpuDevices : [],
+            gpu_mode: target === 'local' && gpuDevices.length > 1 ? 'multi' : 'single',
             split_train: splitTrainPct,
             split_val: splitValPct,
             split_test: splitTestPct,
@@ -1150,14 +1165,11 @@ export const TrainSetup = () => {
                                         <h4 className="text-sm font-bold mb-2 uppercase tracking-[0.24em] text-secondary">Local Runtime Environment</h4>
                                     </div>
                                     <Select
-                                        label="GPU Selection"
-                                        options={[
-                                            { value: 'gpu0', label: 'GPU 0 (RTX 3090)' },
-                                            { value: 'gpu1', label: 'GPU 1 (RTX 3090)' },
-                                            { value: 'dual', label: 'Both GPUs (Data Parallel)' }
-                                        ]}
-                                        value={gpuSelection}
-                                        onChange={e => setGpuSelection(e.target.value as typeof gpuSelection)}
+                                        aria-label="Training Device"
+                                        label="Training Device"
+                                        options={deviceOptions}
+                                        value={selectedDevice.value}
+                                        onChange={e => setDeviceSelection(e.target.value)}
                                     />
                                     <Select
                                         label="Environment Type"
@@ -1189,17 +1201,12 @@ export const TrainSetup = () => {
                             )}
                         </div>
 
-                        {advice && target === 'local' && (
+                        {highBatchSize && target === 'local' && (
                             <div className="mt-4 p-3 bg-warning/10 border border-warning/30 rounded text-warning text-sm flex items-center gap-2">
-                                <AlertTriangle size={14} /> {advice}
+                                <AlertTriangle size={14} /> High batch size for available VRAM. Reduce it if the run hits a memory error.
                             </div>
                         )}
 
-                        {target === 'local' && !advice && (
-                            <div className="mt-4 p-3 bg-success/10 border border-success/30 rounded text-success text-sm flex items-center gap-2">
-                                <CheckCircle2 size={14} /> Local GPU is adequate for this configuration.
-                            </div>
-                        )}
                     </Card>
                 </div>
 
@@ -1214,13 +1221,17 @@ export const TrainSetup = () => {
                         {target === 'local' ? (
                             <div className="space-y-4">
                                 <div>
-                                    <div className="text-secondary text-xs uppercase tracking-[0.24em]">GPU Selection</div>
-                                    <div className="font-mono">{gpuSelection === 'dual' ? 'GPU 0 + GPU 1' : `GPU ${gpuSelection === 'gpu1' ? 1 : 0}`}</div>
+                                    <div className="text-secondary text-xs uppercase tracking-[0.24em]">Training Device</div>
+                                    <div className="font-mono">
+                                        {selectedDevice.value === 'auto' && canUseMps
+                                            ? 'Automatic (Apple GPU)'
+                                            : selectedDevice.label}
+                                    </div>
                                 </div>
-                                <div>
+                                {displayMemoryTotal > 0 && <div>
                                     <div className="text-secondary text-xs uppercase tracking-[0.24em]">VRAM</div>
                                     <div className="font-mono">{displayMemoryUsed} / {displayMemoryTotal} MB</div>
-                                </div>
+                                </div>}
                                 <div className="h-2 bg-gray-800 rounded overflow-hidden mt-1">
                                     <div
                                         className="h-full bg-accent-primary"

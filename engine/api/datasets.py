@@ -1,13 +1,15 @@
 import asyncio
-from fastapi import APIRouter, HTTPException, BackgroundTasks
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Query
 from fastapi.responses import FileResponse
 import mimetypes
 from pathlib import Path
-from pydantic import BaseModel, Field
-from typing import List, Optional, Literal
+from pydantic import BaseModel, Field, SecretStr
+from typing import Annotated, List, Optional, Literal
 
 from engine.services.dataset_service import dataset_service
 from engine.services.dataset_autolabel_service import dataset_autolabel_service
+from engine.services.dataset_autolabel_detection_service import dataset_autolabel_detection_service
+from engine.services.dataset_labeled_import_service import dataset_labeled_import_service
 from engine.services.dataset_version_service import dataset_version_service
 from engine.io import manifests, paths
 from engine.core.tasks import spawn
@@ -17,6 +19,24 @@ PRECLASSIFY_ENABLED = False
 
 class ImportDatasetRequest(BaseModel):
     path: str
+
+class DatasetCatalogSearchRequest(BaseModel):
+    provider: Literal["ultralytics", "kaggle", "roboflow"]
+    query: str = Field(min_length=1, max_length=200)
+    page: int = Field(default=1, ge=1)
+    api_key: Optional[SecretStr] = None
+
+class DatasetCatalogDownloadRequest(BaseModel):
+    provider: Literal["ultralytics", "kaggle", "roboflow"]
+    owner: str
+    slug: str
+    version: int | None = Field(default=None, ge=1)
+    api_key: Optional[SecretStr] = None
+
+class LabeledDatasetImportRequest(BaseModel):
+    path: str
+    signature: str
+    class_mapping: dict[int, Optional[str]]
 
 class ScanDatasetRequest(BaseModel):
     path: str
@@ -32,6 +52,24 @@ class DatasetClassInput(BaseModel):
 
 class UpdateClassesRequest(BaseModel):
     classes: List[DatasetClassInput]
+
+class UpdateClassColorRequest(BaseModel):
+    color: str
+
+class ExistingClassReference(BaseModel):
+    id: int
+    name: str
+
+class CreateDatasetClassRequest(BaseModel):
+    name: str
+    source_ids: list[int] = Field(default_factory=list)
+    expected_classes: list[ExistingClassReference]
+
+class ReplaceWithModelClassesRequest(BaseModel):
+    engine: Literal["yolo", "football"]
+    model_size: str
+    expected_classes: List[ExistingClassReference]
+    class_names: Optional[List[str]] = None
 
 class UpdateLabelsRequest(BaseModel):
     labels: List[int]
@@ -55,6 +93,7 @@ class UpdateImageStatusRequest(BaseModel):
 
 class IngestDirectoriesRequest(BaseModel):
     paths: List[str]
+    frame_interval: int = 30
 
 class IngestFilesRequest(BaseModel):
     paths: List[str]
@@ -62,6 +101,11 @@ class IngestFilesRequest(BaseModel):
 class IngestVideoRequest(BaseModel):
     path: str
     frame_interval: int
+    max_frames: Optional[int] = None
+
+class IngestVideosRequest(BaseModel):
+    paths: List[str]
+    frame_interval: int = 30
     max_frames: Optional[int] = None
 
 class DeleteImagesRequest(BaseModel):
@@ -102,6 +146,42 @@ class AutoLabelApplyRequest(BaseModel):
     action: Literal["accept", "reject", "clear"] = "accept"
 
 
+class DetectionAutoLabelRunRequest(BaseModel):
+    model_size: str = "nano"
+    engine: str = "yolo"
+    image_ids: List[str] = Field(default_factory=list)
+    only_unlabeled: bool = True
+    min_confidence: float = 0.7
+    iou: float = 0.45
+    class_names: Optional[List[str]] = None
+
+
+class DetectionAutoLabelDownloadRequest(BaseModel):
+    model_size: str = "nano"
+    engine: str = "yolo"
+
+
+class DetectionAutoLabelApplyRequest(BaseModel):
+    model_size: str = "nano"
+    engine: str = "yolo"
+    image_ids: List[str] = Field(default_factory=list)
+    action: Literal["accept", "reject", "clear"] = "accept"
+    # When set, only this box of the image's suggestion is accepted
+    # (used when the user clicks a single dashed box on the canvas).
+    box_index: Optional[int] = None
+    override_class_id: Optional[int] = None
+    expected_suggestion_updated_at: Optional[str] = None
+    class_names: Optional[List[str]] = None
+
+
+class DetectionReviewRequest(BaseModel):
+    model_size: str = "nano"
+    engine: str = "yolo"
+    class_names: Optional[List[str]] = None
+    include_suggestions: bool = True
+    expected_suggestion_updated_at: Optional[str] = None
+
+
 class CreateClassificationDatasetVersionRequest(BaseModel):
     name: Optional[str] = None
     sample_size: Optional[int] = None
@@ -129,6 +209,7 @@ async def list_images(project_id: str, limit: int = 200, offset: int = 0):
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.get("/projects/{project_id}/dataset/images/{image_id}/file")
+@router.head("/projects/{project_id}/dataset/images/{image_id}/file", include_in_schema=False)
 async def get_image_file(project_id: str, image_id: str):
     try:
         image_path = dataset_service.get_image_path(project_id, image_id)
@@ -200,6 +281,40 @@ async def update_dataset_classes(project_id: str, request: UpdateClassesRequest)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+@router.patch("/projects/{project_id}/dataset/classes/{class_id}/color")
+async def update_dataset_class_color(project_id: str, class_id: int, request: UpdateClassColorRequest):
+    try:
+        return dataset_service.update_class_color(project_id, class_id, request.color)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+@router.post("/projects/{project_id}/dataset/classes")
+async def create_dataset_class(project_id: str, request: CreateDatasetClassRequest):
+    try:
+        return dataset_service.create_dataset_class(
+            project_id, request.name, request.source_ids,
+            [{"id": entry.id, "name": entry.name} for entry in request.expected_classes],
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+@router.post("/projects/{project_id}/dataset/classes/use-model")
+async def use_detection_model_classes(project_id: str, request: ReplaceWithModelClassesRequest):
+    try:
+        model = next((
+            entry for entry in dataset_autolabel_detection_service.list_models()
+            if entry["engine"] == request.engine and entry["id"] == request.model_size
+        ), None)
+        if not model or not model.get("classes"):
+            raise ValueError("This model does not have a verified class list.")
+        selected = dataset_autolabel_detection_service.select_model_classes(model["classes"], request.class_names)
+        return dataset_service.replace_detection_model_classes(
+            project_id, selected,
+            [{"id": cls.id, "name": cls.name} for cls in request.expected_classes],
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
 @router.put("/projects/{project_id}/dataset/images/{image_id}/labels")
 async def update_image_labels(project_id: str, image_id: str, request: UpdateLabelsRequest):
     try:
@@ -235,26 +350,84 @@ async def update_image_status(project_id: str, image_id: str, request: UpdateIma
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+@router.put("/projects/{project_id}/dataset/images/{image_id}/review")
+async def save_detection_review(project_id: str, image_id: str, request: DetectionReviewRequest):
+    try:
+        return await dataset_autolabel_detection_service.save_image_review(
+            project_id, image_id, request.model_size, engine=request.engine,
+            class_names=request.class_names, include_suggestions=request.include_suggestions,
+            expected_suggestion_updated_at=request.expected_suggestion_updated_at,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 @router.post("/projects/{project_id}/dataset/ingest/directories")
 async def ingest_directories(project_id: str, request: IngestDirectoriesRequest):
     try:
-        return dataset_service.ingest_directories(project_id, request.paths)
+        return await dataset_service.ingest_directories(project_id, request.paths, request.frame_interval)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/projects/{project_id}/dataset/ingest/files")
 async def ingest_files(project_id: str, request: IngestFilesRequest):
     try:
-        return dataset_service.ingest_files(project_id, request.paths)
+        return await dataset_service.ingest_files(project_id, request.paths)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/projects/{project_id}/dataset/ingest/video")
 async def ingest_video(project_id: str, request: IngestVideoRequest):
     try:
-        return dataset_service.ingest_video(project_id, request.path, request.frame_interval, request.max_frames)
+        return await dataset_service.ingest_video(project_id, request.path, request.frame_interval, request.max_frames)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+@router.post("/projects/{project_id}/dataset/ingest/videos")
+async def ingest_videos(project_id: str, request: IngestVideosRequest):
+    try:
+        return await dataset_service.ingest_videos(project_id, request.paths, request.frame_interval, request.max_frames)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@router.post("/projects/{project_id}/dataset/labeled-import/search")
+async def search_labeled_datasets(project_id: str, request: DatasetCatalogSearchRequest):
+    try:
+        secret = request.api_key.get_secret_value() if request.api_key else None
+        task = dataset_service.get_dataset(project_id)["task"]
+        return await asyncio.to_thread(
+            dataset_labeled_import_service.search, request.provider, request.query, secret, request.page, task,
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+@router.post("/projects/{project_id}/dataset/labeled-import/download")
+async def download_labeled_dataset(project_id: str, request: DatasetCatalogDownloadRequest):
+    try:
+        secret = request.api_key.get_secret_value() if request.api_key else None
+        task = dataset_service.get_dataset(project_id)["task"]
+        return await asyncio.to_thread(
+            dataset_labeled_import_service.download, project_id, request.provider, request.owner, request.slug, secret,
+            task, request.version,
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+@router.post("/projects/{project_id}/dataset/labeled-import/preview")
+async def preview_labeled_dataset(project_id: str, request: ImportDatasetRequest):
+    try:
+        task = dataset_service.get_dataset(project_id)["task"]
+        return await asyncio.to_thread(dataset_labeled_import_service.preview, request.path, task)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+@router.post("/projects/{project_id}/dataset/labeled-import")
+async def import_labeled_dataset(project_id: str, request: LabeledDatasetImportRequest):
+    try:
+        return await dataset_labeled_import_service.import_file(
+            project_id, request.path, request.signature, request.class_mapping,
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @router.post("/projects/{project_id}/dataset/validate")
 async def validate_dataset(project_id: str):
@@ -355,6 +528,100 @@ async def apply_autolabel_classification(project_id: str, request: AutoLabelAppl
             variant_id=request.variant_id,
             image_ids=request.image_ids,
             action=request.action,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/projects/{project_id}/dataset/autolabel/detection/models")
+async def list_autolabel_detection_models(project_id: str):
+    try:
+        models = dataset_autolabel_detection_service.list_models()
+        device = dataset_autolabel_detection_service.get_device_info()
+        return {"models": models, "device": device}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/projects/{project_id}/dataset/autolabel/detection/download")
+async def download_autolabel_detection_model(project_id: str, request: DetectionAutoLabelDownloadRequest):
+    """Download a pre-annotation model on demand (triggered when the user picks it).
+
+    YOLO sizes come from the Ultralytics assets release; the football
+    detector downloads its .pt from Hugging Face (FOOTBALL_MODEL_URL).
+    """
+    try:
+        result = await asyncio.to_thread(
+            dataset_autolabel_detection_service.ensure_model_downloaded,
+            request.model_size,
+            request.engine,
+        )
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/projects/{project_id}/dataset/autolabel/detection/run")
+async def run_autolabel_detection(project_id: str, request: DetectionAutoLabelRunRequest):
+    try:
+        return await dataset_autolabel_detection_service.run_detection_suggestions(
+            project_id=project_id,
+            model_size=request.model_size,
+            image_ids=request.image_ids,
+            only_unlabeled=request.only_unlabeled,
+            min_confidence=request.min_confidence,
+            iou=request.iou,
+            engine=request.engine,
+            class_names=request.class_names,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/projects/{project_id}/dataset/autolabel/detection/suggestions")
+async def list_autolabel_detection_suggestions(
+    project_id: str,
+    model_size: str = "nano",
+    engine: str = "yolo",
+    status: Optional[str] = "pending",
+    only_unlabeled: bool = True,
+    class_names: Annotated[Optional[List[str]], Query()] = None,
+):
+    try:
+        suggestions = await dataset_autolabel_detection_service.get_detection_suggestions_map(
+            project_id=project_id,
+            model_size=model_size,
+            status=status,
+            only_unlabeled=only_unlabeled,
+            engine=engine,
+            class_names=class_names,
+        )
+        return {
+            "project_id": project_id,
+            "model_size": model_size,
+            "engine": engine,
+            "status": status,
+            "only_unlabeled": only_unlabeled,
+            "count": len(suggestions),
+            "suggestions": suggestions,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/projects/{project_id}/dataset/autolabel/detection/apply")
+async def apply_autolabel_detection(project_id: str, request: DetectionAutoLabelApplyRequest):
+    try:
+        return await dataset_autolabel_detection_service.apply_detection_suggestions(
+            project_id=project_id,
+            model_size=request.model_size,
+            image_ids=request.image_ids,
+            action=request.action,
+            box_index=request.box_index,
+            override_class_id=request.override_class_id,
+            expected_suggestion_updated_at=request.expected_suggestion_updated_at,
+            engine=request.engine,
+            class_names=request.class_names,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))

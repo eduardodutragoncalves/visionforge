@@ -322,9 +322,14 @@ class Orchestrator:
                  script_args.extend(["--dataset-version-id", dataset_version_id])
 
              gpu_devices = config.get("gpu_devices")
-             if isinstance(gpu_devices, list) and gpu_devices:
+             device = config.get("device")
+             if isinstance(device, str) and device.strip():
+                 script_args.extend(["--device", device.strip()])
+             elif isinstance(gpu_devices, list) and gpu_devices:
                  device_str = ",".join(str(device) for device in gpu_devices)
                  script_args.extend(["--device", device_str])
+             if config.get("img_size") is not None:
+                 script_args.extend(["--imgsz", str(config["img_size"])])
              
         elif framework == "dummy":
             script_path = os.path.join(os.path.dirname(__file__), "../runners/dummy_runner.py")

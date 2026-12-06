@@ -1,9 +1,13 @@
-import { app, BrowserWindow, shell, ipcMain, dialog } from 'electron'
+import { app, BrowserWindow, shell, ipcMain, dialog, type IpcMainInvokeEvent, type OpenDialogOptions } from 'electron'
 import path from 'node:path'
 import { release } from 'node:os'
 import http from 'node:http'
 import fs from 'node:fs'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
+import { catalogTokenStatus, requestDatasetCatalog, saveCatalogToken } from './datasetCatalog'
+
+app.setName('VisionForge')
 
 if (release().startsWith('6.1')) {
     app.disableHardwareAcceleration()
@@ -15,12 +19,12 @@ if (process.platform === 'win32') {
 const DIST_ELECTRON = path.join(__dirname, '../dist-electron')
 const DIST = path.join(__dirname, '../dist')
 const PUBLIC = app.isPackaged ? DIST : path.join(__dirname, '../public')
+const APP_ICON = path.join(PUBLIC, 'branding', 'ai-brain-icon-256.png')
 
 process.env.DIST_ELECTRON = DIST_ELECTRON
 process.env.DIST = DIST
 process.env.PUBLIC = PUBLIC
 
-const VITE_DEV_SERVER_URL = process.env['VITE_DEV_SERVER_URL']
 const DEFAULT_DEV_SERVER_URL = 'http://127.0.0.1:5173/'
 const isDev = !app.isPackaged
 
@@ -176,15 +180,45 @@ async function handleOpenFiles() {
     return filePaths
 }
 
-async function handleOpenVideo() {
-    const { canceled, filePaths } = await dialog.showOpenDialog({
+async function handleOpenLabeledDataset() {
+    const options: OpenDialogOptions = {
+        title: 'Select a labeled dataset',
         properties: ['openFile'],
-        filters: [{ name: 'Videos', extensions: ['mp4', 'mov', 'avi', 'mkv'] }]
-    })
-    if (canceled) {
-        return null
     }
-    return filePaths[0]
+    if (process.platform !== 'darwin') {
+        options.filters = [{ name: 'Labeled datasets', extensions: ['zip', 'ndjson'] }]
+    }
+    const { canceled, filePaths } = win
+        ? await dialog.showOpenDialog(win, options)
+        : await dialog.showOpenDialog(options)
+    return canceled ? null : filePaths[0] ?? null
+}
+
+async function handleOpenModelWeights() {
+    const options: OpenDialogOptions = { title: 'Select model weights', properties: ['openFile'] }
+    if (process.platform !== 'darwin') {
+        options.filters = [{ name: 'YOLO checkpoints', extensions: ['pt'] }]
+    }
+    const { canceled, filePaths } = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
+    return canceled ? null : filePaths[0] ?? null
+}
+
+const VIDEO_EXTENSIONS = ['mp4', 'mov', 'avi', 'mkv', 'm4v', 'webm', 'mpg', 'mpeg', 'mts', 'm2ts', 'ts', '3gp', 'wmv', 'flv']
+
+async function handleOpenVideos() {
+    const options: OpenDialogOptions = {
+        title: 'Select videos to import',
+        properties: ['openFile', 'multiSelections'],
+    }
+    // macOS can disable selectable videos when the native type filter is used.
+    // The engine checks each selected file and reports any that it skips.
+    if (process.platform !== 'darwin') {
+        options.filters = [{ name: 'Videos', extensions: VIDEO_EXTENSIONS }]
+    }
+    const { canceled, filePaths } = win
+        ? await dialog.showOpenDialog(win, options)
+        : await dialog.showOpenDialog(options)
+    return canceled ? [] : filePaths
 }
 
 async function handleOpenPath(targetPath: string) {
@@ -229,7 +263,8 @@ async function handleReadTextFile(targetPath: string) {
 
 function createWindow() {
     win = new BrowserWindow({
-        icon: path.join(PUBLIC, 'branding', 'ai-brain-icon-256.png'),
+        icon: APP_ICON,
+        title: 'VisionForge',
         width: 1200,
         height: 800,
         frame: false,
@@ -271,6 +306,7 @@ function createWindow() {
     win.once('ready-to-show', () => {
         win?.maximize()
         win?.show()
+        console.log('[VisionForge] Desktop window opened.')
         if (process.env.VITE_OPEN_DEVTOOLS === '1') {
             win?.webContents.openDevTools({ mode: 'detach' })
         }
@@ -283,9 +319,10 @@ function createWindow() {
     win.on('maximize', notifyMaximize)
     win.on('unmaximize', notifyMaximize)
 
-    const devServerUrl = VITE_DEV_SERVER_URL || (isDev ? DEFAULT_DEV_SERVER_URL : '')
-    if (devServerUrl) {
-        win.loadURL(devServerUrl).catch((err) => {
+    if (isDev) {
+        // The Vite plugin can advertise localhost even when it only binds IPv4.
+        // Keep the renderer on the exact interface used by this project's Vite.
+        win.loadURL(DEFAULT_DEV_SERVER_URL).catch((err) => {
             console.error('[renderer] failed to load dev server', err)
         })
     } else {
@@ -295,10 +332,33 @@ function createWindow() {
     }
 }
 
+function assertCatalogSender(event: IpcMainInvokeEvent) {
+    const frame = event.senderFrame
+    const page = isDev ? DEFAULT_DEV_SERVER_URL : pathToFileURL(path.join(DIST, 'index.html')).href
+    if (event.sender !== win?.webContents || !frame || frame.parent || frame.url.split('#')[0] !== page) {
+        throw new Error('This window cannot access dataset catalog settings.')
+    }
+}
+
 app.whenReady().then(() => {
+    app.dock?.setIcon(APP_ICON)
     ipcMain.handle('dialog:openDirectory', handleOpenDirectory)
     ipcMain.handle('dialog:openFiles', handleOpenFiles)
-    ipcMain.handle('dialog:openVideo', handleOpenVideo)
+    ipcMain.handle('dialog:openLabeledDataset', handleOpenLabeledDataset)
+    ipcMain.handle('dialog:openModelWeights', handleOpenModelWeights)
+    ipcMain.handle('dialog:openVideos', handleOpenVideos)
+    ipcMain.handle('dataset-catalog:status', (event) => {
+        assertCatalogSender(event)
+        return catalogTokenStatus()
+    })
+    ipcMain.handle('dataset-catalog:save-token', (event, provider, token) => {
+        assertCatalogSender(event)
+        return saveCatalogToken(provider, token)
+    })
+    ipcMain.handle('dataset-catalog:request', (event, request) => {
+        assertCatalogSender(event)
+        return requestDatasetCatalog(ENGINE_PORT, request)
+    })
     ipcMain.handle('shell:openPath', (_event, targetPath: string) => handleOpenPath(targetPath))
     ipcMain.handle('shell:revealPath', (_event, targetPath: string) => handleRevealPath(targetPath))
     ipcMain.handle('fs:readTextFile', (_event, targetPath: string) => handleReadTextFile(targetPath))
@@ -315,7 +375,7 @@ app.whenReady().then(() => {
     ipcMain.handle('window:close', () => win?.close())
     ipcMain.handle('window:is-maximized', () => win?.isMaximized() ?? false)
     createWindow()
-    startEngine()
+    if (process.env.VISIONFORGE_EXTERNAL_ENGINE !== '1') startEngine()
     app.on('activate', () => {
         if (BrowserWindow.getAllWindows().length === 0) {
             createWindow()

@@ -3,10 +3,12 @@ import asyncio
 import hashlib
 import logging
 import random
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any, Tuple, Optional
+from tempfile import TemporaryDirectory
+from typing import Collection, List, Dict, Any, Tuple, Optional
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from engine.core.events import manager
@@ -16,6 +18,10 @@ from engine.io import paths, manifests
 logger = logging.getLogger("VisionForge.Dataset")
 
 VALID_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm", ".mpg", ".mpeg",
+    ".mts", ".m2ts", ".ts", ".3gp", ".wmv", ".flv",
+}
 DEFAULT_TASK = "classification"
 DEFAULT_FORMAT = "yolo"
 CLASS_COLOR_POOL = [
@@ -245,123 +251,276 @@ class DatasetService:
         paths.ensure_dirs(frames_dir)
         return dataset_dir, images_dir, frames_dir
 
-    def _unique_destination(self, dest_dir: Path, filename: str) -> Path:
+    def _unique_destination(self, dest_dir: Path, filename: str, reserved_paths: Collection[str] = ()) -> Path:
         base = Path(filename).stem
         ext = Path(filename).suffix
         candidate = dest_dir / f"{base}{ext}"
         counter = 1
-        while candidate.exists():
+        while candidate.exists() or str(candidate) in reserved_paths:
             candidate = dest_dir / f"{base}_{counter}{ext}"
             counter += 1
         return candidate
 
-    def _register_source(self, dataset: Dict[str, Any], source_type: str, source_path: str):
+    def _register_source(
+        self, dataset: Dict[str, Any], source_type: str, source_path: str, **metadata: Any
+    ):
         sources = dataset.get("sources", [])
         sources.append({
             "type": source_type,
             "path": source_path,
-            "added_at": _now()
+            "added_at": _now(),
+            **metadata,
         })
         dataset["sources"] = sources
 
-    def _add_images(self, project_id: str, file_paths: List[str], source_type: str, source_path: str) -> Dict[str, Any]:
-        dataset = self._load_or_create_dataset(project_id)
-        dataset_dir, images_dir, _ = self._ensure_dataset_dirs(project_id)
-        existing_paths = {img["path"] for img in dataset.get("images", [])}
-        added = []
-
-        for file_path in file_paths:
-            ext = Path(file_path).suffix.lower()
-            if ext not in VALID_EXTENSIONS:
-                continue
-            destination = self._unique_destination(images_dir, Path(file_path).name)
-            shutil.copy2(file_path, destination)
-            if str(destination) in existing_paths:
-                continue
-            image_entry = {
-                "id": _image_id(str(destination)),
-                "path": str(destination),
-                "split": "unassigned",
-                "labels": [],
-                "boxes": [],
-                "detection_done": False,
-                "is_augmented": False,
-                "augmentation_source_id": None
-            }
-            dataset["images"].append(image_entry)
-            added.append(image_entry)
-            existing_paths.add(str(destination))
-
-        dataset["root_path"] = str(dataset_dir)
-        dataset["updated_at"] = _now()
-        self._register_source(dataset, source_type, source_path)
-        self._save_dataset(project_id, dataset)
-        return {"added": added, "count": len(added), "dataset": dataset}
-
-    def ingest_directories(self, project_id: str, directories: List[str]) -> Dict[str, Any]:
-        files = []
-        for directory in directories:
-            for root, _, filenames in os.walk(directory):
-                for filename in filenames:
-                    ext = Path(filename).suffix.lower()
-                    if ext in VALID_EXTENSIONS:
-                        files.append(os.path.join(root, filename))
-        return self._add_images(project_id, files, "directory", ",".join(directories))
-
-    def ingest_files(self, project_id: str, files: List[str]) -> Dict[str, Any]:
-        return self._add_images(project_id, files, "file", ",".join(files))
-
-    def ingest_video(self, project_id: str, video_path: str, frame_interval: int, max_frames: int | None = None) -> Dict[str, Any]:
+    def _extract_video_frames(
+        self, video: Path, staging_dir: Path, frame_interval: int, max_frames: int | None
+    ) -> List[Path]:
         try:
             import cv2
         except ImportError as exc:
             raise RuntimeError("opencv-python is required for video ingestion") from exc
 
+        capture = cv2.VideoCapture(str(video))
+        frames = []
+        frame_index = 0
+        try:
+            if not capture.isOpened():
+                raise ValueError("Unable to open video.")
+            while True:
+                success, frame = capture.read()
+                if not success:
+                    break
+                if frame_index % frame_interval == 0:
+                    output = staging_dir / f"{video.stem}_{frame_index:06d}.jpg"
+                    if not cv2.imwrite(str(output), frame):
+                        raise OSError("Unable to write a video frame.")
+                    frames.append(output)
+                    if max_frames and len(frames) >= max_frames:
+                        break
+                frame_index += 1
+        finally:
+            capture.release()
+        if not frames:
+            raise ValueError("The video contains no decodable frames.")
+        return frames
+
+    async def _ingest_media(
+        self,
+        project_id: str,
+        source_paths: List[str],
+        source_type: str,
+        frame_interval: int = 30,
+        max_frames: int | None = None,
+    ) -> Dict[str, Any]:
+        dataset_dir, images_dir, frames_dir = self._ensure_dataset_dirs(project_id)
+        frame_interval = max(1, frame_interval)
+        issues: List[Dict[str, str]] = []
+        supported = {
+            "directory": VALID_EXTENSIONS | VIDEO_EXTENSIONS,
+            "file": VALID_EXTENSIONS,
+            "video": VIDEO_EXTENSIONS,
+        }[source_type]
+
+        def stage_media(staging: Path) -> List[Tuple[Path, List[Path]]]:
+            candidates = []
+            for source_path in source_paths:
+                if not source_path.strip():
+                    continue
+                source = Path(source_path)
+                if source_type != "directory":
+                    candidates.append(source)
+                    continue
+                if not source.is_dir():
+                    issues.append({"path": str(source), "message": "Folder not found."})
+                    continue
+                for root, _, filenames in os.walk(source):
+                    candidates.extend(
+                        Path(root) / name for name in filenames if Path(name).suffix.lower() in supported
+                    )
+
+            staged = []
+            for index, candidate in enumerate(dict.fromkeys(candidates)):
+                extension = candidate.suffix.lower()
+                if extension not in supported:
+                    issues.append({"path": str(candidate), "message": "Unsupported file format."})
+                    continue
+                staging_dir = staging / str(index)
+                staging_dir.mkdir()
+                try:
+                    if not candidate.is_file():
+                        raise ValueError("File not found.")
+                    if extension in VIDEO_EXTENSIONS:
+                        files = self._extract_video_frames(candidate, staging_dir, frame_interval, max_frames)
+                    else:
+                        files = [staging_dir / candidate.name]
+                        shutil.copy2(candidate, files[0])
+                    staged.append((candidate, files))
+                except Exception as exc:
+                    issues.append({"path": str(candidate), "message": str(exc)})
+            return staged
+
+        added = []
+        published: List[Path] = []
+        frames_count = 0
+        videos_count = 0
+        with TemporaryDirectory(prefix=".ingest-", dir=dataset_dir.parent) as staging_dir:
+            staged = await asyncio.to_thread(stage_media, Path(staging_dir))
+            # Load the current manifest after background decoding so labeling edits
+            # and other imports completed in the meantime are included in this save.
+            dataset = self._load_or_create_dataset(project_id)
+            dataset_images = dataset.setdefault("images", [])
+            known_paths = {image["path"] for image in dataset_images}
+            try:
+                for candidate, files in staged:
+                    is_video = candidate.suffix.lower() in VIDEO_EXTENSIONS
+                    target_dir = frames_dir if is_video else images_dir
+                    for file in files:
+                        destination = self._unique_destination(target_dir, file.name, known_paths)
+                        file.rename(destination)
+                        published.append(destination)
+                        known_paths.add(str(destination))
+                        added.append({
+                            "id": _image_id(str(destination)),
+                            "path": str(destination),
+                            "split": "unassigned",
+                            "labels": [],
+                            "boxes": [],
+                            "detection_done": False,
+                            "is_augmented": False,
+                            "augmentation_source_id": None,
+                        })
+                    if is_video:
+                        frames_count += len(files)
+                        videos_count += 1
+                        self._register_source(dataset, "video", str(candidate))
+
+                if added:
+                    if source_type == "directory":
+                        folders = dict.fromkeys(Path(path) for path in source_paths if path.strip())
+                        for folder in folders:
+                            if any(candidate.is_relative_to(folder) for candidate, _ in staged):
+                                self._register_source(dataset, "directory", str(folder))
+                    elif source_type == "file":
+                        self._register_source(dataset, source_type, ",".join(source_paths))
+                    dataset_images.extend(added)
+                    dataset["root_path"] = str(dataset_dir)
+                    dataset["updated_at"] = _now()
+                    # One SQLite transaction: if it raises, nothing references the
+                    # published files and the handler below removes them.
+                    self._save_dataset(project_id, dataset)
+            except Exception:
+                for file in published:
+                    try:
+                        file.unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning("Could not clean up uncommitted import file: %s", file, exc_info=True)
+                raise
+
+        return {
+            "added": added,
+            "count": len(added),
+            "images_count": len(added) - frames_count,
+            "frames_count": frames_count,
+            "videos_count": videos_count,
+            "issues": issues,
+            "dataset": dataset,
+        }
+
+    async def ingest_directories(self, project_id: str, directories: List[str], frame_interval: int = 30) -> Dict[str, Any]:
+        return await self._ingest_media(project_id, directories, "directory", frame_interval)
+
+    async def ingest_files(self, project_id: str, files: List[str]) -> Dict[str, Any]:
+        return await self._ingest_media(project_id, files, "file")
+
+    async def ingest_videos(
+        self, project_id: str, videos: List[str], frame_interval: int, max_frames: int | None = None
+    ) -> Dict[str, Any]:
+        return await self._ingest_media(project_id, videos, "video", frame_interval, max_frames)
+
+    async def ingest_video(
+        self, project_id: str, video: str, frame_interval: int, max_frames: int | None = None
+    ) -> Dict[str, Any]:
+        result = await self.ingest_videos(project_id, [video], frame_interval, max_frames)
+        if result["issues"]:
+            raise ValueError(f"{video}: {result['issues'][0]['message']}")
+        return result
+
+    def commit_labeled_import(
+        self,
+        project_id: str,
+        source: str,
+        prepared: List[Tuple[Path, str, List[Dict[str, Any]], bool, List[int]]],
+        class_mapping: Dict[int, Optional[str]],
+        labeled_dataset: Dict[str, Any],
+    ) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
-        dataset_dir, _, frames_dir = self._ensure_dataset_dirs(project_id)
+        task = labeled_dataset["task"]
+        if dataset.get("task") != task:
+            raise ValueError("The project task changed during import. Inspect the dataset again.")
+        dataset_dir, images_dir, _ = self._ensure_dataset_dirs(project_id)
+        classes = dataset.setdefault("classes", [])
+        class_ids = {entry["name"].strip().casefold(): entry["id"] for entry in classes}
+        next_id = self._next_dataset_class_id(dataset)
+        mapped_ids = {}
+        for source_id, target in class_mapping.items():
+            if target is None:
+                continue
+            key = target.casefold()
+            if key not in class_ids:
+                class_ids[key] = next_id
+                classes.append({"id": next_id, "name": target, "color": _assign_color(len(classes))})
+                next_id += 1
+            mapped_ids[source_id] = class_ids[key]
 
-        capture = cv2.VideoCapture(video_path)
-        if not capture.isOpened():
-            raise ValueError(f"Unable to open video: {video_path}")
-
-        frame_count = 0
-        saved_count = 0
-        added_entries = []
-        stem = Path(video_path).stem
-
-        while True:
-            success, frame = capture.read()
-            if not success:
-                break
-            if frame_interval <= 0:
-                frame_interval = 1
-            if frame_count % frame_interval == 0:
-                filename = f"{stem}_{frame_count:06d}.jpg"
-                destination = self._unique_destination(frames_dir, filename)
-                cv2.imwrite(str(destination), frame)
-                image_entry = {
+        images = dataset.setdefault("images", [])
+        known_paths = {image["path"] for image in images}
+        published = []
+        box_count = 0
+        label_count = 0
+        try:
+            for file, split, source_boxes, reviewed, source_labels in prepared:
+                destination = self._unique_destination(images_dir, file.name, known_paths)
+                file.rename(destination)
+                published.append(destination)
+                known_paths.add(str(destination))
+                boxes = [
+                    {**box, "class_id": mapped_ids[box["class_id"]]}
+                    for box in source_boxes if box["class_id"] in mapped_ids
+                ]
+                box_count += len(boxes)
+                labels = sorted({mapped_ids[source_id] for source_id in source_labels if source_id in mapped_ids})
+                label_count += len(labels)
+                images.append({
                     "id": _image_id(str(destination)),
                     "path": str(destination),
-                    "split": "unassigned",
-                    "labels": [],
-                    "boxes": [],
-                    "detection_done": False,
+                    "split": split,
+                    "labels": labels,
+                    "boxes": boxes,
+                    "detection_done": reviewed,
                     "is_augmented": False,
-                    "augmentation_source_id": None
-                }
-                dataset["images"].append(image_entry)
-                added_entries.append(image_entry)
-                saved_count += 1
-                if max_frames and saved_count >= max_frames:
-                    break
-            frame_count += 1
-
-        capture.release()
-        dataset["root_path"] = str(dataset_dir)
-        dataset["updated_at"] = _now()
-        self._register_source(dataset, "video", video_path)
-        self._save_dataset(project_id, dataset)
-        return {"added": added_entries, "count": saved_count, "dataset": dataset}
+                    "augmentation_source_id": None,
+                })
+            dataset["root_path"] = str(dataset_dir)
+            dataset["next_class_id"] = next_id
+            dataset["updated_at"] = _now()
+            self._register_source(dataset, "file", source, labeled_dataset={
+                **labeled_dataset,
+                "image_count": len(published),
+                "box_count": box_count,
+            })
+            self._save_dataset(project_id, dataset)
+        except Exception:
+            for output in published:
+                try:
+                    output.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not clean up uncommitted dataset import file: %s", output, exc_info=True)
+            raise
+        result = {"count": len(published), "boxes": box_count}
+        if task == "classification":
+            result["labels"] = label_count
+        return result
 
     def update_dataset_config(self, project_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
@@ -376,8 +535,10 @@ class DatasetService:
     def update_classes(self, project_id: str, classes: List[Dict[str, Any]]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
         existing = {c["name"]: c for c in dataset.get("classes", [])}
-        # Start fresh ids above both the stored ids and any id the client supplied, so
-        # an auto-assigned id can never collide with an explicit one later in the list.
+        existing_by_id = {c["id"]: c for c in dataset.get("classes", [])}
+        # Start fresh ids above the stored ids, the dataset's high-water mark and any
+        # id the client supplied, so an auto-assigned id can never collide with an
+        # explicit one later in the list (or reuse the id of a merged-away class).
         supplied_ids = []
         for item in classes:
             try:
@@ -385,7 +546,7 @@ class DatasetService:
                     supplied_ids.append(int(item["id"]))
             except (TypeError, ValueError):
                 raise ValueError(f"Invalid class id: {item.get('id')!r}")
-        next_id = max([c["id"] for c in dataset.get("classes", [])] + supplied_ids + [-1]) + 1
+        next_id = max([self._next_dataset_class_id(dataset), *(class_id + 1 for class_id in supplied_ids)])
 
         normalized = []
         used_ids = set()
@@ -406,9 +567,178 @@ class DatasetService:
                 raise ValueError(f"Duplicate class id {class_id} ('{name}')")
             used_ids.add(class_id)
             color = item.get("color") or (existing_class.get("color") if existing_class else None) or _assign_color(idx)
-            normalized.append({"id": class_id, "name": name, "color": color})
+            normalized_class = {"id": class_id, "name": name, "color": color}
+            previous = existing_by_id.get(class_id)
+            if previous and previous.get("merged_from"):
+                normalized_class["merged_from"] = previous["merged_from"]
+            normalized.append(normalized_class)
 
         dataset["classes"] = normalized
+        dataset["next_class_id"] = max([next_id, *(cls["id"] + 1 for cls in normalized)])
+        dataset["updated_at"] = _now()
+        self._save_dataset(project_id, dataset)
+        return dataset
+
+    def create_dataset_class(
+        self, project_id: str, name: str, source_ids: List[int], expected_classes: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        name = name.strip()
+        if not name or len(name) > 120:
+            raise ValueError("Enter a class name with 1–120 characters.")
+        dataset = self._load_or_create_dataset(project_id)
+        classes = dataset.get("classes", [])
+        if [{"id": entry["id"], "name": entry["name"]} for entry in classes] != expected_classes:
+            raise ValueError("The classes changed while this dialog was open. Reopen it and try again.")
+        source_set = set(source_ids)
+        sources = [entry for entry in classes if entry["id"] in source_set]
+        if {entry["id"] for entry in sources} != source_set:
+            raise ValueError("A selected class no longer exists.")
+        retained = [entry for entry in classes if entry["id"] not in source_set]
+        if any(entry["name"].strip().casefold() == name.casefold() for entry in retained):
+            raise ValueError("This class name is already in use. Select that class to migrate it too, or choose another name.")
+
+        target_id = self._next_dataset_class_id(dataset)
+        target = {
+            "id": target_id,
+            "name": name,
+            "color": (sources[0].get("color") if sources else None) or _assign_color(len(retained)),
+        }
+        migrated = 0
+        if sources:
+            merged_from = {}
+            for entry in sources:
+                merged_from[entry["id"]] = {"id": entry["id"], "name": entry["name"]}
+                for previous in entry.get("merged_from", []):
+                    merged_from[previous["id"]] = previous
+            target["merged_from"] = list(merged_from.values())
+            for image in dataset.get("images", []):
+                labels = image.get("labels") or []
+                boxes = image.get("boxes") or []
+                changed_labels = source_set.intersection(labels)
+                changed_boxes = any(box["class_id"] in source_set for box in boxes)
+                if changed_labels:
+                    image["labels"] = sorted({target_id if label in source_set else label for label in labels})
+                if changed_boxes:
+                    for box in boxes:
+                        if box["class_id"] in source_set:
+                            box["class_id"] = target_id
+                migrated += bool(changed_labels or changed_boxes)
+
+        dataset["classes"] = [*retained, target]
+        dataset["next_class_id"] = target_id + 1
+        dataset["updated_at"] = _now()
+        self._save_dataset(project_id, dataset)
+        return {"class": target, "migrated_images": migrated}
+
+    @staticmethod
+    def class_migration_targets(classes: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+        return {entry["id"]: target for target in classes for entry in target.get("merged_from", [])}
+
+    @staticmethod
+    def classes_by_name(classes: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        by_name = {entry["name"].strip().casefold(): entry for entry in classes}
+        for target in classes:
+            for source in target.get("merged_from", []):
+                by_name.setdefault(source["name"].strip().casefold(), target)
+        return by_name
+
+    def update_class_color(self, project_id: str, class_id: int, color: str) -> Dict[str, Any]:
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            raise ValueError("Choose a color in #RRGGBB format.")
+        dataset = self._load_or_create_dataset(project_id)
+        target = next((entry for entry in dataset.get("classes", []) if entry["id"] == class_id), None)
+        if target is None:
+            raise ValueError("This class no longer exists in the project.")
+        color = color.lower()
+        if target.get("color") != color:
+            target["color"] = color
+            dataset["updated_at"] = _now()
+            self._save_dataset(project_id, dataset)
+        return target
+
+    @staticmethod
+    def _next_dataset_class_id(dataset: Dict[str, Any]) -> int:
+        return max([
+            dataset.get("next_class_id", 0),
+            *(cls["id"] + 1 for cls in dataset.get("classes", [])),
+        ])
+
+    def replace_detection_model_classes(
+        self, project_id: str, model_names: List[str], expected_classes: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Replace the list, never reinterpreting or rewriting saved annotations."""
+        dataset = self._load_or_create_dataset(project_id)
+        if dataset.get("task") != "detection":
+            raise ValueError("Model classes can only replace classes in a detection dataset.")
+
+        current = dataset.get("classes", [])
+        snapshot = [{"id": cls["id"], "name": cls["name"]} for cls in current]
+        if snapshot != expected_classes:
+            raise ValueError("Dataset classes changed while you were reviewing them. Reload and try again.")
+
+        native_names = [name.strip() for name in model_names]
+        native_keys = {name.lower() for name in native_names}
+        if not native_names or "" in native_keys or len(native_keys) != len(native_names):
+            raise ValueError("This model does not have a verified, unambiguous class list.")
+
+        used = set()
+        for image in dataset.get("images", []):
+            used.update(image.get("labels") or [])
+            used.update(box["class_id"] for box in (image.get("boxes") or []))
+
+        by_id = {cls["id"]: cls for cls in current}
+        if len(by_id) != len(current):
+            raise ValueError("Dataset classes contain duplicate IDs. Fix them before replacing the class list.")
+        used_groups: Dict[str, List[int]] = {}
+        incompatible = []
+        for class_id in used:
+            if class_id not in by_id:
+                incompatible.append(f"unknown class ID {class_id}")
+                continue
+            cls = by_id[class_id]
+            key = cls["name"].strip().lower()
+            if key not in native_keys:
+                incompatible.append(cls["name"])
+            else:
+                used_groups.setdefault(key, []).append(class_id)
+        for key, ids in used_groups.items():
+            if len(ids) > 1:
+                incompatible.append(f"{key} (multiple IDs)")
+        if incompatible:
+            names = ", ".join(sorted(set(incompatible), key=str.lower))
+            raise ValueError(
+                f"Cannot replace classes: saved annotations use {names}. "
+                "Keep the existing classes, or reclassify those annotations before replacing the list."
+            )
+
+        by_name: Dict[str, Dict[str, Any]] = {}
+        for cls in current:
+            by_name.setdefault(cls["name"].strip().lower(), cls)
+        for key, ids in used_groups.items():
+            by_name[key] = by_id[ids[0]]
+
+        next_id = self._next_dataset_class_id(dataset)
+        replacement = []
+        for index, name in enumerate(native_names):
+            existing = by_name.get(name.lower())
+            if existing is not None:
+                class_id = existing["id"]
+            else:
+                class_id = next_id
+                next_id += 1
+            replacement_class = {
+                "id": class_id,
+                "name": name,
+                "color": (existing or {}).get("color") or _assign_color(index),
+            }
+            if existing and existing.get("merged_from"):
+                replacement_class["merged_from"] = existing["merged_from"]
+            replacement.append(replacement_class)
+
+        if replacement == current:
+            return dataset
+        dataset["classes"] = replacement
+        dataset["next_class_id"] = next_id
         dataset["updated_at"] = _now()
         self._save_dataset(project_id, dataset)
         return dataset
@@ -431,21 +761,27 @@ class DatasetService:
 
     def update_image_labels(self, project_id: str, image_id: str, labels: List[int]) -> Dict[str, Any]:
         self._ensure_dataset_exists(project_id)
-        image = dataset_repository.set_image_labels(project_id, image_id, labels)
+        migrated = self.class_migration_targets(dataset_repository.get_classes(project_id))
+        resolved = sorted({migrated[label]["id"] if label in migrated else label for label in labels})
+        image = dataset_repository.set_image_labels(project_id, image_id, resolved)
         if image is None:
             raise ValueError("Image not found")
         return image
 
     def update_images_labels(self, project_id: str, image_ids: List[str], labels: List[int]) -> Dict[str, Any]:
         self._ensure_dataset_exists(project_id)
-        updated = dataset_repository.set_images_labels(project_id, image_ids, labels)
+        migrated = self.class_migration_targets(dataset_repository.get_classes(project_id))
+        resolved = sorted({migrated[label]["id"] if label in migrated else label for label in labels})
+        updated = dataset_repository.set_images_labels(project_id, image_ids, resolved)
         return {"updated": updated}
 
     def apply_classification_assignments(self, project_id: str, assignments: Dict[str, int]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
         images = dataset.get("images", [])
         images_by_id = {str(image.get("id") or ""): image for image in images}
-        valid_class_ids = {int(cls.get("id")) for cls in (dataset.get("classes") or []) if "id" in cls}
+        classes = dataset.get("classes") or []
+        valid_class_ids = {int(cls.get("id")) for cls in classes if "id" in cls}
+        migrated = self.class_migration_targets(classes)
 
         updated_ids: List[str] = []
         missing = 0
@@ -462,6 +798,8 @@ class DatasetService:
             except Exception:
                 invalid_class += 1
                 continue
+            if normalized_class_id in migrated:
+                normalized_class_id = migrated[normalized_class_id]["id"]
             if normalized_class_id not in valid_class_ids:
                 invalid_class += 1
                 continue
@@ -485,13 +823,14 @@ class DatasetService:
 
     def update_image_boxes(self, project_id: str, image_id: str, boxes: List[Dict[str, Any]]) -> Dict[str, Any]:
         self._ensure_dataset_exists(project_id)
+        migrated = self.class_migration_targets(dataset_repository.get_classes(project_id))
 
         def _clamp(value: float) -> float:
             return max(0.0, min(1.0, value))
 
         normalized_boxes = [
             {
-                "class_id": int(box["class_id"]),
+                "class_id": migrated[int(box["class_id"])]["id"] if int(box["class_id"]) in migrated else int(box["class_id"]),
                 "x": _clamp(float(box["x"])),
                 "y": _clamp(float(box["y"])),
                 "w": _clamp(float(box["w"])),
@@ -667,6 +1006,7 @@ class DatasetService:
                 await asyncio.sleep(0)
 
         if generated_images:
+            dataset = self._load_or_create_dataset(project_id)
             dataset["images"].extend(generated_images)
             dataset["updated_at"] = _now()
             self._save_dataset(project_id, dataset)
@@ -704,36 +1044,51 @@ class DatasetService:
         dataset = self._load_or_create_dataset(project_id)
         images = dataset.get("images", [])
         images_by_id = {image["id"]: image for image in images}
-        dataset_dir = paths.get_project_dataset_dir(project_id).resolve()
-
-        deleted_ids = []
-        missing_ids = []
-
-        for image_id in image_ids:
-            target = images_by_id.get(image_id)
-            if not target:
-                missing_ids.append(image_id)
-                continue
-            image_path = Path(target["path"])
-            resolved_path = image_path.resolve()
-            if resolved_path.is_relative_to(dataset_dir) and resolved_path.exists():
-                try:
-                    resolved_path.unlink()
-                except OSError:
-                    logger.warning("Unable to delete image file: %s", resolved_path)
-            self._cleanup_thumbnail_cache(project_id, image_id)
-            deleted_ids.append(image_id)
+        requested_ids = list(dict.fromkeys(image_ids))
+        deleted_ids = [image_id for image_id in requested_ids if image_id in images_by_id]
+        missing_ids = [image_id for image_id in requested_ids if image_id not in images_by_id]
+        cleanup_failed_ids = []
 
         if deleted_ids:
-            dataset["images"] = [img for img in images if img["id"] not in set(deleted_ids)]
+            deleted_set = set(deleted_ids)
+            remaining = [image for image in images if image["id"] not in deleted_set]
+            dataset_dir = paths.get_project_dataset_dir(project_id).resolve()
+            kept_paths = {Path(image["path"]).resolve() for image in remaining}
+            cleanup = {
+                image_id: Path(images_by_id[image_id]["path"]).resolve() for image_id in deleted_ids
+            }
+            dataset["images"] = remaining
             dataset["updated_at"] = _now()
+            # Never remove bytes before the deletion is committed; a failed save
+            # rolls back and raises here, before any file is touched.
             self._save_dataset(project_id, dataset)
+
+            failed_paths = set()
+            for image_path in set(cleanup.values()):
+                if image_path in kept_paths or not image_path.is_relative_to(dataset_dir):
+                    continue
+                try:
+                    if image_path.is_file():
+                        image_path.unlink(missing_ok=True)
+                except OSError:
+                    failed_paths.add(image_path)
+                    logger.warning("Unable to delete image file: %s", image_path, exc_info=True)
+            cleanup_failed_ids = [image_id for image_id, path in cleanup.items() if path in failed_paths]
+            for image_id in deleted_ids:
+                try:
+                    self._cleanup_thumbnail_cache(project_id, image_id)
+                except OSError:
+                    logger.warning("Unable to clean thumbnail for deleted image %s", image_id, exc_info=True)
 
         return {
             "deleted": len(deleted_ids),
             "missing": len(missing_ids),
             "deleted_ids": deleted_ids,
-            "missing_ids": missing_ids
+            "missing_ids": missing_ids,
+            # Kept for API compatibility: persistence is transactional, so file
+            # cleanup is never deferred after an ambiguous save any more.
+            "cleanup_deferred": False,
+            "cleanup_failed_ids": cleanup_failed_ids,
         }
 
     async def validate_current_dataset(self, project_id: str):
@@ -763,7 +1118,7 @@ class DatasetService:
         if str(path) not in project.get("datasets", []):
             project["datasets"] = list(set(project.get("datasets", []) + [str(path)]))
             manifests.save_manifest(manifest_path, project, "project")
-        result = self.ingest_directories(project_id, [str(path)])
+        result = await self.ingest_directories(project_id, [str(path)])
         return {"status": "imported", "access_path": str(path), "count": result["count"]}
 
     async def scan_dataset(self, project_id: str, directory_path: str):
