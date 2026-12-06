@@ -1,13 +1,22 @@
+import asyncio
+
 from fastapi import APIRouter
 from pydantic import BaseModel
 from typing import List
-from engine.services.gpu_stats import get_gpu_stats
+from engine.services.training_devices import get_training_accelerators
 
 router = APIRouter()
+
+class CudaDeviceResponse(BaseModel):
+    index: int
+    name: str
+
 
 class CapabilityResponse(BaseModel):
     gpu_available: bool
     gpu_name: str
+    mps_available: bool
+    cuda_devices: List[CudaDeviceResponse]
     frameworks: List[str]
     version: str
 
@@ -19,11 +28,15 @@ async def get_health():
 @router.get("/capabilities", response_model=CapabilityResponse)
 async def get_capabilities():
     """Runtime capabilities detected from the current engine host."""
-    gpu_stats = get_gpu_stats()
-    primary_gpu = gpu_stats[0] if gpu_stats else None
+    mps_available, cuda_devices = await asyncio.to_thread(get_training_accelerators)
+    gpu_name = "Apple GPU (Metal/MPS)" if mps_available else "No GPU detected"
+    if cuda_devices:
+        gpu_name = cuda_devices[0]["name"]
     return {
-        "gpu_available": len(gpu_stats) > 0,
-        "gpu_name": (primary_gpu or {}).get("name", "No GPU detected"),
+        "gpu_available": bool(cuda_devices) or mps_available,
+        "gpu_name": gpu_name,
+        "mps_available": mps_available,
+        "cuda_devices": cuda_devices,
         "frameworks": ["ultralytics"],
         "version": "0.1.0"
     }

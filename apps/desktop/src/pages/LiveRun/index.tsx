@@ -9,6 +9,13 @@ import { Button } from '../../components/ui/Button';
 import { StatusPill } from '../../components/ui/StatusPill';
 import { ENGINE_HTTP_URL } from '../../lib/engine';
 
+const deviceLabels: Record<string, string> = {
+    mps: 'Apple GPU (Metal/MPS)',
+    cpu: 'CPU',
+    cuda: 'CUDA',
+    auto: 'Automatic',
+};
+
 const formatDuration = (seconds: number | null | undefined) => {
     if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '---';
     const total = Math.max(0, Math.floor(seconds));
@@ -59,6 +66,8 @@ export const LiveRun = () => {
     const currentEpoch = run?.currentEpoch ?? 0;
     const totalEpochs = run?.totalEpochs ?? 0;
     const config = run?.config ?? {};
+    const device = config.device;
+    const deviceLabel = typeof device === 'string' ? deviceLabels[device] : undefined;
     const runName = run?.name ?? '';
     const modelName = String(config.base_model || config.model || '').toLowerCase();
     const configuredTask = String(config.task || '').toLowerCase();
@@ -106,7 +115,9 @@ export const LiveRun = () => {
                     ? `${config.split_train ?? 0}% / ${config.split_val ?? 0}% / ${config.split_test ?? 0}%`
                     : undefined
         },
-        { label: 'GPU', value: Array.isArray(config.gpu_devices) ? config.gpu_devices.join(', ') : undefined },
+        { label: 'Device', value: deviceLabel },
+        { label: 'CUDA GPUs', value: typeof device === 'string' && /^\d+(,\d+)*$/.test(device)
+            ? device : Array.isArray(config.gpu_devices) ? config.gpu_devices.join(', ') : undefined },
         { label: 'Conda Env', value: config.runtime_config?.conda_env },
         { label: 'Docker Image', value: config.runtime_config?.docker_image }
     ].filter((item) => item.value !== undefined && item.value !== null && item.value !== '');
@@ -248,7 +259,11 @@ export const LiveRun = () => {
                 <Card className="h-full min-h-0 flex flex-col overflow-hidden">
                     <h3 className="mb-3">GPU Usage</h3>
                     <div className="flex-1 min-h-0">
-                        <GpuCharts
+                        {device === 'mps' || device === 'cpu' ? (
+                            <p className="text-sm text-secondary">
+                                {device === 'mps' ? 'Live GPU utilization is unavailable for Metal.' : 'This run uses the CPU.'}
+                            </p>
+                        ) : <GpuCharts
                             compact
                             chartHeight={72}
                             visibleGpuIndices={
@@ -256,7 +271,7 @@ export const LiveRun = () => {
                                     ? config.gpu_devices.map((value: any) => Number(value)).filter((value: number) => Number.isFinite(value))
                                     : undefined
                             }
-                        />
+                        />}
                     </div>
                 </Card>
             </div>

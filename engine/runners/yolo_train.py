@@ -14,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from engine.io import manifests
+from engine.services.training_devices import is_mps_available, resolve_training_device
 
 # Redirect stdout to ensure we catch everything, though we will print specifically for events
 # We need to ensure we don't mix up Ultralytics logs with our JSON events if possible
@@ -39,6 +40,7 @@ def main():
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--model", type=str, default="yolov8n.pt")
     parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--split-train", type=float, default=None)
     parser.add_argument("--split-val", type=float, default=None)
     parser.add_argument("--split-test", type=float, default=None)
@@ -56,17 +58,28 @@ def main():
     checkpoints_dir = run_dir / "checkpoints"
     checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
-    emit_event("train/started", {
-        "run_id": args.run_id,
-        "config": vars(args)
-    })
-
+    if sys.platform == "darwin":
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     try:
         import torch
         from ultralytics import YOLO
     except ImportError:
         emit_event("train/failed", {"error": "Ultralytics/Torch not installed"})
         sys.exit(1)
+
+    requested_device = args.device or "auto"
+    args.device = resolve_training_device(
+        requested_device, cuda_available=torch.cuda.is_available(), mps_available=is_mps_available(torch)
+    )
+    emit_event("train/started", {
+        "run_id": args.run_id,
+        "total_epochs": args.epochs,
+        "config": vars(args),
+    })
+    emit_event("train/logs", {
+        "level": "INFO",
+        "message": f"Training device: {args.device} (requested: {requested_device}).",
+    })
 
     # 1. Prepare Dataset
     dataset_path = Path(args.dataset_path)
@@ -550,7 +563,8 @@ def main():
             name="yolo_run",
             epochs=args.epochs,
             batch=args.batch,
-            device=args.device,
+            device=None if args.device == "cuda" else args.device,
+            imgsz=args.imgsz,
             task=task,
             exist_ok=True,
             verbose=True
