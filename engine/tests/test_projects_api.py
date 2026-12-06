@@ -67,3 +67,18 @@ def test_list_projects_sorts_newest_first(client):
         key=lambda pid: next(p["created_at"] for p in listed if p["id"] == pid),
         reverse=True,
     )
+
+
+def test_project_cover_is_its_first_image_and_absent_while_empty(client, project, sample_images):
+    """The project card shows a dataset image, or a default one for an empty project."""
+    assert project["cover_image_id"] is None
+
+    added = client.post(f"/projects/{project['id']}/dataset/ingest/files", json={"paths": sample_images}).json()
+
+    listed = next(entry for entry in client.get("/projects").json() if entry["id"] == project["id"])
+    assert listed["cover_image_id"] == added["added"][0]["id"]
+    thumbnail = client.get(
+        f"/projects/{project['id']}/dataset/images/{listed['cover_image_id']}/thumbnail", params={"size": 512}
+    )
+    assert thumbnail.status_code == 200
+    assert thumbnail.headers["content-type"].startswith("image/")

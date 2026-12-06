@@ -410,7 +410,7 @@ class DatasetRepository(BaseRepository):
             ).fetchone()
         return int(row["total"])
 
-    def stats(self, project_id: str, task: str) -> Dict[str, int]:
+    def stats(self, project_id: str, task: str) -> Dict[str, Any]:
         """Counts for the project overview, computed in SQL instead of in Python."""
         with self.connection() as conn:
             images_total = conn.execute(
@@ -422,6 +422,14 @@ class DatasetRepository(BaseRepository):
             sources_total = conn.execute(
                 "SELECT COUNT(*) AS c FROM dataset_sources WHERE project_id = ?", (project_id,)
             ).fetchone()["c"]
+
+            # The image that represents the project on its card: the first original
+            # one, falling back to an augmented copy only if nothing else exists.
+            cover = conn.execute(
+                "SELECT image_id FROM dataset_images WHERE project_id = ? "
+                "ORDER BY is_augmented, image_index, image_id LIMIT 1",
+                (project_id,),
+            ).fetchone()
 
             if task == "detection":
                 labels_total = conn.execute(
@@ -441,6 +449,7 @@ class DatasetRepository(BaseRepository):
                 ).fetchone()["c"]
 
         return {
+            "cover_image_id": cover["image_id"] if cover else None,
             "images_total": int(images_total),
             "labeled_images": int(labeled_images),
             "labels_total": int(labels_total),

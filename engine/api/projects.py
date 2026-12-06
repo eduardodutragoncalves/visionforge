@@ -30,6 +30,7 @@ class ProjectResponse(BaseModel):
     updated_at: str
     datasets: List[str]
     images_total: int = 0
+    cover_image_id: Optional[str] = None
     labeled_images: int = 0
     labels_total: int = 0
     classes_total: int = 0
@@ -55,6 +56,7 @@ def _compute_dataset_stats(project_id: str, analysis_type: str) -> Dict[str, Any
     meta = dataset_repository.get_meta(project_id)
     if meta is None:
         return {
+            "cover_image_id": None,
             "images_total": 0,
             "labeled_images": 0,
             "labels_total": 0,
@@ -111,6 +113,7 @@ def _compute_run_stats(project_id: str) -> Dict[str, Any]:
 
 def _compute_project_stats(project_id: str, analysis_type: str) -> dict:
     stats = {
+        "cover_image_id": None,
         "images_total": 0,
         "labeled_images": 0,
         "labels_total": 0,
@@ -133,7 +136,7 @@ def _attach_stats(data: dict) -> dict:
 
 @router.get("/projects", response_model=List[ProjectResponse])
 async def list_projects():
-    cache_key = "api:projects:list:v1"
+    cache_key = "api:projects:list:v2"
     signature = sqlite_cache_service.projects_signature()
     cached_payload = sqlite_cache_service.get_payload(cache_key, signature)
     if isinstance(cached_payload, list):

@@ -254,6 +254,7 @@ def test_delete_removes_the_whole_dataset(seeded):
 def test_stats_for_classification_counts_labels(seeded):
     stats = repo.stats(seeded, "classification")
     assert stats == {
+        "cover_image_id": "img_a",
         "images_total": 3,
         "labeled_images": 1,
         "labels_total": 2,
@@ -270,6 +271,7 @@ def test_stats_for_detection_counts_boxes(seeded):
 
 def test_stats_for_unknown_project_is_zeroed(isolated_workspace):
     stats = repo.stats("ghost", "classification")
+    assert stats.pop("cover_image_id") is None
     assert all(value == 0 for value in stats.values())
 
 
