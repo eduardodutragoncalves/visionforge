@@ -352,6 +352,7 @@ function createWindow() {
   win.webContents.on("did-finish-load", applyDisplayZoom);
   win.on("moved", applyDisplayZoom);
   win.on("maximize", applyDisplayZoom);
+  electron.screen.removeListener("display-metrics-changed", applyDisplayZoom);
   electron.screen.on("display-metrics-changed", applyDisplayZoom);
   if (isDev) {
     win.loadURL(DEFAULT_DEV_SERVER_URL).catch((err) => {
