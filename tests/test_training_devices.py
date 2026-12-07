@@ -33,6 +33,27 @@ class TrainingDeviceTests(unittest.IsolatedAsyncioTestCase):
             "auto", cuda_available=True, mps_available=False
         ), "cuda")
 
+    def test_cuda_memory_errors_are_recognised(self):
+        for message in (
+            "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 12.50 GiB.",
+            "RuntimeError: CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`",
+            "RuntimeError: cuDNN error: CUDNN_STATUS_ALLOC_FAILED",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(training_devices.is_cuda_memory_error(message))
+        for message in (
+            "WARNING CUDA out of memory with batch=80. Reducing to batch=40 and retrying (1/3).",
+            "RuntimeError: CUDA error: device-side assert triggered",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(training_devices.is_cuda_memory_error(message))
+
+    def test_only_several_cuda_indices_count_as_multi_gpu(self):
+        self.assertTrue(training_devices.is_multi_gpu_device("0,1"))
+        for device in ("0", "cuda", "cpu", "mps", None):
+            with self.subTest(device=device):
+                self.assertFalse(training_devices.is_multi_gpu_device(device))
+
     async def test_capabilities_report_metal_without_cuda_devices(self):
         torch = SimpleNamespace(
             cuda=SimpleNamespace(is_available=lambda: False),

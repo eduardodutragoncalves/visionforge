@@ -16,6 +16,7 @@ from engine.io import paths, manifests
 from engine.orchestrator.post_processor import handle_training_completion
 from engine.orchestrator.runtimes import RuntimeBuilder
 from engine.services.gpu_stats import get_gpu_stats
+from engine.services.training_devices import CUDA_MEMORY_ERROR, is_cuda_memory_error
 
 logger = logging.getLogger("VisionForge.Orchestrator")
 
@@ -374,6 +375,9 @@ class Orchestrator:
         # In some multi-GPU Ultralytics modes, python callbacks that emit VF_EVENT metrics
         # may not run in the parent process. Keep a log-based fallback parser for progress.
         saw_vf_metrics = False
+        # What the run said about its own failure, kept for run.json and the UI.
+        runner_error: Optional[str] = None
+        memory_error_seen = False
         fallback_last_epoch = 0
         fallback_last_loss: Optional[float] = None
         fallback_last_accuracy: Optional[float] = None
@@ -399,6 +403,7 @@ class Orchestrator:
             
             async def read_stream(stream, is_stderr=False):
                 nonlocal saw_vf_metrics, fallback_last_epoch, fallback_last_loss, fallback_last_accuracy
+                nonlocal runner_error, memory_error_seen
                 nonlocal fallback_last_map50, fallback_last_map5095, fallback_last_precision, fallback_last_recall
                 while True:
                     line = await stream.readline()
@@ -429,13 +434,19 @@ class Orchestrator:
                                 saw_vf_metrics = True
                                 f_metrics.write(json.dumps(payload) + "\n")
                                 f_metrics.flush()
-                            
+                            elif event_type == "train/started" and payload.get("metrics_source") == "runner":
+                                saw_vf_metrics = True
+                            elif event_type == "train/failed" and payload.get("error"):
+                                runner_error = str(payload["error"])
+
                             # Broadcast to UI
                             await manager.broadcast(event_type, payload)
                             
                         except json.JSONDecodeError:
                             logger.error(f"Failed to parse event: {decoded_line}")
                     else:
+                        if is_cuda_memory_error(decoded_line):
+                            memory_error_seen = True
                         # Broadcast inputs from stdout (YOLO logs) to UI logs too
                         if not is_stderr:
                              # Limit chatter? For now send all
@@ -584,11 +595,21 @@ class Orchestrator:
 
                 await manager.broadcast("train/completed", {"run_id": run_id, "exit_code": 0})
             else:
+                error = runner_error or f"exit_code={exit_code}"
+                if memory_error_seen and error != CUDA_MEMORY_ERROR:
+                    # A multi-GPU worker ran out of memory: the runner only sees its
+                    # subprocess exit, so the cause is taken from the log.
+                    error = CUDA_MEMORY_ERROR
+                    await manager.broadcast("train/logs", {
+                        "run_id": run_id, "project_id": project_id, "level": "ERROR", "message": error,
+                    })
                 self._update_run_status(run_json_path, "failed", {
                     "failed_at": datetime.now().isoformat(),
-                    "error": f"exit_code={exit_code}"
+                    "error": error
                 })
-                await manager.broadcast("train/failed", {"run_id": run_id, "exit_code": exit_code})
+                await manager.broadcast("train/failed", {
+                    "run_id": run_id, "project_id": project_id, "exit_code": exit_code, "error": error,
+                })
 
     async def _run_export_job(self, project_id: str, run_id: str, config: Dict):
         variant_id = config.get("variant_id")

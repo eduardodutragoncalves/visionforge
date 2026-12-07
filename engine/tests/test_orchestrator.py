@@ -95,6 +95,36 @@ async def test_training_without_a_dataset_reports_failure_to_the_ui(client, proj
     assert _run_status(project["id"], run_id) == "failed"
 
 
+async def test_out_of_memory_in_a_worker_log_becomes_the_run_error(client, project, events, monkeypatch):
+    """A multi-GPU worker that runs out of memory only shows up as a traceback in the
+    log; the run used to be recorded as a bare `exit_code=1`."""
+    from engine.orchestrator import orchestrator
+    from engine.orchestrator.runtimes import RuntimeBuilder
+    from engine.services.training_devices import CUDA_MEMORY_ERROR
+
+    script = textwrap.dedent("""
+        import sys
+        print("[rank1]: RuntimeError: CUDA error: CUBLAS_STATUS_ALLOC_FAILED", file=sys.stderr)
+        sys.exit(1)
+    """)
+    monkeypatch.setattr(
+        RuntimeBuilder, "build_command",
+        staticmethod(lambda *args, **kwargs: ([sys.executable, "-c", script], None, None)),
+    )
+    job = _queued_job(client, project["id"], framework="dummy")
+    run_id = job["run_id"]
+
+    await orchestrator._run_job(job)
+
+    failed = [payload for name, payload in events if name == "train/failed"]
+    assert failed[-1]["error"] == CUDA_MEMORY_ERROR
+    assert {"run_id": run_id, "project_id": project["id"], "level": "ERROR", "message": CUDA_MEMORY_ERROR} in [
+        payload for name, payload in events if name == "train/logs"
+    ]
+    run = manifests.load_manifest(paths.get_run_dir(project["id"], run_id) / "run.json")
+    assert run["status"] == "failed" and run["error"] == CUDA_MEMORY_ERROR
+
+
 async def test_job_crash_marks_run_failed_and_notifies(client, project, events):
     from engine.orchestrator import orchestrator
 

@@ -1,8 +1,10 @@
 import sys
 import os
+import csv
 import json
 import time
 import argparse
+import threading
 import yaml
 import traceback
 import shutil
@@ -15,11 +17,22 @@ if str(REPO_ROOT) not in sys.path:
 from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import manifests
 from engine.io import paths as vf_paths
-from engine.services.training_devices import is_mps_available, resolve_training_device
+from engine.services.training_devices import (
+    CUDA_MEMORY_ERROR,
+    is_cuda_memory_error,
+    is_mps_available,
+    is_multi_gpu_device,
+    resolve_training_device,
+)
 
 # Redirect stdout to ensure we catch everything, though we will print specifically for events
 # We need to ensure we don't mix up Ultralytics logs with our JSON events if possible
 # Ultralytics logs to stdout/stderr. We will use a unique prefix VF_EVENT:
+
+# Multi-GPU workers share this stdout and leave their progress bar on an unfinished
+# line; events then start with a newline so they still begin a line of their own.
+_EVENT_PREFIX = ""
+
 
 def emit_event(event_type, payload):
     envelope = {
@@ -27,7 +40,7 @@ def emit_event(event_type, payload):
         "payload": payload,
         "timestamp": time.time()
     }
-    print(f"VF_EVENT: {json.dumps(envelope)}", flush=True)
+    print(f"{_EVENT_PREFIX}VF_EVENT: {json.dumps(envelope)}", flush=True)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -76,6 +89,8 @@ def main():
         "run_id": args.run_id,
         "total_epochs": args.epochs,
         "config": vars(args),
+        # Tells the orchestrator not to guess metrics from the console output.
+        "metrics_source": "runner",
     })
     emit_event("train/logs", {
         "level": "INFO",
@@ -541,6 +556,88 @@ def main():
             "level": "INFO"
         })
 
+    # Multi-GPU training runs in a DDP subprocess that Ultralytics builds from the
+    # trainer arguments alone, so the callback above never fires there. Each
+    # finished epoch is read from the results.csv the subprocess writes instead.
+    results_csv_path = run_dir / "yolo_run" / "results.csv"
+    csv_epochs_emitted = 0
+    csv_last_metrics = {}
+
+    def _csv_number(row, *keys):
+        for key in keys:
+            try:
+                return float(row[key])
+            except (KeyError, TypeError, ValueError):
+                continue
+        return None
+
+    def emit_results_csv_epochs():
+        nonlocal csv_epochs_emitted, csv_last_metrics
+        try:
+            with open(results_csv_path, newline="") as handle:
+                rows = [
+                    {(key or "").strip(): (value or "").strip() for key, value in row.items()}
+                    for row in csv.DictReader(handle)
+                ]
+        except OSError:
+            return
+        for row in rows:
+            epoch = _csv_number(row, "epoch")
+            if epoch is None or int(epoch) <= csv_epochs_emitted:
+                continue
+            loss_key = next((key for key in row if key.startswith("train/")), None)
+            loss_value = _csv_number(row, loss_key)
+            parsed_metrics = {
+                "epoch": int(epoch),
+                "total_epochs": args.epochs,
+                "loss": loss_value if loss_value is not None else 0.0,
+            }
+            if task == "classify":
+                names = {
+                    "accuracy": ("metrics/accuracy_top1", "metrics/accuracy"),
+                    "accuracy_top5": ("metrics/accuracy_top5",),
+                }
+            else:
+                names = {
+                    "map50": ("metrics/mAP50(B)",),
+                    "map5095": ("metrics/mAP50-95(B)",),
+                    "precision": ("metrics/precision(B)",),
+                    "recall": ("metrics/recall(B)",),
+                }
+            for name, keys in names.items():
+                value = _csv_number(row, *keys)
+                parsed_metrics[name] = value if value is not None else 0
+            csv_epochs_emitted = int(epoch)
+            csv_last_metrics = parsed_metrics
+            emit_event("train/metrics", parsed_metrics)
+            emit_event("train/logs", {
+                "message": f"Epoch {int(epoch)} completed. Loss: {parsed_metrics['loss']:.4f}",
+                "level": "INFO"
+            })
+
+    multi_gpu = is_multi_gpu_device(args.device)
+    if multi_gpu:
+        global _EVENT_PREFIX
+        _EVENT_PREFIX = "\n"
+    csv_watch_stop = threading.Event()
+
+    def watch_results_csv():
+        while not csv_watch_stop.wait(1.0):
+            emit_results_csv_epochs()
+
+    def fail_out_of_memory():
+        emit_event("train/oom_detected", {
+            "batch_size": args.batch,
+            "suggtestions": [
+                "Reduce batch size (currently " + str(args.batch) + ")",
+                "Reduce image size (imgsz)",
+                "Enable Automatic Mixed Precision (AMP)"
+            ]
+        })
+        emit_event("train/logs", {"message": CUDA_MEMORY_ERROR, "level": "ERROR"})
+        emit_event("train/failed", {"error": CUDA_MEMORY_ERROR})
+        sys.exit(1)
+
     # 3. Training
     try:
         model_name = args.model
@@ -557,22 +654,33 @@ def main():
             model.task = model_task_normalized
         
         # Register hooks
-        model.add_callback("on_train_epoch_end", on_train_epoch_end)
+        csv_watcher = None
+        if multi_gpu:
+            csv_watcher = threading.Thread(target=watch_results_csv, daemon=True)
+            csv_watcher.start()
+        else:
+            model.add_callback("on_train_epoch_end", on_train_epoch_end)
 
         print("Starting Ultralytics Training...", flush=True)
-        
-        results = model.train(
-            data=str(data_root) if task == "classify" else str(data_yaml_path),
-            project=str(run_dir),
-            name="yolo_run",
-            epochs=args.epochs,
-            batch=args.batch,
-            device=None if args.device == "cuda" else args.device,
-            imgsz=args.imgsz,
-            task=task,
-            exist_ok=True,
-            verbose=True
-        )
+
+        try:
+            results = model.train(
+                data=str(data_root) if task == "classify" else str(data_yaml_path),
+                project=str(run_dir),
+                name="yolo_run",
+                epochs=args.epochs,
+                batch=args.batch,
+                device=None if args.device == "cuda" else args.device,
+                imgsz=args.imgsz,
+                task=task,
+                exist_ok=True,
+                verbose=True
+            )
+        finally:
+            if csv_watcher is not None:
+                csv_watch_stop.set()
+                csv_watcher.join()
+                emit_results_csv_epochs()
         
         # Move/Copy specific checkpoints if needed, or rely on 'yolo_run' folder
         # Ultralytics saves to project/name/weights
@@ -585,24 +693,16 @@ def main():
 
         emit_event("train/completed", {
             "run_id": args.run_id,
-            "final_map": results.box.map50 if hasattr(results, 'box') else 0
+            "final_map": results.box.map50 if hasattr(results, 'box') else csv_last_metrics.get("map50", 0)
         })
 
     except torch.cuda.OutOfMemoryError:
-        emit_event("train/oom_detected", {
-            "batch_size": args.batch,
-            "suggtestions": [
-                "Reduce batch size (currently " + str(args.batch) + ")",
-                "Reduce image size (imgsz)",
-                "Enable Automatic Mixed Precision (AMP)"
-            ]
-        })
-        emit_event("train/logs", {"message": "CUDA OOM Detected!", "level": "ERROR"})
-        emit_event("train/failed", {"error": "CUDA Out Of Memory"})
-        sys.exit(1)
-        
+        fail_out_of_memory()
+
     except Exception as e:
         traceback.print_exc()
+        if is_cuda_memory_error(e):
+            fail_out_of_memory()
         emit_event("train/failed", {"error": str(e)})
         sys.exit(1)
 
