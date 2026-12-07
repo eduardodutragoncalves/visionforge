@@ -290,9 +290,6 @@ function createWindow() {
         return { action: 'deny' }
     })
 
-    win.webContents.on('did-finish-load', () => {
-        win?.webContents.send('main-process-message', new Date().toLocaleString())
-    })
     win.webContents.on('did-fail-load', (_event, code, desc, url) => {
         console.error(`[renderer] failed to load (${code}): ${desc} -> ${url}`)
     })
