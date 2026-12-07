@@ -43,7 +43,7 @@ async def create_run(project_id: str, request: CreateRunRequest):
     run_id = f"run_{uuid.uuid4().hex[:8]}"
     project_name = project_id
     project_manifest = paths.get_project_dir(project_id) / "project.json"
-    if project_manifest.exists():
+    if manifests.manifest_exists(project_manifest):
         try:
             project_data = manifests.load_manifest(project_manifest)
             project_name = project_data.get("name") or project_name
@@ -108,8 +108,7 @@ async def list_runs(project_id: str) -> List[Dict[str, Any]]:
 
 @router.get("/projects/{project_id}/runs/{run_id}")
 async def get_run(project_id: str, run_id: str):
-    run_dir = os.path.join(orchestrator.workspace_root, "projects", project_id, "runs", run_id)
-    manifest_path = Path(run_dir) / "run.json"
+    manifest_path = paths.get_run_dir(project_id, run_id) / "run.json"
 
     if not manifests.manifest_exists(manifest_path):
         raise HTTPException(status_code=404, detail="Run not found")
@@ -139,7 +138,7 @@ async def delete_run(project_id: str, run_id: str):
             if not var_dir.is_dir():
                 continue
             manifest_path = var_dir / "variant.json"
-            if not manifest_path.exists():
+            if not manifests.manifest_exists(manifest_path):
                 continue
             try:
                 variant = manifests.load_manifest(manifest_path)
@@ -147,6 +146,7 @@ async def delete_run(project_id: str, run_id: str):
                 continue
             if variant.get("run_id") == run_id:
                 shutil.rmtree(var_dir, ignore_errors=False)
+                manifests.delete_manifests_under(var_dir)
                 removed_variants.append(variant.get("id", var_dir.name))
 
     # Remove run artifacts last, so we only lose the run once linked artifacts are cleared.
@@ -154,7 +154,7 @@ async def delete_run(project_id: str, run_id: str):
     manifests.delete_manifests_under(Path(run_dir))
 
     project_manifest = paths.get_project_dir(project_id) / "project.json"
-    if project_manifest.exists():
+    if manifests.manifest_exists(project_manifest):
         try:
             project = manifests.load_manifest(project_manifest)
             current_primary = project.get("primaryVariantId")
@@ -165,7 +165,7 @@ async def delete_run(project_id: str, run_id: str):
                         if not var_dir.is_dir():
                             continue
                         candidate_manifest = var_dir / "variant.json"
-                        if not candidate_manifest.exists():
+                        if not manifests.manifest_exists(candidate_manifest):
                             continue
                         try:
                             candidate = manifests.load_manifest(candidate_manifest)

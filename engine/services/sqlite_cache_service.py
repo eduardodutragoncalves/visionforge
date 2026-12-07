@@ -5,25 +5,24 @@ import sqlite3
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from engine.db.connection import connect
 from engine.io import paths
 
 logger = logging.getLogger("VisionForge.SQLiteCache")
 
-_DB_PATH = paths.get_workspace_root() / "visionforge.db"
 _SCHEMA_READY = False
 _SCHEMA_LOCK = threading.Lock()
 
 
 class SQLiteCacheService:
     def _connect(self) -> sqlite3.Connection:
-        paths.ensure_dirs(_DB_PATH.parent)
-        conn = sqlite3.connect(str(_DB_PATH), timeout=5.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA foreign_keys=ON")
+        # Previously this opened a hardcoded `workspace/visionforge.db`, silently
+        # ignoring VISIONFORGE_DB_PATH and duplicating the pragma setup. Going
+        # through the shared helper keeps the cache in the same database as
+        # everything else, wherever that is configured to live.
+        conn = connect()
         self._ensure_schema(conn)
         return conn
 
@@ -137,20 +136,39 @@ class SQLiteCacheService:
                     files.append(package_dir / "manifest.json")
         return files
 
+    def _dataset_versions(self) -> Dict[str, str]:
+        """`updated_at` per project, straight from the datasets table.
+
+        Dataset state used to be fingerprinted from the mtime of the `dataset.json`
+        marker file. Now that datasets are relational, that marker no longer moves
+        when labels change, so the cache would serve stale project stats forever.
+        The table's own `updated_at` is the authoritative version marker.
+        """
+        try:
+            with self._connect() as conn:
+                return {
+                    row["project_id"]: str(row["updated_at"])
+                    for row in conn.execute("SELECT project_id, updated_at FROM datasets")
+                }
+        except Exception as exc:
+            logger.warning("Dataset version lookup failed: %s", exc)
+            return {}
+
     def projects_signature(self) -> str:
         projects_root = paths.get_projects_root()
         if not projects_root.exists():
             return self._hash_lines(["projects:none"])
+        dataset_versions = self._dataset_versions()
         lines: List[str] = []
         for project_dir in sorted(projects_root.iterdir(), key=lambda item: item.name):
             if not project_dir.is_dir():
                 continue
             project_id = project_dir.name
             project_manifest_sig = self._files_signature([project_dir / "project.json"])
-            dataset_manifest_sig = self._files_signature([project_dir / "dataset.json"])
+            dataset_sig = dataset_versions.get(project_id, "none")
             runs_sig = self._files_signature(self._run_json_files(project_id))
             lines.append(
-                f"{project_id}|project:{project_manifest_sig}|dataset:{dataset_manifest_sig}|runs:{runs_sig}"
+                f"{project_id}|project:{project_manifest_sig}|dataset:{dataset_sig}|runs:{runs_sig}"
             )
         if not lines:
             return self._hash_lines(["projects:empty"])

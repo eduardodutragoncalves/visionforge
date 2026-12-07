@@ -3,6 +3,20 @@ import sys
 from typing import TypedDict
 
 
+CUDA_MEMORY_ERROR = (
+    "CUDA out of memory: reduce the batch size or image size, "
+    "or free VRAM held by other processes."
+)
+# cuBLAS/cuDNN report an exhausted GPU as a failed handle allocation instead of
+# raising torch.cuda.OutOfMemoryError.
+_CUDA_MEMORY_MARKERS = (
+    "cuda out of memory",
+    "cuda error: out of memory",
+    "cublas_status_alloc_failed",
+    "cudnn_status_alloc_failed",
+)
+
+
 class CudaDevice(TypedDict):
     index: int
     name: str
@@ -10,6 +24,19 @@ class CudaDevice(TypedDict):
 
 def is_mps_available(torch) -> bool:
     return sys.platform == "darwin" and torch.backends.mps.is_available()
+
+
+def is_cuda_memory_error(text: object) -> bool:
+    """True when an error message or log line means the GPU ran out of memory."""
+    message = str(text).lower()
+    # Ultralytics logs the first-epoch OOM it recovers from by halving the batch.
+    if "retrying" in message:
+        return False
+    return any(marker in message for marker in _CUDA_MEMORY_MARKERS)
+
+
+def is_multi_gpu_device(device: object) -> bool:
+    return bool(re.fullmatch(r"\d+(?:\s*,\s*\d+)+", str(device or "").strip()))
 
 
 def get_training_accelerators() -> tuple[bool, list[CudaDevice]]:

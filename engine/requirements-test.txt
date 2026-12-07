@@ -1,0 +1,22 @@
+# Minimal dependency set for linting and running the engine test suite.
+#
+# Deliberately excludes ultralytics (and its ~800 MB torch dependency) plus
+# opencv: every import of those is guarded by try/except or deferred into a
+# function body, so nothing the tests exercise needs them. Verified by running
+# the full suite in a venv built from this file alone.
+#
+# Use requirements-dev.txt for local work where you also want to train/export.
+
+fastapi==0.109.0
+uvicorn[standard]==0.27.0
+websockets>=12.0
+python-multipart
+jsonschema>=4.19.0
+Pillow>=10.0.0
+
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+# httpx 0.28 dropped the `app=` shortcut that starlette 0.35 (pinned via
+# fastapi 0.109) still uses in TestClient. Upgrading requires bumping fastapi.
+httpx>=0.26.0,<0.28
+ruff>=0.6.0

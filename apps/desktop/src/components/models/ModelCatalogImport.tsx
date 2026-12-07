@@ -75,8 +75,9 @@ export function ModelCatalogImport({ projectId, task, models, projectLabels, onI
             const response = await window.ipcRenderer.requestDatasetCatalog(data);
             return responseBody<T>(response.ok, response.body);
         }
-        const { operation, resource: _, projectId: __, ...body } = data;
-        return request<T>(`/${operation}`, body);
+        const body: Record<string, unknown> = { ...data };
+        for (const key of ['operation', 'resource', 'projectId']) delete body[key];
+        return request<T>(`/${data.operation}`, body);
     };
 
     const loadPage = async (query: string, cursor?: string | null) => {

@@ -4,11 +4,12 @@ import os
 import sys
 from pathlib import Path
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from engine.api import endpoints, websocket, runs, run_actions, projects, datasets, variants, inference, settings, model_catalog
-from engine.db import bootstrap_database, get_storage_mode
+from engine.db import bootstrap_database
 from engine.services.heartbeat import start_heartbeat_service
 from engine.orchestrator import orchestrator
 from engine.io import paths
@@ -63,9 +64,8 @@ async def lifespan(app: FastAPI):
     logger.info("Python executable: %s", sys.executable)
     bootstrap_result = bootstrap_database()
     logger.info(
-        "SQLite ready at %s (storage_mode=%s, migrations_applied=%d)",
+        "SQLite ready at %s (migrations_applied=%d)",
         bootstrap_result.db_path,
-        get_storage_mode(),
         len(bootstrap_result.applied),
     )
     if bootstrap_result.applied:
@@ -115,6 +115,12 @@ app.add_middleware(
 )
 
 # Include Routers
+@app.exception_handler(paths.InvalidPathSegmentError)
+async def _invalid_path_segment_handler(_request: Request, exc: paths.InvalidPathSegmentError):
+    # A malformed id is a client error; without this it surfaced as a 500.
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
 app.include_router(endpoints.router, tags=["System"])
 app.include_router(websocket.router, tags=["Realtime"])
 app.include_router(projects.router, tags=["Projects"])

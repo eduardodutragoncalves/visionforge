@@ -7,11 +7,13 @@ from pydantic import BaseModel, Field, SecretStr
 from typing import Annotated, List, Optional, Literal
 
 from engine.services.dataset_service import dataset_service
+from engine.services.dataset_compatibility import check_compatibility
 from engine.services.dataset_autolabel_service import dataset_autolabel_service
 from engine.services.dataset_autolabel_detection_service import dataset_autolabel_detection_service
 from engine.services.dataset_labeled_import_service import dataset_labeled_import_service
 from engine.services.dataset_version_service import dataset_version_service
-from engine.io import paths
+from engine.io import manifests, paths
+from engine.core.tasks import spawn
 
 router = APIRouter()
 PRECLASSIFY_ENABLED = False
@@ -21,7 +23,10 @@ class ImportDatasetRequest(BaseModel):
 
 class DatasetCatalogSearchRequest(BaseModel):
     provider: Literal["ultralytics", "kaggle", "roboflow"]
-    query: str = Field(min_length=1, max_length=200)
+    # Theme (e.g. "football"); may be empty when `classes` is given.
+    query: str = Field(default="", max_length=200)
+    # Wanted class names; results are ranked by how many of them a dataset has.
+    classes: List[Annotated[str, Field(max_length=80)]] = Field(default_factory=list, max_length=20)
     page: int = Field(default=1, ge=1)
     api_key: Optional[SecretStr] = None
 
@@ -62,6 +67,10 @@ class ExistingClassReference(BaseModel):
 class CreateDatasetClassRequest(BaseModel):
     name: str
     source_ids: list[int] = Field(default_factory=list)
+    expected_classes: list[ExistingClassReference]
+
+class RenameDatasetClassRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
     expected_classes: list[ExistingClassReference]
 
 class ReplaceWithModelClassesRequest(BaseModel):
@@ -191,6 +200,10 @@ class CreateClassificationDatasetVersionRequest(BaseModel):
 
 @router.get("/projects/{project_id}/dataset")
 async def get_dataset(project_id: str):
+    # Checked here rather than in the service: the service lazily creates a dataset
+    # on first access, so a GET for an unknown id used to insert rows for it.
+    if not manifests.manifest_exists(paths.get_project_dir(project_id) / "project.json"):
+        raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
     try:
         return dataset_service.get_dataset(project_id)
     except Exception as e:
@@ -213,7 +226,7 @@ async def get_image_file(project_id: str, image_id: str):
             raise HTTPException(status_code=404, detail="Image not found on disk")
         dataset_dir = paths.get_project_dataset_dir(project_id).resolve()
         resolved_path = file_path.resolve()
-        if not str(resolved_path).startswith(str(dataset_dir)):
+        if not resolved_path.is_relative_to(dataset_dir):
             raise HTTPException(status_code=403, detail="Image path not allowed")
         media_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
         return FileResponse(str(file_path), media_type=media_type, filename=file_path.name)
@@ -289,6 +302,27 @@ async def create_dataset_class(project_id: str, request: CreateDatasetClassReque
         return dataset_service.create_dataset_class(
             project_id, request.name, request.source_ids,
             [{"id": entry.id, "name": entry.name} for entry in request.expected_classes],
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+@router.post("/projects/{project_id}/dataset/classes/{class_id}/rename")
+async def rename_dataset_class(project_id: str, class_id: int, request: RenameDatasetClassRequest):
+    """Rename a class; if the name is taken, merge into that class. Annotations follow."""
+    try:
+        return await asyncio.to_thread(
+            dataset_service.rename_class, project_id, class_id, request.name,
+            [{"id": entry.id, "name": entry.name} for entry in request.expected_classes],
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+@router.get("/projects/{project_id}/dataset/compatibility")
+async def get_dataset_training_compatibility(project_id: str):
+    """Whether the dataset can be trained with the models offered today, and why not."""
+    try:
+        return await asyncio.to_thread(
+            lambda: check_compatibility(dataset_service.get_dataset(project_id))
         )
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -391,6 +425,7 @@ async def search_labeled_datasets(project_id: str, request: DatasetCatalogSearch
         task = dataset_service.get_dataset(project_id)["task"]
         return await asyncio.to_thread(
             dataset_labeled_import_service.search, request.provider, request.query, secret, request.page, task,
+            request.classes,
         )
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -677,7 +712,6 @@ async def scan_dataset(project_id: str, request: ScanDatasetRequest, background_
     # background_tasks.add_task(_sequence) # This might require _sequence to be sync or properly handled
     
     # Better to just schedule on event loop for this simple engine
-    import asyncio
-    asyncio.create_task(_sequence())
+    spawn(_sequence())
     
     return {"status": "scan_started", "message": "Progress will be sent via WebSocket"}

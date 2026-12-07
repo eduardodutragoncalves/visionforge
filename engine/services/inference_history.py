@@ -1,5 +1,4 @@
 import hashlib
-import json
 import logging
 import unicodedata
 from datetime import datetime
@@ -35,10 +34,14 @@ class InferenceHistoryService:
 
     def _load_history(self, project_id: str) -> Dict[str, Any]:
         history_path = self._history_path(project_id)
-        if history_path.exists():
+        # `manifest_exists`, not the marker file: a missing zero-byte marker made the
+        # history look empty, and the next record_inference saved that over it.
+        if manifests.manifest_exists(history_path):
             try:
                 return manifests.load_manifest(history_path)
-            except Exception as exc:
+            except (ValueError, TypeError) as exc:
+                # Corrupt payload only; database errors propagate rather than
+                # returning an empty history that the next save would persist.
                 logger.warning("Failed to load history: %s", exc)
         return {"items": []}
 

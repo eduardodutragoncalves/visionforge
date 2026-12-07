@@ -8,9 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request
 
+from engine.services.catalog_classes import class_names
 from engine.services.catalog_http import NETWORK_TIMEOUT, _provider_error, _read_json_response, opener
 from engine.services.catalog_tasks import ROBOFLOW_TASKS, declared_task
-from engine.services.dataset_detection_formats import read_limited
 
 API = "https://api.roboflow.com"
 UNIVERSE = "https://universe.roboflow.com"
@@ -84,6 +84,8 @@ def universe_search(query, task, page, kind, api_key):
         project_type = item.get("projectType") or item.get("project_type") or item.get("task")
         if not project_type and item.get("type") not in {None, "dataset", "model"}:
             project_type = item["type"]
+        classes = class_names(item.get("classes") or item.get("classNames") or item.get("class_names"))
+        project = None
         if not project_type:
             try:
                 project, _ = _project_data(reference["owner"], reference["slug"], api_key)
@@ -92,6 +94,17 @@ def universe_search(query, task, page, kind, api_key):
                 return None
         if declared_task(project_type) != task:
             return None
+        if kind == "dataset":
+            if classes is None:
+                # The project endpoint lists classes as {name: annotation count}.
+                if project is None:
+                    try:
+                        project, _ = _project_data(reference["owner"], reference["slug"], api_key)
+                    except ValueError:
+                        project = {}
+                classes = class_names(project.get("classes"))
+            # Normalized names for the caller; the reference stays a pure locator.
+            item = {**item, "classes": classes}
         model_id = item.get("modelId") or item.get("model_id")
         if isinstance(model_id, str) and all(_segment(part) for part in model_id.split("/")) and model_id.count("/") <= 1:
             reference["model_id"] = model_id

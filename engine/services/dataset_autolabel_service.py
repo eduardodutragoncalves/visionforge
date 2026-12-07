@@ -41,11 +41,14 @@ class DatasetAutoLabelService:
 
     async def _load_manifest(self, project_id: str) -> Dict[str, Any]:
         path = self._manifest_path(project_id)
-        if not path.exists():
+        if not manifests.manifest_exists(path):
             return self._default_manifest(project_id)
         try:
             data = manifests.load_manifest(path)
-        except Exception:
+        except (ValueError, TypeError):
+            # Only a corrupt payload falls back to the default. A database error
+            # must propagate: returning the default here meant the next save wrote
+            # an empty manifest over every stored entry.
             logger.exception("Failed to load dataset auto-label manifest. Rebuilding default.")
             return self._default_manifest(project_id)
         if not isinstance(data, dict):
@@ -88,7 +91,7 @@ class DatasetAutoLabelService:
         if not variant_dir.exists():
             raise ValueError(f"Variant {variant_id} not found in project {project_id}")
         manifest_path = variant_dir / "variant.json"
-        if not manifest_path.exists():
+        if not manifests.manifest_exists(manifest_path):
             raise ValueError("Variant manifest not found")
         data = manifests.load_manifest(manifest_path)
         if not isinstance(data, dict):
@@ -104,7 +107,7 @@ class DatasetAutoLabelService:
                 continue
             model_path = variant_dir / "model.pt"
             manifest_path = variant_dir / "variant.json"
-            if not model_path.exists() or not manifest_path.exists():
+            if not model_path.exists() or not manifests.manifest_exists(manifest_path):
                 continue
             try:
                 variant = manifests.load_manifest(manifest_path)

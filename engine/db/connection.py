@@ -55,7 +55,11 @@ def transaction(conn: sqlite3.Connection) -> Iterator[None]:
         savepoint_name = f"sp_{uuid.uuid4().hex[:12]}"
         conn.execute(f"SAVEPOINT {savepoint_name}")
     else:
-        conn.execute("BEGIN")
+        # IMMEDIATE takes the write lock up front. With a deferred BEGIN, the
+        # read-then-write paths (set_image_labels & co.) start on a read snapshot and
+        # fail instantly with SQLITE_BUSY when another connection wrote in between --
+        # busy_timeout cannot help with that upgrade.
+        conn.execute("BEGIN IMMEDIATE")
 
     try:
         yield

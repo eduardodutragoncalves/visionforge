@@ -20,6 +20,7 @@ from engine.api.datasets import (
     save_detection_review,
     use_detection_model_classes,
 )
+from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import manifests, paths
 from engine.services.dataset_autolabel_detection_service import dataset_autolabel_detection_service
 from engine.services.dataset_service import dataset_service
@@ -45,11 +46,11 @@ class DatasetModelClassesTests(unittest.IsolatedAsyncioTestCase):
         data["task"] = task
         data["classes"] = classes
         data["images"] = [{
-            "id": "test-image", "path": "/fixture/frame.png",
+            "id": "test-image", "path": "/fixture/frame.png", "split": "unassigned",
             "labels": list(labels), "boxes": list(boxes),
             "detection_done": False, "is_augmented": False, "augmentation_source_id": None,
         }]
-        manifests.save_manifest(paths.get_dataset_manifest_path(self.project), data, "dataset")
+        dataset_repository.replace(self.project, data)
         return data
 
     async def use_model(self, current, *, engine="football", model_size="football", class_names=None):
@@ -69,7 +70,7 @@ class DatasetModelClassesTests(unittest.IsolatedAsyncioTestCase):
         ]
         before = self.seed(current, labels=[5, 12, 28], boxes=boxes)
         before["images"][0].update(split="val", detection_done=True)
-        manifests.save_manifest(paths.get_dataset_manifest_path(self.project), before, "dataset")
+        dataset_repository.replace(self.project, before)
         request = CreateDatasetClassRequest(name="ball", source_ids=[5, 12], expected_classes=current)
         result = await create_dataset_class(self.project, request)
         target = result["class"]
@@ -188,7 +189,7 @@ class DatasetModelClassesTests(unittest.IsolatedAsyncioTestCase):
         frame = Path(self.tmp.name) / "frame.jpg"
         frame.write_bytes(b"test frame")
         dataset["images"][0]["path"] = str(frame)
-        manifests.save_manifest(paths.get_dataset_manifest_path(self.project), dataset, "dataset")
+        dataset_repository.replace(self.project, dataset)
         player = {"class_name": "player", "class_id": 2, "confidence": 0.9, "x": 0.2, "y": 0.2, "w": 0.4, "h": 0.4}
         referee = {"class_name": "referee", "class_id": 3, "confidence": 0.8, "x": 0.6, "y": 0.6, "w": 0.1, "h": 0.2}
         with patch.object(dataset_autolabel_detection_service, "_predict_boxes", return_value=[player, referee]):
@@ -263,7 +264,7 @@ class DatasetModelClassesTests(unittest.IsolatedAsyncioTestCase):
         })
         snapshot = manifests.load_manifest(suggestion_path)
         request = DetectionReviewRequest(engine="football", model_size="football", expected_suggestion_updated_at="v1")
-        with patch.object(manifests, "_upsert_documents_to_sqlite", side_effect=OSError("test write failure")):
+        with patch.object(dataset_repository, "set_image_boxes", side_effect=OSError("test write failure")):
             with self.assertRaises(OSError):
                 await save_detection_review(self.project, "test-image", request)
         self.assertEqual(dataset_service.get_dataset(self.project)["images"][0], baseline)

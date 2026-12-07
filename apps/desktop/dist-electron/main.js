@@ -5,6 +5,80 @@ const node_os = require("node:os");
 const http = require("node:http");
 const fs = require("node:fs");
 const node_child_process = require("node:child_process");
+const node_url = require("node:url");
+const node_crypto = require("node:crypto");
+const DATASET_CATALOGS = {
+  kaggle: { label: "Kaggle", url: "https://www.kaggle.com/datasets" },
+  ultralytics: { label: "Ultralytics", url: "https://platform.ultralytics.com/explore" },
+  roboflow: { label: "Roboflow", url: "https://universe.roboflow.com/search" }
+};
+function isCatalogProvider(value) {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(DATASET_CATALOGS, value);
+}
+const credentialDirectory = () => path.join(electron.app.getPath("userData"), "catalog-credentials");
+const credentialPath = (provider) => path.join(credentialDirectory(), `${provider}.bin`);
+function catalogTokenStatus() {
+  return {
+    kaggle: fs.existsSync(credentialPath("kaggle")),
+    ultralytics: fs.existsSync(credentialPath("ultralytics")),
+    roboflow: fs.existsSync(credentialPath("roboflow"))
+  };
+}
+function requireEncryption() {
+  if (!electron.safeStorage.isEncryptionAvailable() || process.platform === "linux" && electron.safeStorage.getSelectedStorageBackend() === "basic_text") {
+    throw new Error("The system credential store is unavailable. Unlock or enable it to use saved catalog tokens.");
+  }
+}
+function saveCatalogToken(provider, value) {
+  if (!isCatalogProvider(provider)) throw new Error("Unsupported dataset catalog.");
+  const destination = credentialPath(provider);
+  if (value === null) {
+    fs.rmSync(destination, { force: true });
+    return catalogTokenStatus();
+  }
+  const token = typeof value === "string" ? value.trim() : "";
+  if (!token || token.length > 4096 || /[^!-~]/.test(token)) {
+    throw new Error("Enter a valid API token.");
+  }
+  requireEncryption();
+  const encrypted = electron.safeStorage.encryptString(token);
+  fs.mkdirSync(credentialDirectory(), { recursive: true, mode: 448 });
+  const temporary = `${destination}.${node_crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, encrypted, { mode: 384, flag: "wx" });
+    fs.renameSync(temporary, destination);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+  return catalogTokenStatus();
+}
+function readCatalogToken(provider) {
+  const source = credentialPath(provider);
+  if (!fs.existsSync(source)) return void 0;
+  requireEncryption();
+  try {
+    return electron.safeStorage.decryptString(fs.readFileSync(source));
+  } catch {
+    throw new Error("Could not read the saved API token. Replace it in Settings → Dataset catalogs.");
+  }
+}
+async function requestDatasetCatalog(port, request) {
+  if (!request || typeof request.projectId !== "string" || !/^[a-zA-Z0-9_-]{1,150}$/.test(request.projectId) || !isCatalogProvider(request.provider) || !["search", "download"].includes(request.operation)) {
+    throw new Error("Invalid dataset catalog request.");
+  }
+  const { projectId, provider, operation } = request;
+  const resource = request.resource === "models" ? "model-catalog" : "dataset/labeled-import";
+  const input = request.resource === "models" ? operation === "search" ? { query: request.query, cursor: request.cursor } : { reference: request.reference } : operation === "search" ? { query: request.query, classes: request.classes, page: request.page } : { owner: request.owner, slug: request.slug, version: request.version };
+  const url = `http://127.0.0.1:${port}/projects/${projectId}/${resource}/${operation}`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    redirect: "error",
+    body: JSON.stringify({ ...input, provider, api_key: readCatalogToken(provider) })
+  });
+  return { ok: response.ok, body: await response.json().catch(() => null) };
+}
+electron.app.setName("VisionForge");
 if (node_os.release().startsWith("6.1")) {
   electron.app.disableHardwareAcceleration();
 }
@@ -14,18 +88,18 @@ if (process.platform === "win32") {
 const DIST_ELECTRON = path.join(__dirname, "../dist-electron");
 const DIST = path.join(__dirname, "../dist");
 const PUBLIC = electron.app.isPackaged ? DIST : path.join(__dirname, "../public");
+const APP_ICON = path.join(PUBLIC, "branding", "ai-brain-icon-256.png");
 process.env.DIST_ELECTRON = DIST_ELECTRON;
 process.env.DIST = DIST;
 process.env.PUBLIC = PUBLIC;
-const VITE_DEV_SERVER_URL = process.env["VITE_DEV_SERVER_URL"];
 const DEFAULT_DEV_SERVER_URL = "http://127.0.0.1:5173/";
 const isDev = !electron.app.isPackaged;
 let win = null;
 let engineProcess = null;
 let engineOwned = false;
-const ENGINE_HEALTH_URL = process.env.VISIONFORGE_ENGINE_URL || "http://127.0.0.1:8000/health";
 const ENGINE_PYTHON = process.env.VISIONFORGE_PYTHON || "python";
 const ENGINE_PORT = process.env.VISIONFORGE_ENGINE_PORT || "8000";
+const ENGINE_HEALTH_URL = process.env.VISIONFORGE_ENGINE_URL || `http://127.0.0.1:${ENGINE_PORT}/health`;
 const resolveEngineCwd = () => {
   if (process.env.VISIONFORGE_ENGINE_CWD) {
     return process.env.VISIONFORGE_ENGINE_CWD;
@@ -107,6 +181,11 @@ const startEngine = async () => {
     console.log(`[engine] exited with code ${code ?? "unknown"}`);
     engineProcess = null;
   });
+  engineProcess.on("error", (err) => {
+    console.error(`[engine] failed to start "${ENGINE_PYTHON}" in ${ENGINE_CWD}: ${err.message}`);
+    engineProcess = null;
+    engineOwned = false;
+  });
 };
 const stopEngine = () => {
   if (!engineProcess || !engineOwned) return;
@@ -117,7 +196,7 @@ const stopEngine = () => {
   } else {
     try {
       process.kill(-pid, "SIGTERM");
-    } catch (err) {
+    } catch {
       try {
         process.kill(pid, "SIGTERM");
       } catch {
@@ -144,15 +223,36 @@ async function handleOpenFiles() {
   }
   return filePaths;
 }
-async function handleOpenVideo() {
-  const { canceled, filePaths } = await electron.dialog.showOpenDialog({
-    properties: ["openFile"],
-    filters: [{ name: "Videos", extensions: ["mp4", "mov", "avi", "mkv"] }]
-  });
-  if (canceled) {
-    return null;
+async function handleOpenLabeledDataset() {
+  const options = {
+    title: "Select a labeled dataset",
+    properties: ["openFile"]
+  };
+  if (process.platform !== "darwin") {
+    options.filters = [{ name: "Labeled datasets", extensions: ["zip", "ndjson"] }];
   }
-  return filePaths[0];
+  const { canceled, filePaths } = win ? await electron.dialog.showOpenDialog(win, options) : await electron.dialog.showOpenDialog(options);
+  return canceled ? null : filePaths[0] ?? null;
+}
+async function handleOpenModelWeights() {
+  const options = { title: "Select model weights", properties: ["openFile"] };
+  if (process.platform !== "darwin") {
+    options.filters = [{ name: "YOLO checkpoints", extensions: ["pt"] }];
+  }
+  const { canceled, filePaths } = win ? await electron.dialog.showOpenDialog(win, options) : await electron.dialog.showOpenDialog(options);
+  return canceled ? null : filePaths[0] ?? null;
+}
+const VIDEO_EXTENSIONS = ["mp4", "mov", "avi", "mkv", "m4v", "webm", "mpg", "mpeg", "mts", "m2ts", "ts", "3gp", "wmv", "flv"];
+async function handleOpenVideos() {
+  const options = {
+    title: "Select videos to import",
+    properties: ["openFile", "multiSelections"]
+  };
+  if (process.platform !== "darwin") {
+    options.filters = [{ name: "Videos", extensions: VIDEO_EXTENSIONS }];
+  }
+  const { canceled, filePaths } = win ? await electron.dialog.showOpenDialog(win, options) : await electron.dialog.showOpenDialog(options);
+  return canceled ? [] : filePaths;
 }
 async function handleOpenPath(targetPath) {
   if (!targetPath || typeof targetPath !== "string") {
@@ -193,7 +293,8 @@ async function handleReadTextFile(targetPath) {
 }
 function createWindow() {
   win = new electron.BrowserWindow({
-    icon: path.join(PUBLIC, "branding", "ai-brain-icon-256.png"),
+    icon: APP_ICON,
+    title: "VisionForge",
     width: 1200,
     height: 800,
     frame: false,
@@ -209,11 +310,10 @@ function createWindow() {
     win = null;
   });
   win.webContents.setWindowOpenHandler(({ url }) => {
-    electron.shell.openExternal(url);
+    if (/^https?:\/\//i.test(url)) {
+      electron.shell.openExternal(url);
+    }
     return { action: "deny" };
-  });
-  win.webContents.on("did-finish-load", () => {
-    win?.webContents.send("main-process-message", (/* @__PURE__ */ new Date()).toLocaleString());
   });
   win.webContents.on("did-fail-load", (_event, code, desc, url) => {
     console.error(`[renderer] failed to load (${code}): ${desc} -> ${url}`);
@@ -228,6 +328,7 @@ function createWindow() {
   win.once("ready-to-show", () => {
     win?.maximize();
     win?.show();
+    console.log("[VisionForge] Desktop window opened.");
     if (process.env.VITE_OPEN_DEVTOOLS === "1") {
       win?.webContents.openDevTools({ mode: "detach" });
     }
@@ -237,9 +338,8 @@ function createWindow() {
   };
   win.on("maximize", notifyMaximize);
   win.on("unmaximize", notifyMaximize);
-  const devServerUrl = VITE_DEV_SERVER_URL || (isDev ? DEFAULT_DEV_SERVER_URL : "");
-  if (devServerUrl) {
-    win.loadURL(devServerUrl).catch((err) => {
+  if (isDev) {
+    win.loadURL(DEFAULT_DEV_SERVER_URL).catch((err) => {
       console.error("[renderer] failed to load dev server", err);
     });
   } else {
@@ -248,10 +348,32 @@ function createWindow() {
     });
   }
 }
+function assertCatalogSender(event) {
+  const frame = event.senderFrame;
+  const page = isDev ? DEFAULT_DEV_SERVER_URL : node_url.pathToFileURL(path.join(DIST, "index.html")).href;
+  if (event.sender !== win?.webContents || !frame || frame.parent || frame.url.split("#")[0] !== page) {
+    throw new Error("This window cannot access dataset catalog settings.");
+  }
+}
 electron.app.whenReady().then(() => {
+  electron.app.dock?.setIcon(APP_ICON);
   electron.ipcMain.handle("dialog:openDirectory", handleOpenDirectory);
   electron.ipcMain.handle("dialog:openFiles", handleOpenFiles);
-  electron.ipcMain.handle("dialog:openVideo", handleOpenVideo);
+  electron.ipcMain.handle("dialog:openLabeledDataset", handleOpenLabeledDataset);
+  electron.ipcMain.handle("dialog:openModelWeights", handleOpenModelWeights);
+  electron.ipcMain.handle("dialog:openVideos", handleOpenVideos);
+  electron.ipcMain.handle("dataset-catalog:status", (event) => {
+    assertCatalogSender(event);
+    return catalogTokenStatus();
+  });
+  electron.ipcMain.handle("dataset-catalog:save-token", (event, provider, token) => {
+    assertCatalogSender(event);
+    return saveCatalogToken(provider, token);
+  });
+  electron.ipcMain.handle("dataset-catalog:request", (event, request) => {
+    assertCatalogSender(event);
+    return requestDatasetCatalog(ENGINE_PORT, request);
+  });
   electron.ipcMain.handle("shell:openPath", (_event, targetPath) => handleOpenPath(targetPath));
   electron.ipcMain.handle("shell:revealPath", (_event, targetPath) => handleRevealPath(targetPath));
   electron.ipcMain.handle("fs:readTextFile", (_event, targetPath) => handleReadTextFile(targetPath));
@@ -268,7 +390,7 @@ electron.app.whenReady().then(() => {
   electron.ipcMain.handle("window:close", () => win?.close());
   electron.ipcMain.handle("window:is-maximized", () => win?.isMaximized() ?? false);
   createWindow();
-  startEngine();
+  if (process.env.VISIONFORGE_EXTERNAL_ENGINE !== "1") startEngine();
   electron.app.on("activate", () => {
     if (electron.BrowserWindow.getAllWindows().length === 0) {
       createWindow();

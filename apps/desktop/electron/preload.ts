@@ -2,22 +2,16 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { CatalogProvider, CatalogRequest } from '../src/types/datasetCatalog'
 
 // --------- Expose some API to the Renderer process ---------
+// Only named, purpose-specific calls are exposed. The previous generic
+// on/off/send/invoke let the renderer reach any IPC channel, and `off` could never
+// remove a listener because `on` registered a wrapper instead of the original.
 contextBridge.exposeInMainWorld('ipcRenderer', {
-    on: (...args: Parameters<typeof ipcRenderer.on>) => {
-        const [channel, listener] = args
-        return ipcRenderer.on(channel, (event, ...args) => listener(event, ...args))
-    },
-    off: (...args: Parameters<typeof ipcRenderer.off>) => {
-        const [channel, ...omit] = args
-        return ipcRenderer.off(channel, ...omit)
-    },
-    send: (...args: Parameters<typeof ipcRenderer.send>) => {
-        const [channel, ...omit] = args
-        return ipcRenderer.send(channel, ...omit)
-    },
-    invoke: (...args: Parameters<typeof ipcRenderer.invoke>) => {
-        const [channel, ...omit] = args
-        return ipcRenderer.invoke(channel, ...omit)
+    onMaximizeChanged: (callback: (isMaximized: boolean) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, value: boolean) => callback(Boolean(value))
+        ipcRenderer.on('window:maximize-changed', handler)
+        return () => {
+            ipcRenderer.off('window:maximize-changed', handler)
+        }
     },
     openDirectory: () => ipcRenderer.invoke('dialog:openDirectory'),
     openFiles: () => ipcRenderer.invoke('dialog:openFiles'),

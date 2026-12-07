@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from engine.io import manifests, paths
+from engine.db.repositories.dataset_repository import dataset_repository
+from engine.io import paths
 from engine.services.dataset_service import dataset_service
 from engine.services.inference_service import inference_service
 from engine.services.model_catalog_service import model_catalog_service
@@ -20,7 +21,7 @@ class ModelCatalogTests(unittest.TestCase):
                 dataset = dataset_service.get_dataset("qa-model")
                 dataset["task"] = "detection"
                 dataset["classes"] = [{"id": 17, "name": "Player"}, {"id": 55, "name": "Referee"}]
-                manifests.save_manifest(paths.get_dataset_manifest_path("qa-model"), dataset, "dataset")
+                dataset_repository.replace("qa-model", dataset)
 
                 names = {0: "Player1", 1: "Player2", 2: "Goal"}
 

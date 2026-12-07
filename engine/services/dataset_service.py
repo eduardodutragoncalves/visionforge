@@ -1,7 +1,6 @@
 import os
 import asyncio
 import hashlib
-import json
 import logging
 import random
 import re
@@ -13,6 +12,7 @@ from typing import Collection, List, Dict, Any, Tuple, Optional
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from engine.core.events import manager
+from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import paths, manifests
 
 logger = logging.getLogger("VisionForge.Dataset")
@@ -85,7 +85,7 @@ class DatasetService:
     def get_or_create_thumbnail_path(self, project_id: str, image_id: str, size: int = THUMBNAIL_DEFAULT_SIZE) -> Path:
         image_path = Path(self.get_image_path(project_id, image_id)).resolve()
         dataset_dir = paths.get_project_dataset_dir(project_id).resolve()
-        if not str(image_path).startswith(str(dataset_dir)):
+        if not image_path.is_relative_to(dataset_dir):
             raise ValueError("Image path not allowed")
         if not image_path.exists():
             raise ValueError("Image file not found")
@@ -134,30 +134,48 @@ class DatasetService:
         detection_done = bool(image.get("detection_done", False))
         return len(labels) > 0 or len(boxes) > 0 or detection_done
 
-    def _load_or_create_dataset(self, project_id: str, root_path: str = "") -> Dict[str, Any]:
+    def _adopt_legacy_blob(self, project_id: str) -> Optional[Dict[str, Any]]:
+        """Import a pre-relational `dataset.json` blob, if one is still around.
+
+        Migration 0005 backfills every blob that exists at upgrade time, so this
+        only fires for datasets written by an older engine after that migration ran
+        (or in tests). The blob row itself is left untouched as a rollback copy.
+        """
         manifest_path = paths.get_dataset_manifest_path(project_id)
-        if manifest_path.exists():
+        if not manifests.manifest_exists(manifest_path):
+            return None
+        try:
             dataset = manifests.load_manifest(manifest_path)
-            images = dataset.get("images", [])
-            changed = False
-            for image in images:
-                if "detection_done" not in image:
-                    image["detection_done"] = False
-                    changed = True
-                if "is_augmented" not in image:
-                    image["is_augmented"] = False
-                    changed = True
-                if "augmentation_source_id" not in image:
-                    image["augmentation_source_id"] = None
-                    changed = True
-            if changed:
-                dataset["updated_at"] = _now()
-                manifests.save_manifest(manifest_path, dataset, "dataset")
+        except Exception:
+            logger.exception("Unreadable legacy dataset blob for project %s", project_id)
+            return None
+        if not isinstance(dataset, dict):
+            return None
+        if not dataset.get("images") and not dataset.get("classes"):
+            # An empty blob carries no information the tables do not already have.
+            return None
+
+        for image in dataset.get("images") or []:
+            image.setdefault("detection_done", False)
+            image.setdefault("is_augmented", False)
+            image.setdefault("augmentation_source_id", None)
+
+        logger.info("Adopting legacy dataset blob for project %s into relational storage", project_id)
+        dataset_repository.replace(project_id, dataset)
+        return dataset_repository.load(project_id)
+
+    def _load_or_create_dataset(self, project_id: str, root_path: str = "") -> Dict[str, Any]:
+        dataset = dataset_repository.load(project_id)
+        if dataset is not None:
             return dataset
+
+        adopted = self._adopt_legacy_blob(project_id)
+        if adopted is not None:
+            return adopted
 
         project_manifest_path = paths.get_project_dir(project_id) / "project.json"
         analysis_type = DEFAULT_TASK
-        if project_manifest_path.exists():
+        if manifests.manifest_exists(project_manifest_path):
             try:
                 project = manifests.load_manifest(project_manifest_path)
                 analysis_type = project.get("analysis_type") or DEFAULT_TASK
@@ -176,8 +194,24 @@ class DatasetService:
             "classes": [],
             "images": []
         }
-        manifests.save_manifest(manifest_path, dataset, "dataset")
+        self._save_dataset(project_id, dataset)
         return dataset
+
+    def _save_dataset(self, project_id: str, dataset: Dict[str, Any]) -> None:
+        """Persist a whole dataset.
+
+        Bulk operations (ingest, augment, class edits) still reason about the
+        dataset as one object and route through here. Single-image edits use the
+        targeted repository methods so they stay O(1) instead of O(images).
+        """
+        dataset["updated_at"] = _now()
+        dataset_repository.replace(project_id, dataset)
+
+    def _ensure_dataset_exists(self, project_id: str) -> None:
+        """Cheap guard for the targeted paths: create/adopt without reading images."""
+        if dataset_repository.exists(project_id):
+            return
+        self._load_or_create_dataset(project_id)
 
     def get_dataset(self, project_id: str) -> Dict[str, Any]:
         return self._load_or_create_dataset(project_id)
@@ -206,7 +240,7 @@ class DatasetService:
         dataset["root_path"] = root_path
         dataset["images"] = images
         dataset["updated_at"] = _now()
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        self._save_dataset(project_id, dataset)
         return dataset
 
     def _ensure_dataset_dirs(self, project_id: str) -> Tuple[Path, Path, Path]:
@@ -372,11 +406,9 @@ class DatasetService:
                     dataset_images.extend(added)
                     dataset["root_path"] = str(dataset_dir)
                     dataset["updated_at"] = _now()
-                    # SQLite is authoritative. A marker failure after commit
-                    # must not enter rollback and remove files the rows now reference.
-                    manifests.save_manifest(
-                        paths.get_dataset_manifest_path(project_id), dataset, "dataset", marker_required=False
-                    )
+                    # One SQLite transaction: if it raises, nothing references the
+                    # published files and the handler below removes them.
+                    self._save_dataset(project_id, dataset)
             except Exception:
                 for file in published:
                     try:
@@ -477,7 +509,7 @@ class DatasetService:
                 "image_count": len(published),
                 "box_count": box_count,
             })
-            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset", marker_required=False)
+            self._save_dataset(project_id, dataset)
         except Exception:
             for output in published:
                 try:
@@ -497,16 +529,27 @@ class DatasetService:
         if "format" in updates and updates["format"]:
             dataset["format"] = updates["format"]
         dataset["updated_at"] = _now()
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        self._save_dataset(project_id, dataset)
         return dataset
 
     def update_classes(self, project_id: str, classes: List[Dict[str, Any]]) -> Dict[str, Any]:
         dataset = self._load_or_create_dataset(project_id)
         existing = {c["name"]: c for c in dataset.get("classes", [])}
         existing_by_id = {c["id"]: c for c in dataset.get("classes", [])}
-        next_id = self._next_dataset_class_id(dataset)
+        # Start fresh ids above the stored ids, the dataset's high-water mark and any
+        # id the client supplied, so an auto-assigned id can never collide with an
+        # explicit one later in the list (or reuse the id of a merged-away class).
+        supplied_ids = []
+        for item in classes:
+            try:
+                if item.get("id") is not None:
+                    supplied_ids.append(int(item["id"]))
+            except (TypeError, ValueError):
+                raise ValueError(f"Invalid class id: {item.get('id')!r}")
+        next_id = max([self._next_dataset_class_id(dataset), *(class_id + 1 for class_id in supplied_ids)])
 
         normalized = []
+        used_ids = set()
         for idx, item in enumerate(classes):
             name = item.get("name", "").strip()
             if not name:
@@ -518,6 +561,11 @@ class DatasetService:
             if class_id is None:
                 class_id = next_id
                 next_id += 1
+            class_id = int(class_id)
+            if class_id in used_ids:
+                # Previously reached SQLite as an IntegrityError (HTTP 500).
+                raise ValueError(f"Duplicate class id {class_id} ('{name}')")
+            used_ids.add(class_id)
             color = item.get("color") or (existing_class.get("color") if existing_class else None) or _assign_color(idx)
             normalized_class = {"id": class_id, "name": name, "color": color}
             previous = existing_by_id.get(class_id)
@@ -528,7 +576,7 @@ class DatasetService:
         dataset["classes"] = normalized
         dataset["next_class_id"] = max([next_id, *(cls["id"] + 1 for cls in normalized)])
         dataset["updated_at"] = _now()
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        self._save_dataset(project_id, dataset)
         return dataset
 
     def create_dataset_class(
@@ -579,8 +627,64 @@ class DatasetService:
         dataset["classes"] = [*retained, target]
         dataset["next_class_id"] = target_id + 1
         dataset["updated_at"] = _now()
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset", marker_required=False)
+        self._save_dataset(project_id, dataset)
         return {"class": target, "migrated_images": migrated}
+
+    def rename_class(
+        self, project_id: str, class_id: int, name: str, expected_classes: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Give a class another name, updating every annotation that uses it.
+
+        Annotations reference classes by id, so a new name is a one-row change.
+        When the name already belongs to another class (e.g. `player1` -> `player`),
+        the two are merged instead: labels and boxes move to the existing class,
+        which records the source in `merged_from` so stale ids keep resolving.
+        """
+        name = " ".join(name.split())
+        if not name or len(name) > 120:
+            raise ValueError("Enter a class name with 1–120 characters.")
+        dataset = self._load_or_create_dataset(project_id)
+        classes = dataset.get("classes", [])
+        if [{"id": entry["id"], "name": entry["name"]} for entry in classes] != expected_classes:
+            raise ValueError("The classes changed while you were editing. Reload and try again.")
+        source = next((entry for entry in classes if entry["id"] == class_id), None)
+        if source is None:
+            raise ValueError("This class no longer exists in the project.")
+
+        def uses(image: Dict[str, Any]) -> bool:
+            return class_id in (image.get("labels") or []) or any(
+                box["class_id"] == class_id for box in image.get("boxes") or []
+            )
+
+        affected = [image for image in dataset.get("images", []) if uses(image)]
+        target = next(
+            (entry for entry in classes if entry["id"] != class_id and entry["name"].strip().casefold() == name.casefold()),
+            None,
+        )
+        if target is None:
+            if source["name"] == name:
+                return {"class": source, "merged": False, "updated_images": 0}
+            source["name"] = name
+            self._save_dataset(project_id, dataset)
+            return {"class": source, "merged": False, "updated_images": len(affected)}
+
+        target_id = target["id"]
+        for image in affected:
+            if class_id in (image.get("labels") or []):
+                image["labels"] = sorted({target_id if label == class_id else label for label in image["labels"]})
+            for box in image.get("boxes") or []:
+                if box["class_id"] == class_id:
+                    box["class_id"] = target_id
+        merged_from = {previous["id"]: previous for previous in target.get("merged_from", [])}
+        merged_from[class_id] = {"id": class_id, "name": source["name"]}
+        for previous in source.get("merged_from", []):
+            merged_from[previous["id"]] = previous
+        target["merged_from"] = list(merged_from.values())
+        dataset["classes"] = [entry for entry in classes if entry["id"] != class_id]
+        # The retired id must never be handed to a new class.
+        dataset["next_class_id"] = max(self._next_dataset_class_id(dataset), class_id + 1)
+        self._save_dataset(project_id, dataset)
+        return {"class": target, "merged": True, "updated_images": len(affected)}
 
     @staticmethod
     def class_migration_targets(classes: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
@@ -605,7 +709,7 @@ class DatasetService:
         if target.get("color") != color:
             target["color"] = color
             dataset["updated_at"] = _now()
-            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+            self._save_dataset(project_id, dataset)
         return target
 
     @staticmethod
@@ -692,47 +796,39 @@ class DatasetService:
         dataset["classes"] = replacement
         dataset["next_class_id"] = next_id
         dataset["updated_at"] = _now()
-        manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        self._save_dataset(project_id, dataset)
         return dataset
 
+    # --- hot paths -----------------------------------------------------------
+    # These used to load, mutate and rewrite the entire dataset. On a real
+    # 10.8k-image project that was ~455 ms per label click and ~19.6 s to resolve
+    # the paths behind a 500-thumbnail grid. They now touch only the affected rows.
+
     def list_images(self, project_id: str, limit: int = 200, offset: int = 0) -> List[Dict[str, Any]]:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
-        return images[offset:offset + limit]
+        self._ensure_dataset_exists(project_id)
+        return dataset_repository.list_images(project_id, limit=limit, offset=offset)
 
     def get_image_path(self, project_id: str, image_id: str) -> str:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
-        for image in images:
-            if image["id"] == image_id:
-                return image["path"]
-        raise ValueError("Image not found")
+        self._ensure_dataset_exists(project_id)
+        path = dataset_repository.get_image_path(project_id, image_id)
+        if path is None:
+            raise ValueError("Image not found")
+        return path
 
     def update_image_labels(self, project_id: str, image_id: str, labels: List[int]) -> Dict[str, Any]:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
-        migrated = self.class_migration_targets(dataset.get("classes", []))
-        for image in images:
-            if image["id"] == image_id:
-                image["labels"] = sorted({migrated[label]["id"] if label in migrated else label for label in labels})
-                dataset["updated_at"] = _now()
-                manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
-                return image
-        raise ValueError("Image not found")
+        self._ensure_dataset_exists(project_id)
+        migrated = self.class_migration_targets(dataset_repository.get_classes(project_id))
+        resolved = sorted({migrated[label]["id"] if label in migrated else label for label in labels})
+        image = dataset_repository.set_image_labels(project_id, image_id, resolved)
+        if image is None:
+            raise ValueError("Image not found")
+        return image
 
     def update_images_labels(self, project_id: str, image_ids: List[str], labels: List[int]) -> Dict[str, Any]:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
-        migrated = self.class_migration_targets(dataset.get("classes", []))
-        resolved_labels = sorted({migrated[label]["id"] if label in migrated else label for label in labels})
-        updated = 0
-        for image in images:
-            if image["id"] in image_ids:
-                image["labels"] = resolved_labels
-                updated += 1
-        if updated:
-            dataset["updated_at"] = _now()
-            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+        self._ensure_dataset_exists(project_id)
+        migrated = self.class_migration_targets(dataset_repository.get_classes(project_id))
+        resolved = sorted({migrated[label]["id"] if label in migrated else label for label in labels})
+        updated = dataset_repository.set_images_labels(project_id, image_ids, resolved)
         return {"updated": updated}
 
     def apply_classification_assignments(self, project_id: str, assignments: Dict[str, int]) -> Dict[str, Any]:
@@ -772,7 +868,7 @@ class DatasetService:
 
         if updated_ids:
             dataset["updated_at"] = _now()
-            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+            self._save_dataset(project_id, dataset)
 
         return {
             "updated": len(updated_ids),
@@ -782,42 +878,34 @@ class DatasetService:
         }
 
     def update_image_boxes(self, project_id: str, image_id: str, boxes: List[Dict[str, Any]]) -> Dict[str, Any]:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
-        migrated = self.class_migration_targets(dataset.get("classes", []))
+        self._ensure_dataset_exists(project_id)
+        migrated = self.class_migration_targets(dataset_repository.get_classes(project_id))
 
         def _clamp(value: float) -> float:
             return max(0.0, min(1.0, value))
 
-        normalized_boxes = []
-        for box in boxes:
-            class_id = int(box["class_id"])
-            normalized_boxes.append({
-                "class_id": migrated[class_id]["id"] if class_id in migrated else class_id,
+        normalized_boxes = [
+            {
+                "class_id": migrated[int(box["class_id"])]["id"] if int(box["class_id"]) in migrated else int(box["class_id"]),
                 "x": _clamp(float(box["x"])),
                 "y": _clamp(float(box["y"])),
                 "w": _clamp(float(box["w"])),
                 "h": _clamp(float(box["h"]))
-            })
+            }
+            for box in boxes
+        ]
 
-        for image in images:
-            if image["id"] == image_id:
-                image["boxes"] = normalized_boxes
-                dataset["updated_at"] = _now()
-                manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
-                return image
-        raise ValueError("Image not found")
+        image = dataset_repository.set_image_boxes(project_id, image_id, normalized_boxes)
+        if image is None:
+            raise ValueError("Image not found")
+        return image
 
     def update_image_detection_status(self, project_id: str, image_id: str, detection_done: bool) -> Dict[str, Any]:
-        dataset = self._load_or_create_dataset(project_id)
-        images = dataset.get("images", [])
-        for image in images:
-            if image["id"] == image_id:
-                image["detection_done"] = bool(detection_done)
-                dataset["updated_at"] = _now()
-                manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
-                return image
-        raise ValueError("Image not found")
+        self._ensure_dataset_exists(project_id)
+        image = dataset_repository.set_image_detection_done(project_id, image_id, bool(detection_done))
+        if image is None:
+            raise ValueError("Image not found")
+        return image
 
     async def augment_classification_images(
         self,
@@ -977,7 +1065,7 @@ class DatasetService:
             dataset = self._load_or_create_dataset(project_id)
             dataset["images"].extend(generated_images)
             dataset["updated_at"] = _now()
-            manifests.save_manifest(paths.get_dataset_manifest_path(project_id), dataset, "dataset")
+            self._save_dataset(project_id, dataset)
 
         result = {
             "added": len(generated_images),
@@ -1015,7 +1103,6 @@ class DatasetService:
         requested_ids = list(dict.fromkeys(image_ids))
         deleted_ids = [image_id for image_id in requested_ids if image_id in images_by_id]
         missing_ids = [image_id for image_id in requested_ids if image_id not in images_by_id]
-        cleanup_deferred = False
         cleanup_failed_ids = []
 
         if deleted_ids:
@@ -1028,48 +1115,35 @@ class DatasetService:
             }
             dataset["images"] = remaining
             dataset["updated_at"] = _now()
-            manifest_path = paths.get_dataset_manifest_path(project_id)
-            try:
-                # Never remove bytes that still belong to an uncommitted manifest.
-                manifests.save_manifest(manifest_path, dataset, "dataset")
-            except Exception:
-                # SQLite may have committed before the filesystem marker failed.
-                # Confirm the durable result; prefer leaving bytes on disk to
-                # deleting them when the outcome of persistence is ambiguous.
-                try:
-                    saved = manifests.load_manifest(manifest_path)
-                except Exception:
-                    logger.warning("Could not verify dataset deletion after a save error", exc_info=True)
-                    raise
-                if any(image["id"] in deleted_set for image in saved.get("images", [])):
-                    raise
-                cleanup_deferred = True
-                logger.warning("Dataset deletion committed; file cleanup was skipped after a save error", exc_info=True)
+            # Never remove bytes before the deletion is committed; a failed save
+            # rolls back and raises here, before any file is touched.
+            self._save_dataset(project_id, dataset)
 
-            if not cleanup_deferred:
-                failed_paths = set()
-                for image_path in set(cleanup.values()):
-                    if image_path in kept_paths or not image_path.is_relative_to(dataset_dir):
-                        continue
-                    try:
-                        if image_path.is_file():
-                            image_path.unlink(missing_ok=True)
-                    except OSError:
-                        failed_paths.add(image_path)
-                        logger.warning("Unable to delete image file: %s", image_path, exc_info=True)
-                cleanup_failed_ids = [image_id for image_id, path in cleanup.items() if path in failed_paths]
-                for image_id in deleted_ids:
-                    try:
-                        self._cleanup_thumbnail_cache(project_id, image_id)
-                    except OSError:
-                        logger.warning("Unable to clean thumbnail for deleted image %s", image_id, exc_info=True)
+            failed_paths = set()
+            for image_path in set(cleanup.values()):
+                if image_path in kept_paths or not image_path.is_relative_to(dataset_dir):
+                    continue
+                try:
+                    if image_path.is_file():
+                        image_path.unlink(missing_ok=True)
+                except OSError:
+                    failed_paths.add(image_path)
+                    logger.warning("Unable to delete image file: %s", image_path, exc_info=True)
+            cleanup_failed_ids = [image_id for image_id, path in cleanup.items() if path in failed_paths]
+            for image_id in deleted_ids:
+                try:
+                    self._cleanup_thumbnail_cache(project_id, image_id)
+                except OSError:
+                    logger.warning("Unable to clean thumbnail for deleted image %s", image_id, exc_info=True)
 
         return {
             "deleted": len(deleted_ids),
             "missing": len(missing_ids),
             "deleted_ids": deleted_ids,
             "missing_ids": missing_ids,
-            "cleanup_deferred": cleanup_deferred,
+            # Kept for API compatibility: persistence is transactional, so file
+            # cleanup is never deferred after an ambiguous save any more.
+            "cleanup_deferred": False,
             "cleanup_failed_ids": cleanup_failed_ids,
         }
 

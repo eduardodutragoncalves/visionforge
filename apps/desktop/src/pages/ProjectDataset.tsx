@@ -542,7 +542,10 @@ export const ProjectDataset = () => {
     const augmentationRequestIdRef = useRef<string | null>(null);
     const ingestRequestRef = useRef<AbortController | null>(null);
     const pendingRef = useRef<PendingSave[]>([]);
-    const flushRef = useRef(false);
+    // Ownership token for the running flush loop (null = idle). Revoking it on project
+    // change makes an in-flight loop stop instead of writing project A's results into
+    // project B's queue.
+    const flushRef = useRef<symbol | null>(null);
     const undoRef = useRef<LabelChange[][]>([]);
     const classes = dataset?.classes ?? EMPTY_CLASSES;
     const ingestSourceTotals = useMemo(() => {
@@ -1198,9 +1201,12 @@ export const ProjectDataset = () => {
             setSaveError(null);
             return;
         }
-        flushRef.current = true;
+        const token = Symbol('flush');
+        flushRef.current = token;
         setSaveStatus('saving');
         setSaveError(null);
+        let droppedStatus: number | null = null;
+        let droppedCount = 0;
         while (pendingRef.current.length > 0) {
             const item = pendingRef.current[0];
             try {
@@ -1233,21 +1239,36 @@ export const ProjectDataset = () => {
                         }
                     );
                 }
+                // Project switched (or queue reset) while the request was in flight.
+                if (flushRef.current !== token) return;
                 if (!res.ok) {
-                    throw new Error(`HTTP ${res.status}`);
+                    // A 4xx (other than timeout / rate limit) will never succeed on retry,
+                    // e.g. the image was deleted. Keeping it at the head of the queue would
+                    // block every later save forever, so drop it and report it.
+                    const retryable = res.status >= 500 || res.status === 408 || res.status === 429;
+                    if (retryable) {
+                        throw new Error(`HTTP ${res.status}`);
+                    }
+                    droppedStatus = res.status;
+                    droppedCount += 1;
                 }
                 const remaining = pendingRef.current.slice(1);
                 updatePendingStore(remaining);
             } catch {
+                if (flushRef.current !== token) return;
                 setSaveStatus('pending');
                 setSaveError('Auto-save paused. Will retry on next change.');
-                flushRef.current = false;
+                flushRef.current = null;
                 return;
             }
         }
-        flushRef.current = false;
+        flushRef.current = null;
         setSaveStatus('saved');
-        setSaveError(null);
+        setSaveError(
+            droppedCount > 0
+                ? `${droppedCount} change(s) were rejected by the engine (HTTP ${droppedStatus}) and discarded.`
+                : null
+        );
     };
 
     const enqueuePendingBatch = (items: PendingSave[]) => {
@@ -2089,6 +2110,7 @@ export const ProjectDataset = () => {
         setIngestResult(null);
         setIngestError(null);
         pendingRef.current = [];
+        flushRef.current = null;
         setPendingCount(0);
         setSaveStatus('idle');
         setSaveError(null);

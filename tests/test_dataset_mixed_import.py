@@ -10,7 +10,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from engine.io import manifests, paths
+from engine.db.repositories.dataset_repository import dataset_repository
+from engine.io import paths
 from engine.services.dataset_service import DatasetService
 
 
@@ -52,7 +53,7 @@ class MixedDatasetImportTest(unittest.IsolatedAsyncioTestCase):
         dataset["classes"] = [{"id": 4, "name": "player"}]
         dataset["images"][0]["boxes"] = [{"class_id": 4, "x": .1, "y": .1, "w": .2, "h": .2}]
         dataset["images"][0]["detection_done"] = True
-        manifests.save_manifest(paths.get_dataset_manifest_path(self.project), dataset, "dataset")
+        dataset_repository.replace(self.project, dataset)
         return dataset["images"][0]
 
     def assert_sources_intact(self):
@@ -89,7 +90,7 @@ class MixedDatasetImportTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_precommit_failure_preserves_existing_and_rolls_back_new_files(self):
         prior = await self.seed()
-        with patch.object(manifests, "_upsert_to_sqlite", side_effect=OSError("injected database error")):
+        with patch.object(dataset_repository, "replace", side_effect=OSError("injected database error")):
             with self.assertRaisesRegex(OSError, "injected database error"):
                 await self.service.ingest_directories(self.project, [str(self.input)], frame_interval=2)
         current = DatasetService().get_dataset(self.project)
@@ -97,13 +98,6 @@ class MixedDatasetImportTest(unittest.IsolatedAsyncioTestCase):
         on_disk = {path for path in paths.get_project_dataset_dir(self.project).rglob("*") if path.is_file()}
         self.assertEqual(on_disk, {Path(prior["path"])})
         self.assert_sources_intact()
-
-    async def test_marker_failure_after_commit_preserves_referenced_files(self):
-        prior = await self.seed()
-        with patch.object(manifests, "_touch_marker", side_effect=OSError("injected marker error")):
-            with self.assertLogs("VisionForge.IO", level="WARNING"):
-                result = await self.service.ingest_directories(self.project, [str(self.input)], frame_interval=2)
-        self.assert_committed_media(prior, result)
 
     async def test_multiple_videos_use_the_same_frame_interval(self):
         prior = await self.seed()

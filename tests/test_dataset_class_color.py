@@ -8,7 +8,8 @@ from fastapi import FastAPI
 import httpx
 
 from engine.api.datasets import router
-from engine.io import manifests, paths
+from engine.db.repositories.dataset_repository import dataset_repository
+from engine.io import paths
 from engine.services.dataset_service import DatasetService
 
 
@@ -35,7 +36,7 @@ class DatasetClassColorTest(unittest.IsolatedAsyncioTestCase):
                 "boxes": [{"class_id": 6, "x": .1, "y": .2, "w": .3, "h": .4}],
                 "detection_done": True, "is_augmented": False, "augmentation_source_id": None,
             }]
-            manifests.save_manifest(paths.get_dataset_manifest_path(project), data, "dataset")
+            dataset_repository.replace(project, data)
 
     async def test_color_persists_and_changes_only_the_target_project_class(self):
         before = DatasetService().get_dataset("one")

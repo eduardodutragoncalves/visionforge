@@ -12,7 +12,8 @@ from zipfile import ZipFile
 
 from PIL import Image
 
-from engine.io import manifests, paths
+from engine.db.repositories.dataset_repository import dataset_repository
+from engine.io import paths
 from engine.services import dataset_labeled_import_service as import_module
 from engine.services.dataset_labeled_import_service import dataset_labeled_import_service as importer
 from engine.services.dataset_service import dataset_service
@@ -34,7 +35,7 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
         dataset = dataset_service.get_dataset(self.project)
         dataset["task"] = "detection"
         dataset["classes"] = [{"id": 17, "name": "player", "color": "#112233"}]
-        manifests.save_manifest(paths.get_dataset_manifest_path(self.project), dataset, "dataset")
+        dataset_repository.replace(self.project, dataset)
         image = io.BytesIO()
         Image.new("RGB", (32, 32), "green").save(image, format="PNG")
         self.image = image.getvalue()
@@ -144,7 +145,7 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
     async def test_classification_folder_import_keeps_splits_and_remaps_labels(self):
         dataset = dataset_service.get_dataset(self.project)
         dataset["task"] = "classification"
-        manifests.save_manifest(paths.get_dataset_manifest_path(self.project), dataset, "dataset")
+        dataset_repository.replace(self.project, dataset)
         source = self.root / "classification.zip"
         with ZipFile(source, "w") as archive:
             archive.writestr("train/player1/game.png", self.image)
@@ -227,7 +228,7 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
             rows = [{"ref": f"owner/item-{i}"} for i in range(20)] if page == 1 else [{"ref": "owner/item-20"}]
             return io.BytesIO(json.dumps(rows).encode())
 
-        with patch.object(import_module.opener, "open", side_effect=list_datasets), patch.object(importer, "_kaggle_format", return_value="yolo"):
+        with patch.object(import_module.opener, "open", side_effect=list_datasets), patch.object(importer, "_kaggle_inspect", return_value={"format_hint": "yolo", "classes": None, "classes_complete": False}):
             pages = [importer.search("kaggle", "football yolo", None, page) for page in range(1, 4)]
         self.assertEqual([row["slug"] for page in pages for row in page["datasets"]], [f"item-{i}" for i in range(21)])
         self.assertEqual([page["next_page"] for page in pages], [2, 3, None])

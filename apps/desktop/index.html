@@ -9,10 +9,5 @@
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
-    <script>
-      window.ipcRenderer?.on('main-process-message', (_event, message) => {
-        console.log(message)
-      })
-    </script>
   </body>
 </html>

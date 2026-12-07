@@ -32,9 +32,10 @@ let win: BrowserWindow | null = null
 let engineProcess: ChildProcessWithoutNullStreams | null = null
 let engineOwned = false
 
-const ENGINE_HEALTH_URL = process.env.VISIONFORGE_ENGINE_URL || 'http://127.0.0.1:8000/health'
 const ENGINE_PYTHON = process.env.VISIONFORGE_PYTHON || 'python'
 const ENGINE_PORT = process.env.VISIONFORGE_ENGINE_PORT || '8000'
+// Derived from ENGINE_PORT so a custom port health-checks the engine we actually spawn.
+const ENGINE_HEALTH_URL = process.env.VISIONFORGE_ENGINE_URL || `http://127.0.0.1:${ENGINE_PORT}/health`
 const resolveEngineCwd = () => {
     if (process.env.VISIONFORGE_ENGINE_CWD) {
         return process.env.VISIONFORGE_ENGINE_CWD
@@ -128,6 +129,13 @@ const startEngine = async () => {
         console.log(`[engine] exited with code ${code ?? 'unknown'}`)
         engineProcess = null
     })
+    // Without this listener a failed spawn (e.g. ENOENT when VISIONFORGE_PYTHON /
+    // `python` is not on PATH) is an uncaught exception that takes down the main process.
+    engineProcess.on('error', (err) => {
+        console.error(`[engine] failed to start "${ENGINE_PYTHON}" in ${ENGINE_CWD}: ${err.message}`)
+        engineProcess = null
+        engineOwned = false
+    })
 }
 
 const stopEngine = () => {
@@ -141,7 +149,7 @@ const stopEngine = () => {
     } else {
         try {
             process.kill(-pid, 'SIGTERM')
-        } catch (err) {
+        } catch {
             try {
                 process.kill(pid, 'SIGTERM')
             } catch {
@@ -274,13 +282,14 @@ function createWindow() {
     })
 
     win.webContents.setWindowOpenHandler(({ url }) => {
-        shell.openExternal(url)
+        // Only hand web links to the OS; other schemes (file:, custom protocol
+        // handlers) could launch arbitrary local programs.
+        if (/^https?:\/\//i.test(url)) {
+            shell.openExternal(url)
+        }
         return { action: 'deny' }
     })
 
-    win.webContents.on('did-finish-load', () => {
-        win?.webContents.send('main-process-message', new Date().toLocaleString())
-    })
     win.webContents.on('did-fail-load', (_event, code, desc, url) => {
         console.error(`[renderer] failed to load (${code}): ${desc} -> ${url}`)
     })

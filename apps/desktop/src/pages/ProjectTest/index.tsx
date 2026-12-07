@@ -198,6 +198,7 @@ export const ProjectTest = () => {
     const [singleRunBusy, setSingleRunBusy] = useState<string | null>(null);
     const [feedbackBusy, setFeedbackBusy] = useState(false);
     const [hiddenOverlayVariantIds, setHiddenOverlayVariantIds] = useState<string[]>([]);
+    const [classFilter, setClassFilter] = useState('');
 
     const imageInputRef = useRef<HTMLInputElement>(null);
     const folderInputRef = useRef<HTMLInputElement>(null);
@@ -630,6 +631,53 @@ export const ProjectTest = () => {
         setHiddenOverlayVariantIds((prev) => prev.filter((variantId) => currentVariantIdSet.has(variantId)));
     }, [currentVariantIdSet]);
 
+    const classFilterOptions = useMemo(() => {
+        const names = new Map<string, string>();
+        const add = (name?: string) => {
+            const key = normalizeClassKey(name);
+            if (key && !names.has(key)) names.set(key, String(name));
+        };
+        datasetClasses.forEach(add);
+        history.forEach((item) => Object.values(item.variants || {}).forEach((result) => (
+            result.predictions.forEach((prediction) => add(prediction.class_name))
+        )));
+        return [
+            { value: '', label: 'All classes' },
+            ...Array.from(names, ([value, label]) => ({ value, label }))
+        ];
+    }, [datasetClasses, history]);
+
+    const matchesClassFilter = useCallback(
+        (prediction: Prediction) => !classFilter || normalizeClassKey(prediction.class_name) === classFilter,
+        [classFilter]
+    );
+
+    // Detections of the filtered class by the preview model, per history image.
+    // An image the model has not been run on has no entry.
+    const classFilterCounts = useMemo(() => {
+        const counts = new Map<string, number>();
+        if (!classFilter || !focusVariantId) return counts;
+        history.forEach((item) => {
+            const result = item.variants?.[focusVariantId];
+            if (result) counts.set(item.image_id, result.predictions.filter(matchesClassFilter).length);
+        });
+        return counts;
+    }, [classFilter, focusVariantId, history, matchesClassFilter]);
+
+    const classFilterSummary = useMemo(() => {
+        const perImage = Array.from(classFilterCounts.values());
+        return {
+            tested: perImage.length,
+            found: perImage.filter((count) => count > 0).length,
+            detections: perImage.reduce((total, count) => total + count, 0)
+        };
+    }, [classFilterCounts]);
+
+    const activeFilteredPredictions = useMemo(
+        () => (activeVariantResult?.predictions || []).filter(matchesClassFilter),
+        [activeVariantResult, matchesClassFilter]
+    );
+
     const drawOverlay = useCallback(() => {
         const img = imgRef.current;
         const canvas = canvasRef.current;
@@ -664,7 +712,7 @@ export const ProjectTest = () => {
             const variantName = variantNameMap.get(variantId) || variantId;
 
             variantResult.predictions.forEach((prediction) => {
-                if (!prediction.box) return;
+                if (!prediction.box || !matchesClassFilter(prediction)) return;
                 const [x1, y1, x2, y2] = prediction.box;
                 const sx1 = x1 * scaleX;
                 const sy1 = y1 * scaleY;
@@ -684,7 +732,7 @@ export const ProjectTest = () => {
                 ctx.fillText(label, sx1 + 5, Math.max(11, sy1 - 6));
             });
         });
-    }, [activeHistory, activeHistoryCurrentEntries, focusVariantId, hiddenOverlayVariantIds, variantColorMap, variantNameMap]);
+    }, [activeHistory, activeHistoryCurrentEntries, focusVariantId, hiddenOverlayVariantIds, matchesClassFilter, variantColorMap, variantNameMap]);
 
     useEffect(() => {
         drawOverlay();
@@ -1189,7 +1237,7 @@ export const ProjectTest = () => {
                                             activeHistoryId === item.image_id
                                                 ? 'border-accent-primary bg-accent-primary/10'
                                                 : 'border-graphite-700/70 bg-graphite-900/60'
-                                        }`}
+                                        } ${classFilter && classFilterCounts.get(item.image_id) === 0 ? 'opacity-45' : ''}`}
                                     >
                                         {item.isDone && (
                                             <span className="absolute right-1 top-1 rounded border border-accent-success/60 bg-accent-success/20 px-1.5 py-0.5 text-[9px] uppercase tracking-[0.18em] text-accent-success">
@@ -1208,6 +1256,15 @@ export const ProjectTest = () => {
                                             <span>{item.testedModels}/{variants.length || 0}</span>
                                             <span>{item.evaluatedModels}/{variants.length || 0} eval</span>
                                         </div>
+                                        {classFilter && (
+                                            <div className={`mt-1 truncate text-[10px] uppercase tracking-[0.18em] ${
+                                                classFilterCounts.get(item.image_id) ? 'text-accent-success' : 'text-secondary'
+                                            }`}>
+                                                {classFilterCounts.has(item.image_id)
+                                                    ? `${classFilterCounts.get(item.image_id)} found`
+                                                    : 'Not run'}
+                                            </div>
+                                        )}
                                     </button>
                                 ))}
                             </div>
@@ -1224,15 +1281,27 @@ export const ProjectTest = () => {
                                     {activeHistory ? `${activeCoverage.tested}/${activeCoverage.total} models tested` : 'Select an image from history'}
                                 </p>
                             </div>
-                            <div className="w-full max-w-sm">
+                            <div className="flex w-full max-w-xl gap-3">
                                 <Select
                                     label="Preview model"
                                     options={variants.map((variant) => ({ value: variant.id, label: variant.name }))}
                                     value={focusVariantId}
                                     onChange={(event) => setFocusVariantId(event.target.value)}
                                 />
+                                <Select
+                                    label="Class"
+                                    options={classFilterOptions}
+                                    value={classFilter}
+                                    onChange={(event) => setClassFilter(event.target.value)}
+                                />
                             </div>
                         </div>
+                        {classFilter && (
+                            <p className="mb-3 text-xs text-secondary">
+                                Preview model found this class in {classFilterSummary.found} of {classFilterSummary.tested} tested
+                                image(s), {classFilterSummary.detections} detection(s) in total. Only this class is drawn.
+                            </p>
+                        )}
 
                         <div className="mb-4 h-2 overflow-hidden rounded bg-graphite-700">
                             <div className="h-full bg-accent-primary" style={{ width: `${activeProgressPct}%` }} />
@@ -1292,8 +1361,13 @@ export const ProjectTest = () => {
                                             <div className="text-sm font-semibold">Top: {getPredictionIdentity(activeVariantResult).label}</div>
                                             <div className="mt-1 text-xs text-secondary">Confidence {(getPredictionIdentity(activeVariantResult).confidence * 100).toFixed(1)}%</div>
                                             <div className="mt-1 text-xs text-secondary">Latency {formatLatency(activeVariantResult.latency_ms)}</div>
-                                            <div className="mt-3 space-y-1 text-xs">
-                                                {activeVariantResult.predictions.slice(0, 5).map((prediction, index) => (
+                                            {classFilter && (
+                                                <div className="mt-2 text-xs font-semibold">
+                                                    {activeFilteredPredictions.length} detection(s) of the selected class
+                                                </div>
+                                            )}
+                                            <div className="mt-3 max-h-64 space-y-1 overflow-y-auto text-xs">
+                                                {(classFilter ? activeFilteredPredictions : activeVariantResult.predictions.slice(0, 5)).map((prediction, index) => (
                                                     <div
                                                         key={`${prediction.class_id}-${index}`}
                                                         className="flex items-center justify-between rounded border border-graphite-700/70 bg-graphite-950/50 px-2 py-1"

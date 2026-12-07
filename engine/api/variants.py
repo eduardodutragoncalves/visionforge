@@ -50,7 +50,7 @@ async def list_variants(project_id: str):
     for var_dir in variants_root.iterdir():
         if var_dir.is_dir():
             manifest_path = var_dir / "variant.json"
-            if manifest_path.exists():
+            if manifests.manifest_exists(manifest_path):
                 try:
                     data = manifests.load_manifest(manifest_path)
                     deployments: List[Dict[str, Any]] = []
@@ -63,7 +63,7 @@ async def list_variants(project_id: str):
                                 if not package_dir.is_dir():
                                     continue
                                 deployment_manifest = package_dir / "manifest.json"
-                                if not deployment_manifest.exists():
+                                if not manifests.manifest_exists(deployment_manifest):
                                     continue
                                 try:
                                     deployment = manifests.load_manifest(deployment_manifest)
@@ -195,7 +195,7 @@ async def delete_deployment(project_id: str, variant_id: str, deployment_id: str
             if not package_dir.is_dir():
                 continue
             manifest_path = package_dir / "manifest.json"
-            if not manifest_path.exists():
+            if not manifests.manifest_exists(manifest_path):
                 continue
             try:
                 deployment = manifests.load_manifest(manifest_path)
@@ -240,6 +240,11 @@ async def delete_deployment(project_id: str, variant_id: str, deployment_id: str
         except Exception:
             raise HTTPException(status_code=400, detail="Unsafe deployment path")
         shutil.rmtree(package_dir, ignore_errors=True)
+    # Drop the SQLite documents too (the deployment manifest lives there, not in
+    # the directory just removed).
+    manifests.delete_manifests_under(package_dir)
+    if package_dir != matched["package_dir"]:
+        manifests.delete_manifests_under(matched["package_dir"])
 
     zip_candidates = []
     package_zip_path = deployment.get("package_zip_path")

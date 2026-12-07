@@ -1,0 +1,37 @@
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+extend-exclude = ["workspace", "node_modules", "engine/venv", ".venv"]
+
+[tool.ruff.lint]
+# Enforced gate: real defects only (undefined names, unused code, bug-prone patterns).
+#
+# `I` (import sorting) and `UP` (PEP 585/604 typing modernization) are deliberately
+# NOT enforced yet: they account for ~335 mechanical findings across the engine and
+# would bury the substantive changes in an unreviewable diff. They land later as a
+# dedicated commit via `ruff check engine --select I,UP --fix`.
+select = ["E", "F", "B"]
+ignore = [
+    # Long lines are pervasive in the runner scripts (embedded templates).
+    "E501",
+    # `raise ... from err` inside except blocks — covered by the typed-error
+    # rework (Fase 4.3) rather than flagged file by file today.
+    "B904",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Runner scripts embed large generated README/script templates.
+"engine/runners/*.py" = ["E402"]
+# FastAPI's dependency injection is *designed* around calls in argument defaults
+# (`File(...)`, `Form(...)`, `Depends(...)`). B008 is a false positive here.
+"engine/api/*.py" = ["B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["engine/tests"]
+asyncio_mode = "auto"
+markers = [
+    "slow: real model training/export (needs ultralytics + torch); deselect with -m \"not slow\"",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning:jsonschema.*",
+]

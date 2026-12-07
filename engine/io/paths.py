@@ -23,8 +23,31 @@ def get_settings_dir() -> Path:
 def get_llm_settings_path() -> Path:
     return get_settings_dir() / "llm_settings.json"
 
+class InvalidPathSegmentError(ValueError):
+    """An id that would escape its parent directory when joined into a path."""
+
+
+def _safe_segment(value: str, kind: str) -> str:
+    """Reject ids that are not a single, plain path component.
+
+    Ids arrive straight from URL path parameters. Without this, an id of ".."
+    resolved `get_run_dir(pid, "..")` to the project directory itself, and
+    `DELETE /projects/{pid}/runs/%2E%2E` then rmtree'd the whole project.
+    """
+    text = str(value) if value is not None else ""
+    if (
+        not text
+        or text in (".", "..")
+        or "/" in text
+        or "\\" in text
+        or "\x00" in text
+    ):
+        raise InvalidPathSegmentError(f"Invalid {kind}: {value!r}")
+    return text
+
+
 def get_project_dir(project_id: str) -> Path:
-    return get_projects_root() / project_id
+    return get_projects_root() / _safe_segment(project_id, "project id")
 
 def get_project_dataset_dir(project_id: str) -> Path:
     return get_project_dir(project_id) / "dataset"
@@ -48,13 +71,13 @@ def get_runs_dir(project_id: str) -> Path:
     return get_project_dir(project_id) / "runs"
 
 def get_run_dir(project_id: str, run_id: str) -> Path:
-    return get_runs_dir(project_id) / run_id
+    return get_runs_dir(project_id) / _safe_segment(run_id, "run id")
 
 def get_variants_dir(project_id: str) -> Path:
     return get_project_dir(project_id) / "variants"
 
 def get_variant_dir(project_id: str, variant_id: str) -> Path:
-    return get_variants_dir(project_id) / variant_id
+    return get_variants_dir(project_id) / _safe_segment(variant_id, "variant id")
 
 def get_dataset_manifest_path(project_id: str) -> Path:
     return get_project_dir(project_id) / "dataset.json"

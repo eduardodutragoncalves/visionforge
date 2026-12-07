@@ -6,6 +6,7 @@ import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
 import { Select } from '../components/ui/Select';
+import { ProjectCard } from '../components/ui/ProjectCard';
 import { ENGINE_HTTP_URL, ENGINE_WS_URL } from '../lib/engine';
 
 interface Project {
@@ -23,6 +24,8 @@ interface Project {
     sources_total?: number;
     runs_total?: number;
     last_run_at?: string | null;
+    /** First dataset image, used as the card cover; absent for an empty project. */
+    cover_image_id?: string | null;
 }
 
 interface DeleteState {
@@ -50,6 +53,8 @@ const fetchWithTimeout = async (url: string, timeoutMs = PROJECTS_LOAD_TIMEOUT_M
 
 const normalizeAnalysisType = (type: Project['analysis_type']): 'classification' | 'detection' =>
     type === 'detection' ? 'detection' : 'classification';
+
+const formatCount = (value?: number) => (value ?? 0).toLocaleString();
 
 const formatDate = (iso: string) => {
     const parsed = new Date(iso);
@@ -278,7 +283,7 @@ export const Projects = () => {
                         <span>Object Detection ({detectionCount})</span>
                     </button>
                 </div>
-                <div className="stagger-children grid gap-6 sm:grid-cols-2">
+                <div className="grid gap-6 sm:grid-cols-2 2xl:grid-cols-3">
                     {loading && (
                         <Card>
                             <div className="text-secondary">Loading projects...</div>
@@ -304,79 +309,36 @@ export const Projects = () => {
                         </Card>
                     )}
 
-                    {!loading && !error && filteredProjects.map((project) => {
+                    {!loading && !error && filteredProjects.map((project, index) => {
                         const projectType = normalizeAnalysisType(project.analysis_type);
                         const isDetection = projectType === 'detection';
+                        const cover = project.cover_image_id
+                            ? `${API_BASE_URL}/projects/${project.id}/dataset/images/${encodeURIComponent(project.cover_image_id)}/thumbnail?size=512`
+                            : null;
                         return (
-                        <Card key={project.id} hoverEffect className="relative flex flex-col gap-4 overflow-hidden">
-                            <span
-                                className={clsx(
-                                    'absolute left-3 top-3 inline-flex h-8 w-8 items-center justify-center rounded-full border text-[10px] font-semibold uppercase tracking-[0.12em]',
-                                    isDetection
-                                        ? 'border-accent-warning/60 bg-accent-warning/10 text-accent-warning'
-                                        : 'border-accent-primary/60 bg-accent-primary/10 text-accent-primary'
-                                )}
-                                title={isDetection ? 'Object Detection' : 'Classification'}
-                            >
-                                {isDetection ? 'OD' : 'C'}
-                            </span>
-                            <div className="flex items-start justify-between">
-                                <div className="pl-9">
-                                    <h3 className="font-semibold text-lg">{project.name}</h3>
-                                    <div className="text-xs text-secondary font-mono">{project.id}</div>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                    <Button
-                                        size="sm"
-                                        variant="secondary"
-                                        onClick={() => navigate(`/projects/${project.id}/dataset`)}
-                                    >
-                                        Open
-                                    </Button>
-                                    <Button
-                                        size="sm"
-                                        variant="secondary"
-                                        className="border-accent-error/60 text-accent-error hover:text-white"
-                                        onClick={() => handleDelete(project)}
-                                    >
-                                        Delete
-                                    </Button>
-                                </div>
-                            </div>
-                            <p className="text-secondary text-sm">
-                                {project.description || 'No description.'}
-                            </p>
-                            <div className="grid gap-2 text-xs text-secondary">
-                                <div>Created at {formatDate(project.created_at)}</div>
-                                {project.last_run_at && (
-                                    <div>Last run {formatDate(project.last_run_at)}</div>
-                                )}
-                            </div>
-                            <div className="grid gap-2 sm:grid-cols-2 text-xs">
-                                <div className="stat-chip">
-                                    <span>Images</span>
-                                    <strong>{project.images_total ?? 0}</strong>
-                                </div>
-                                <div className="stat-chip">
-                                    <span>Labeled</span>
-                                    <strong>{project.labeled_images ?? 0}</strong>
-                                </div>
-                                <div className="stat-chip">
-                                    <span>Labels</span>
-                                    <strong>{project.labels_total ?? 0}</strong>
-                                </div>
-                                <div className="stat-chip">
-                                    <span>Runs</span>
-                                    <strong>{project.runs_total ?? 0}</strong>
-                                </div>
-                            </div>
-                            <div className="flex flex-wrap gap-2 text-xs uppercase tracking-[0.3em] text-secondary">
-                                <span>{isDetection ? 'Detection' : 'Classification'}</span>
-                                <span>Classes {project.classes_total ?? 0}</span>
-                                <span>Sources {project.sources_total ?? 0}</span>
-                            </div>
-                        </Card>
-                    )})}
+                            <ProjectCard
+                                key={project.id}
+                                index={index}
+                                title={project.name}
+                                subtitle={project.id}
+                                description={project.description}
+                                type={isDetection ? 'detection' : 'classification'}
+                                image={cover}
+                                stats={[
+                                    { label: 'Images', value: formatCount(project.images_total) },
+                                    { label: 'Labeled', value: formatCount(project.labeled_images) },
+                                    { label: 'Classes', value: formatCount(project.classes_total) },
+                                    { label: 'Runs', value: formatCount(project.runs_total) },
+                                ]}
+                                footnote={
+                                    `Created ${formatDate(project.created_at)}` +
+                                    (project.last_run_at ? ` · Last run ${formatDate(project.last_run_at)}` : '')
+                                }
+                                onOpen={() => navigate(`/projects/${project.id}/dataset`)}
+                                onDelete={() => handleDelete(project)}
+                            />
+                        );
+                    })}
                 </div>
             </div>
             {isCreateModalOpen && (

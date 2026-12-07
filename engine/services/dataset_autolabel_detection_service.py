@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import closing
 import io
 import logging
 import threading
@@ -10,6 +11,8 @@ from typing import Any, Dict, List, Optional
 from PIL import Image, ImageOps
 
 from engine.core.events import manager
+from engine.db.connection import connect, transaction
+from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import manifests, paths
 from engine.services.dataset_service import dataset_service
 from engine.services.inference_service import inference_service
@@ -1058,13 +1061,18 @@ class DatasetAutoLabelDetectionService:
                         manifest["updated_at"] = now
                         documents.append((self._manifest_path(project_id), manifest, None))
 
-            if accepted or not image.get("detection_done"):
-                image["boxes"] = boxes
-                image["detection_done"] = True
-                dataset["updated_at"] = now
-                documents.append((paths.get_dataset_manifest_path(project_id), dataset, "dataset"))
-            if documents:
-                manifests.save_manifests_atomically(documents)
+            save_image = bool(accepted or not image.get("detection_done"))
+            if save_image or documents:
+                # The reviewed image (relational rows) and the suggestion manifest it
+                # consumed (JSON document) commit together or not at all.
+                with closing(connect()) as conn, transaction(conn):
+                    if documents:
+                        manifests.save_manifests_in_transaction(conn, documents)
+                    if save_image:
+                        image = dataset_repository.set_image_boxes(
+                            project_id, image_id, boxes, detection_done=True, conn=conn
+                        )
+                manifests.touch_markers(path for path, _, _ in documents)
             return {"image": image, "boxes_accepted": accepted, "unmapped_boxes": unmapped}
 
     async def apply_detection_suggestions(

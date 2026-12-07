@@ -1,24 +1,38 @@
 import sys
 import os
+import csv
 import json
 import time
 import argparse
+import threading
 import yaml
 import traceback
 import shutil
 from pathlib import Path
-from datetime import datetime
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import manifests
-from engine.services.training_devices import is_mps_available, resolve_training_device
+from engine.io import paths as vf_paths
+from engine.services.training_devices import (
+    CUDA_MEMORY_ERROR,
+    is_cuda_memory_error,
+    is_mps_available,
+    is_multi_gpu_device,
+    resolve_training_device,
+)
 
 # Redirect stdout to ensure we catch everything, though we will print specifically for events
 # We need to ensure we don't mix up Ultralytics logs with our JSON events if possible
 # Ultralytics logs to stdout/stderr. We will use a unique prefix VF_EVENT:
+
+# Multi-GPU workers share this stdout and leave their progress bar on an unfinished
+# line; events then start with a newline so they still begin a line of their own.
+_EVENT_PREFIX = ""
+
 
 def emit_event(event_type, payload):
     envelope = {
@@ -26,7 +40,7 @@ def emit_event(event_type, payload):
         "payload": payload,
         "timestamp": time.time()
     }
-    print(f"VF_EVENT: {json.dumps(envelope)}", flush=True)
+    print(f"{_EVENT_PREFIX}VF_EVENT: {json.dumps(envelope)}", flush=True)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -75,6 +89,8 @@ def main():
         "run_id": args.run_id,
         "total_epochs": args.epochs,
         "config": vars(args),
+        # Tells the orchestrator not to guess metrics from the console output.
+        "metrics_source": "runner",
     })
     emit_event("train/logs", {
         "level": "INFO",
@@ -137,8 +153,10 @@ def main():
                 train_count = max(1, train_count - overflow)
         return train_count, val_count, test_count
 
-    def load_selected_image_ids(manifest_path: Path, version_id: str):
-        versions_manifest_path = manifest_path.parent / "dataset_versions.json"
+    def load_selected_image_ids(version_id: str):
+        # Resolved from the project id, not from `dataset.json`'s location: projects
+        # created after the relational migration never get a `dataset.json`.
+        versions_manifest_path = vf_paths.get_dataset_versions_manifest_path(args.project_id)
         if not manifests.manifest_exists(versions_manifest_path):
             raise ValueError(f"Dataset version {version_id} was selected but dataset_versions.json was not found")
         payload = manifests.load_manifest(versions_manifest_path)
@@ -165,10 +183,9 @@ def main():
             return image_ids
         raise ValueError(f"Dataset version {version_id} not found")
 
-    def build_classification_dataset(manifest_path: Path, output_dir: Path, selected_image_ids=None) -> Path:
-        if not manifests.manifest_exists(manifest_path):
+    def build_classification_dataset(dataset: dict, output_dir: Path, selected_image_ids=None) -> Path:
+        if not dataset:
             raise ValueError("Dataset manifest not found for classification")
-        dataset = manifests.load_manifest(manifest_path)
         classes = dataset.get("classes", [])
         images = dataset.get("images", [])
         if selected_image_ids:
@@ -218,10 +235,9 @@ def main():
                     shutil.copy2(source_path, target_path)
         return output_dir
 
-    def build_detection_dataset(manifest_path: Path, output_dir: Path, selected_image_ids=None):
-        if not manifests.manifest_exists(manifest_path):
+    def build_detection_dataset(dataset: dict, output_dir: Path, selected_image_ids=None):
+        if not dataset:
             raise ValueError("Dataset manifest not found for detection")
-        dataset = manifests.load_manifest(manifest_path)
 
         classes = dataset.get("classes", [])
         images = dataset.get("images", [])
@@ -409,21 +425,25 @@ def main():
         return output_dir, class_names
 
     selected_image_ids = None
-    manifest_path = Path(args.dataset_manifest) if args.dataset_manifest else None
+
+    # Load the dataset from the relational tables. The `dataset.json` blob is a
+    # frozen pre-migration snapshot and would silently train on stale labels.
+    project_dataset = dataset_repository.load(args.project_id)
+
     selected_version_id = str(args.dataset_version_id or "").strip()
     if selected_version_id:
-        if not manifest_path or not manifests.manifest_exists(manifest_path):
-            raise ValueError("Dataset version requires a valid dataset manifest")
-        selected_image_ids = load_selected_image_ids(manifest_path, selected_version_id)
+        if not project_dataset:
+            raise ValueError("Dataset version requires a dataset for this project")
+        selected_image_ids = load_selected_image_ids(selected_version_id)
 
     if task == "classify":
         classification_root = dataset_path
         train_dir = classification_root / "train"
         if selected_image_ids or not train_dir.exists():
-            if not manifest_path:
-                raise ValueError("Dataset manifest is required to build a versioned classification dataset")
+            if not project_dataset:
+                raise ValueError("Dataset is required to build a versioned classification dataset")
             classification_root = build_classification_dataset(
-                manifest_path,
+                project_dataset,
                 run_dir / "cls_dataset",
                 selected_image_ids=selected_image_ids
             )
@@ -436,9 +456,9 @@ def main():
         val_path = detection_root / "valid" / "images"
         test_path = detection_root / "test" / "images"
 
-        if manifest_path and manifests.manifest_exists(manifest_path):
+        if project_dataset:
             detection_root, detection_class_names = build_detection_dataset(
-                manifest_path,
+                project_dataset,
                 run_dir / "det_dataset",
                 selected_image_ids=selected_image_ids
             )
@@ -458,7 +478,7 @@ def main():
             classes_file = detection_root / "classes.txt"
             if classes_file.exists():
                 with open(classes_file, "r") as f:
-                    lines = [l.strip() for l in f.readlines() if l.strip()]
+                    lines = [line.strip() for line in f.readlines() if line.strip()]
                     if lines:
                         detection_class_names = lines
 
@@ -498,7 +518,6 @@ def main():
 
     def on_train_epoch_end(trainer):
         """Called at end of training epoch"""
-        metrics = trainer.metrics
         epoch = trainer.epoch + 1
         
         # Extract relevant metrics
@@ -537,6 +556,88 @@ def main():
             "level": "INFO"
         })
 
+    # Multi-GPU training runs in a DDP subprocess that Ultralytics builds from the
+    # trainer arguments alone, so the callback above never fires there. Each
+    # finished epoch is read from the results.csv the subprocess writes instead.
+    results_csv_path = run_dir / "yolo_run" / "results.csv"
+    csv_epochs_emitted = 0
+    csv_last_metrics = {}
+
+    def _csv_number(row, *keys):
+        for key in keys:
+            try:
+                return float(row[key])
+            except (KeyError, TypeError, ValueError):
+                continue
+        return None
+
+    def emit_results_csv_epochs():
+        nonlocal csv_epochs_emitted, csv_last_metrics
+        try:
+            with open(results_csv_path, newline="") as handle:
+                rows = [
+                    {(key or "").strip(): (value or "").strip() for key, value in row.items()}
+                    for row in csv.DictReader(handle)
+                ]
+        except OSError:
+            return
+        for row in rows:
+            epoch = _csv_number(row, "epoch")
+            if epoch is None or int(epoch) <= csv_epochs_emitted:
+                continue
+            loss_key = next((key for key in row if key.startswith("train/")), None)
+            loss_value = _csv_number(row, loss_key)
+            parsed_metrics = {
+                "epoch": int(epoch),
+                "total_epochs": args.epochs,
+                "loss": loss_value if loss_value is not None else 0.0,
+            }
+            if task == "classify":
+                names = {
+                    "accuracy": ("metrics/accuracy_top1", "metrics/accuracy"),
+                    "accuracy_top5": ("metrics/accuracy_top5",),
+                }
+            else:
+                names = {
+                    "map50": ("metrics/mAP50(B)",),
+                    "map5095": ("metrics/mAP50-95(B)",),
+                    "precision": ("metrics/precision(B)",),
+                    "recall": ("metrics/recall(B)",),
+                }
+            for name, keys in names.items():
+                value = _csv_number(row, *keys)
+                parsed_metrics[name] = value if value is not None else 0
+            csv_epochs_emitted = int(epoch)
+            csv_last_metrics = parsed_metrics
+            emit_event("train/metrics", parsed_metrics)
+            emit_event("train/logs", {
+                "message": f"Epoch {int(epoch)} completed. Loss: {parsed_metrics['loss']:.4f}",
+                "level": "INFO"
+            })
+
+    multi_gpu = is_multi_gpu_device(args.device)
+    if multi_gpu:
+        global _EVENT_PREFIX
+        _EVENT_PREFIX = "\n"
+    csv_watch_stop = threading.Event()
+
+    def watch_results_csv():
+        while not csv_watch_stop.wait(1.0):
+            emit_results_csv_epochs()
+
+    def fail_out_of_memory():
+        emit_event("train/oom_detected", {
+            "batch_size": args.batch,
+            "suggtestions": [
+                "Reduce batch size (currently " + str(args.batch) + ")",
+                "Reduce image size (imgsz)",
+                "Enable Automatic Mixed Precision (AMP)"
+            ]
+        })
+        emit_event("train/logs", {"message": CUDA_MEMORY_ERROR, "level": "ERROR"})
+        emit_event("train/failed", {"error": CUDA_MEMORY_ERROR})
+        sys.exit(1)
+
     # 3. Training
     try:
         model_name = args.model
@@ -550,25 +651,36 @@ def main():
                 "level": "INFO",
                 "message": f"Normalizing loaded model task from '{model_task_raw}' to '{model_task_normalized}'."
             })
-            setattr(model, "task", model_task_normalized)
+            model.task = model_task_normalized
         
         # Register hooks
-        model.add_callback("on_train_epoch_end", on_train_epoch_end)
+        csv_watcher = None
+        if multi_gpu:
+            csv_watcher = threading.Thread(target=watch_results_csv, daemon=True)
+            csv_watcher.start()
+        else:
+            model.add_callback("on_train_epoch_end", on_train_epoch_end)
 
         print("Starting Ultralytics Training...", flush=True)
-        
-        results = model.train(
-            data=str(data_root) if task == "classify" else str(data_yaml_path),
-            project=str(run_dir),
-            name="yolo_run",
-            epochs=args.epochs,
-            batch=args.batch,
-            device=None if args.device == "cuda" else args.device,
-            imgsz=args.imgsz,
-            task=task,
-            exist_ok=True,
-            verbose=True
-        )
+
+        try:
+            results = model.train(
+                data=str(data_root) if task == "classify" else str(data_yaml_path),
+                project=str(run_dir),
+                name="yolo_run",
+                epochs=args.epochs,
+                batch=args.batch,
+                device=None if args.device == "cuda" else args.device,
+                imgsz=args.imgsz,
+                task=task,
+                exist_ok=True,
+                verbose=True
+            )
+        finally:
+            if csv_watcher is not None:
+                csv_watch_stop.set()
+                csv_watcher.join()
+                emit_results_csv_epochs()
         
         # Move/Copy specific checkpoints if needed, or rely on 'yolo_run' folder
         # Ultralytics saves to project/name/weights
@@ -581,26 +693,28 @@ def main():
 
         emit_event("train/completed", {
             "run_id": args.run_id,
-            "final_map": results.box.map50 if hasattr(results, 'box') else 0
+            "final_map": results.box.map50 if hasattr(results, 'box') else csv_last_metrics.get("map50", 0)
         })
 
     except torch.cuda.OutOfMemoryError:
-        emit_event("train/oom_detected", {
-            "batch_size": args.batch,
-            "suggtestions": [
-                "Reduce batch size (currently " + str(args.batch) + ")",
-                "Reduce image size (imgsz)",
-                "Enable Automatic Mixed Precision (AMP)"
-            ]
-        })
-        emit_event("train/logs", {"message": "CUDA OOM Detected!", "level": "ERROR"})
-        emit_event("train/failed", {"error": "CUDA Out Of Memory"})
-        sys.exit(1)
-        
+        fail_out_of_memory()
+
     except Exception as e:
         traceback.print_exc()
+        if is_cuda_memory_error(e):
+            fail_out_of_memory()
         emit_event("train/failed", {"error": str(e)})
         sys.exit(1)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        # Dataset preparation runs before the training try/except inside main(); a
+        # failure there used to exit with only a traceback, so the UI never got a
+        # train/failed event explaining why.
+        traceback.print_exc()
+        emit_event("train/failed", {"error": str(e)})
+        sys.exit(1)

@@ -4,10 +4,15 @@ from typing import Any, Dict, List, Optional
 import uuid
 from datetime import datetime
 import asyncio
+import logging
 
+from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import paths, manifests
 from engine.core.events import manager
+from engine.core.tasks import spawn
 from engine.services.sqlite_cache_service import sqlite_cache_service
+
+logger = logging.getLogger("VisionForge.Projects")
 
 router = APIRouter()
 
@@ -25,6 +30,7 @@ class ProjectResponse(BaseModel):
     updated_at: str
     datasets: List[str]
     images_total: int = 0
+    cover_image_id: Optional[str] = None
     labeled_images: int = 0
     labels_total: int = 0
     classes_total: int = 0
@@ -39,66 +45,25 @@ def _normalize_project(data: dict) -> dict:
 
 
 def _compute_dataset_stats(project_id: str, analysis_type: str) -> Dict[str, Any]:
-    stats = {
-        "images_total": 0,
-        "labeled_images": 0,
-        "labels_total": 0,
-        "classes_total": 0,
-        "sources_total": 0,
-    }
+    """Count images, labels and classes with aggregate SQL.
 
-    dataset_path = paths.get_dataset_manifest_path(project_id)
-    if not manifests.manifest_exists(dataset_path):
-        return stats
-
-    dataset_stats_path = paths.get_project_dir(project_id) / "dataset_stats.json"
-    dataset_mtime_ns = 0
-    try:
-        dataset_mtime_ns = int(dataset_path.stat().st_mtime_ns)
-    except Exception:
-        dataset_mtime_ns = 0
-
-    if dataset_mtime_ns > 0 and manifests.manifest_exists(dataset_stats_path):
-        try:
-            cached = manifests.load_manifest(dataset_stats_path)
-            if int(cached.get("source_mtime_ns", 0) or 0) == dataset_mtime_ns:
-                return {
-                    "images_total": int(cached.get("images_total", 0) or 0),
-                    "labeled_images": int(cached.get("labeled_images", 0) or 0),
-                    "labels_total": int(cached.get("labels_total", 0) or 0),
-                    "classes_total": int(cached.get("classes_total", 0) or 0),
-                    "sources_total": int(cached.get("sources_total", 0) or 0),
-                }
-        except Exception:
-            pass
-
-    try:
-        dataset = manifests.load_manifest(dataset_path)
-        images = dataset.get("images", [])
-        stats["images_total"] = len(images)
-        stats["classes_total"] = len(dataset.get("classes", []))
-        stats["sources_total"] = len(dataset.get("sources", []))
-        task = dataset.get("task") or analysis_type
-        if task == "detection":
-            stats["labeled_images"] = sum(1 for image in images if image.get("boxes"))
-            stats["labels_total"] = sum(len(image.get("boxes", [])) for image in images)
-        else:
-            stats["labeled_images"] = sum(1 for image in images if image.get("labels"))
-            stats["labels_total"] = sum(len(image.get("labels", [])) for image in images)
-
-        if dataset_mtime_ns > 0:
-            manifests.save_manifest(dataset_stats_path, {
-                "source_mtime_ns": dataset_mtime_ns,
-                "images_total": stats["images_total"],
-                "labeled_images": stats["labeled_images"],
-                "labels_total": stats["labels_total"],
-                "classes_total": stats["classes_total"],
-                "sources_total": stats["sources_total"],
-                "updated_at": datetime.now().isoformat(),
-            })
-    except Exception:
-        pass
-    return stats
+    This used to parse the whole dataset blob in Python and memoize the result in a
+    `dataset_stats.json` document keyed by the blob's mtime. With the data in
+    relational tables the counts are five indexed COUNT queries, which is faster
+    than reading the cache was -- so the cache, and a whole class of staleness bugs
+    with it, is gone.
+    """
+    meta = dataset_repository.get_meta(project_id)
+    if meta is None:
+        return {
+            "cover_image_id": None,
+            "images_total": 0,
+            "labeled_images": 0,
+            "labels_total": 0,
+            "classes_total": 0,
+            "sources_total": 0,
+        }
+    return dataset_repository.stats(project_id, meta.get("task") or analysis_type)
 
 
 def _compute_run_stats(project_id: str) -> Dict[str, Any]:
@@ -148,6 +113,7 @@ def _compute_run_stats(project_id: str) -> Dict[str, Any]:
 
 def _compute_project_stats(project_id: str, analysis_type: str) -> dict:
     stats = {
+        "cover_image_id": None,
         "images_total": 0,
         "labeled_images": 0,
         "labels_total": 0,
@@ -170,7 +136,7 @@ def _attach_stats(data: dict) -> dict:
 
 @router.get("/projects", response_model=List[ProjectResponse])
 async def list_projects():
-    cache_key = "api:projects:list:v1"
+    cache_key = "api:projects:list:v2"
     signature = sqlite_cache_service.projects_signature()
     cached_payload = sqlite_cache_service.get_payload(cache_key, signature)
     if isinstance(cached_payload, list):
@@ -242,7 +208,7 @@ async def delete_project(project_id: str):
     projects_root = paths.get_projects_root().resolve()
     if not project_dir.exists():
         raise HTTPException(status_code=404, detail="Project not found")
-    if not str(project_dir).startswith(str(projects_root)):
+    if not project_dir.is_relative_to(projects_root):
         raise HTTPException(status_code=403, detail="Invalid project path")
 
     async def _delete_with_progress():
@@ -291,7 +257,14 @@ async def delete_project(project_id: str):
         try:
             manifests.delete_manifests_under(project_dir)
         except Exception:
-            pass
+            logger.exception("Failed to delete manifests for project %s", project_id)
+        try:
+            # The relational dataset rows are not under the project directory, so the
+            # manifest sweep above does not reach them; without this they outlived the
+            # project forever.
+            dataset_repository.delete(project_id)
+        except Exception:
+            logger.exception("Failed to delete dataset rows for project %s", project_id)
 
         await manager.broadcast("project/delete_progress", {
             "project_id": project_id,
@@ -301,5 +274,5 @@ async def delete_project(project_id: str):
             "progress": 100
         })
 
-    asyncio.create_task(_delete_with_progress())
+    spawn(_delete_with_progress(), name=f"delete-project-{project_id}")
     return {"status": "delete_started", "project_id": project_id}

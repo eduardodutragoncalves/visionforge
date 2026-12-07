@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from engine.io import manifests, paths
+from engine.db.repositories.dataset_repository import dataset_repository
+from engine.io import paths
 from engine.services.dataset_service import DatasetService
 
 
@@ -35,7 +36,7 @@ class DatasetDeleteTest(unittest.TestCase):
                     "boxes": [{"class_id": 0, "x": .1, "y": .1, "w": .2, "h": .2}] if done else [],
                     "detection_done": done, "is_augmented": False, "augmentation_source_id": None,
                 })
-            manifests.save_manifest(paths.get_dataset_manifest_path(project), session, "dataset")
+            dataset_repository.replace(project, session)
 
             result = service.delete_images(project, ["pending", "reviewed", "imported", "reviewed", "missing"])
             self.assertEqual(result["deleted_ids"], ["pending", "reviewed", "imported"])
@@ -69,12 +70,12 @@ class DatasetDeleteTest(unittest.TestCase):
                 "id": image_id, "path": str(path), "labels": [], "boxes": [],
                 "detection_done": done, "is_augmented": False, "augmentation_source_id": None,
             })
-        manifests.save_manifest(paths.get_dataset_manifest_path(project), dataset, "dataset")
+        dataset_repository.replace(project, dataset)
         return service, project, dataset_dir
 
     def test_precommit_error_keeps_rows_and_files_and_retry_succeeds(self):
         service, project, directory = self._setup_two_frames()
-        with patch.object(manifests, "_upsert_to_sqlite", side_effect=OSError("test DB write failure")):
+        with patch.object(dataset_repository, "replace", side_effect=OSError("test DB write failure")):
             with self.assertRaisesRegex(OSError, "test DB write failure"):
                 service.delete_images(project, ["pending", "reviewed"])
         reopened = DatasetService().get_dataset(project)
@@ -85,20 +86,6 @@ class DatasetDeleteTest(unittest.TestCase):
         self.assertEqual(result["deleted"], 2)
         self.assertEqual(result["cleanup_failed_ids"], [])
         self.assertFalse((directory / "pending.jpg").exists())
-
-    def test_postcommit_marker_error_reports_removal_and_retains_files(self):
-        service, project, directory = self._setup_two_frames()
-        with patch.object(manifests, "_touch_marker", side_effect=OSError("test marker failure")):
-            with self.assertLogs("VisionForge.Dataset", level="WARNING"):
-                result = service.delete_images(project, ["pending", "reviewed"])
-        self.assertTrue(result["cleanup_deferred"])
-        self.assertEqual(result["deleted_ids"], ["pending", "reviewed"])
-        self.assertEqual(DatasetService().get_dataset(project)["images"], [])
-        self.assertTrue((directory / "pending.jpg").exists())
-        self.assertTrue((directory / "reviewed.jpg").exists())
-        retry = service.delete_images(project, ["pending", "reviewed"])
-        self.assertEqual(retry["deleted"], 0)
-        self.assertEqual(retry["missing_ids"], ["pending", "reviewed"])
 
     def test_cleanup_error_reports_retained_file_without_claiming_failure_to_remove_rows(self):
         service, project, directory = self._setup_two_frames()
@@ -123,7 +110,7 @@ class DatasetDeleteTest(unittest.TestCase):
         service, project, directory = self._setup_two_frames()
         dataset = service.get_dataset(project)
         dataset["images"][1]["path"] = dataset["images"][0]["path"]
-        manifests.save_manifest(paths.get_dataset_manifest_path(project), dataset, "dataset")
+        dataset_repository.replace(project, dataset)
         result = service.delete_images(project, ["pending"])
         self.assertEqual(result["deleted_ids"], ["pending"])
         self.assertEqual((directory / "pending.jpg").read_bytes(), b"pending")

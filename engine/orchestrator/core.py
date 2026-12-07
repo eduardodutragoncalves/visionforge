@@ -5,18 +5,34 @@ import math
 import os
 import re
 import shutil
-import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
 from datetime import datetime
 
 from engine.core.events import manager
+from engine.core.tasks import spawn
+from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import paths, manifests
 from engine.orchestrator.post_processor import handle_training_completion
 from engine.orchestrator.runtimes import RuntimeBuilder
 from engine.services.gpu_stats import get_gpu_stats
+from engine.services.training_devices import CUDA_MEMORY_ERROR, is_cuda_memory_error
 
 logger = logging.getLogger("VisionForge.Orchestrator")
+
+# asyncio's default StreamReader limit is 64 KiB; one longer line (e.g. tqdm's
+# carriage-return progress output, which has no newline) made readline() raise and
+# killed the run's log reader.
+_STREAM_LINE_LIMIT = 16 * 1024 * 1024
+
+
+def _kill_quietly(process) -> None:
+    if process.returncode is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+
 
 class Orchestrator:
     def __init__(self):
@@ -95,7 +111,7 @@ class Orchestrator:
             if job is None:
                 self.queue.task_done()
                 break
-            asyncio.create_task(self._run_job_guarded(job))
+            spawn(self._run_job_guarded(job), name=f"job-{job.get('run_id')}")
 
     async def _run_job_guarded(self, job: Dict):
         run_id = job.get("run_id")
@@ -261,14 +277,14 @@ class Orchestrator:
                  "segmentation": "segment",
              }
              dataset_manifest_path = paths.get_dataset_manifest_path(project_id)
-             if manifests.manifest_exists(dataset_manifest_path):
-                 try:
-                     dataset = manifests.load_manifest(dataset_manifest_path)
-                     raw_task = str(dataset.get("task") or dataset_task).strip().lower()
-                     dataset_task = task_aliases.get(raw_task, raw_task or dataset_task)
-                     dataset_path = dataset.get("root_path") or str(paths.get_project_dataset_dir(project_id))
-                 except Exception:
-                     dataset_path = None
+             # Read the dataset header from the relational tables, not the frozen
+             # `dataset.json` blob -- that blob stops being updated once a project
+             # is migrated, so trusting it here would train against a stale task.
+             dataset_meta = dataset_repository.get_meta(project_id)
+             if dataset_meta:
+                 raw_task = str(dataset_meta.get("task") or dataset_task).strip().lower()
+                 dataset_task = task_aliases.get(raw_task, raw_task or dataset_task)
+                 dataset_path = dataset_meta.get("root_path") or str(paths.get_project_dataset_dir(project_id))
 
              if manifests.manifest_exists(Path(project_json_path)):
                  p_data = manifests.load_manifest(Path(project_json_path))
@@ -278,7 +294,7 @@ class Orchestrator:
             
              if not dataset_path:
                  self._update_run_status(run_json_path, "failed")
-                 await manager.broadcast("train/logs", {"level": "ERROR", "message": "No dataset found in project"})
+                 await self._broadcast_train_failure(run_id, project_id, "No dataset found in project")
                  return
 
              script_args = [
@@ -345,19 +361,23 @@ class Orchestrator:
             logger.info(f"Command[{runtime}]: {cmd}")
         except Exception as e:
              self._update_run_status(run_json_path, "failed")
-             await manager.broadcast("train/logs", {"level": "ERROR", "message": f"Runtime Error: {e}"})
+             await self._broadcast_train_failure(run_id, project_id, f"Runtime Error: {e}")
              return
 
         process = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=cwd
+            cwd=cwd,
+            limit=_STREAM_LINE_LIMIT,
         )
 
         # In some multi-GPU Ultralytics modes, python callbacks that emit VF_EVENT metrics
         # may not run in the parent process. Keep a log-based fallback parser for progress.
         saw_vf_metrics = False
+        # What the run said about its own failure, kept for run.json and the UI.
+        runner_error: Optional[str] = None
+        memory_error_seen = False
         fallback_last_epoch = 0
         fallback_last_loss: Optional[float] = None
         fallback_last_accuracy: Optional[float] = None
@@ -383,6 +403,7 @@ class Orchestrator:
             
             async def read_stream(stream, is_stderr=False):
                 nonlocal saw_vf_metrics, fallback_last_epoch, fallback_last_loss, fallback_last_accuracy
+                nonlocal runner_error, memory_error_seen
                 nonlocal fallback_last_map50, fallback_last_map5095, fallback_last_precision, fallback_last_recall
                 while True:
                     line = await stream.readline()
@@ -413,13 +434,19 @@ class Orchestrator:
                                 saw_vf_metrics = True
                                 f_metrics.write(json.dumps(payload) + "\n")
                                 f_metrics.flush()
-                            
+                            elif event_type == "train/started" and payload.get("metrics_source") == "runner":
+                                saw_vf_metrics = True
+                            elif event_type == "train/failed" and payload.get("error"):
+                                runner_error = str(payload["error"])
+
                             # Broadcast to UI
                             await manager.broadcast(event_type, payload)
                             
                         except json.JSONDecodeError:
                             logger.error(f"Failed to parse event: {decoded_line}")
                     else:
+                        if is_cuda_memory_error(decoded_line):
+                            memory_error_seen = True
                         # Broadcast inputs from stdout (YOLO logs) to UI logs too
                         if not is_stderr:
                              # Limit chatter? For now send all
@@ -503,10 +530,16 @@ class Orchestrator:
                                 "level": "ERROR"
                              })
 
-            await asyncio.gather(
-                read_stream(process.stdout),
-                read_stream(process.stderr, is_stderr=True)
-            )
+            try:
+                await asyncio.gather(
+                    read_stream(process.stdout),
+                    read_stream(process.stderr, is_stderr=True)
+                )
+            except BaseException:
+                # Nobody drains the pipes any more; a surviving child would block
+                # on a full pipe while still holding the GPU.
+                _kill_quietly(process)
+                raise
 
             exit_code = await process.wait()
             if exit_code == 0:
@@ -562,11 +595,21 @@ class Orchestrator:
 
                 await manager.broadcast("train/completed", {"run_id": run_id, "exit_code": 0})
             else:
+                error = runner_error or f"exit_code={exit_code}"
+                if memory_error_seen and error != CUDA_MEMORY_ERROR:
+                    # A multi-GPU worker ran out of memory: the runner only sees its
+                    # subprocess exit, so the cause is taken from the log.
+                    error = CUDA_MEMORY_ERROR
+                    await manager.broadcast("train/logs", {
+                        "run_id": run_id, "project_id": project_id, "level": "ERROR", "message": error,
+                    })
                 self._update_run_status(run_json_path, "failed", {
                     "failed_at": datetime.now().isoformat(),
-                    "error": f"exit_code={exit_code}"
+                    "error": error
                 })
-                await manager.broadcast("train/failed", {"run_id": run_id, "exit_code": exit_code})
+                await manager.broadcast("train/failed", {
+                    "run_id": run_id, "project_id": project_id, "exit_code": exit_code, "error": error,
+                })
 
     async def _run_export_job(self, project_id: str, run_id: str, config: Dict):
         variant_id = config.get("variant_id")
@@ -659,7 +702,8 @@ class Orchestrator:
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=cwd
+            cwd=cwd,
+            limit=_STREAM_LINE_LIMIT,
         )
         self.active_processes[run_id] = process
 
@@ -702,10 +746,14 @@ class Orchestrator:
                             "level": "ERROR" if is_stderr else "INFO"
                         })
 
-                await asyncio.gather(
-                    read_stream(process.stdout),
-                    read_stream(process.stderr, is_stderr=True)
-                )
+                try:
+                    await asyncio.gather(
+                        read_stream(process.stdout),
+                        read_stream(process.stderr, is_stderr=True)
+                    )
+                except BaseException:
+                    _kill_quietly(process)
+                    raise
 
             exit_code = await process.wait()
         finally:
@@ -737,7 +785,7 @@ class Orchestrator:
             return
 
         deployment_manifest_path = package_dir / "manifest.json"
-        if not deployment_manifest_path.exists():
+        if not manifests.manifest_exists(deployment_manifest_path):
             artifact_path = artifacts_dir / f"model.{export_format}"
             deployment_manifest = {
                 "id": f"deploy_{timestamp}",
@@ -765,13 +813,23 @@ class Orchestrator:
 
         manifests.save_manifest(manifest_path, data)
 
+    async def _broadcast_train_failure(self, run_id: str, project_id: str, error: str) -> None:
+        """Tell the UI a training run failed.
+
+        The early-exit paths used to send only an untagged `train/logs` line. The
+        desktop drops log events without a run_id, and with no `train/failed` the
+        run stayed on "starting" forever.
+        """
+        await manager.broadcast("train/logs", {"run_id": run_id, "level": "ERROR", "message": error})
+        await manager.broadcast("train/failed", {"run_id": run_id, "project_id": project_id, "error": error})
+
     async def _handle_job_failure(self, job, error_msg):
         # Fallback to ensure run.json is updated if python crash
+        project_id = job.get("project_id")
+        run_id = job.get("run_id")
+        if not project_id or not run_id:
+            return
         try:
-            project_id = job.get("project_id")
-            run_id = job.get("run_id")
-            if not project_id or not run_id:
-                return
             run_dir = os.path.join(self.workspace_root, "projects", project_id, "runs", run_id)
             run_json_path = os.path.join(run_dir, "run.json")
             self._update_run_status(run_json_path, "failed", {
@@ -779,7 +837,21 @@ class Orchestrator:
                 "error": error_msg
             })
         except Exception:
-            pass
+            logger.exception("Could not mark run %s as failed", run_id)
+        try:
+            config = job.get("config") or {}
+            if str(config.get("type", "train")) == "export":
+                await manager.broadcast("export/failed", {
+                    "run_id": run_id,
+                    "project_id": project_id,
+                    "variant_id": config.get("variant_id"),
+                    "target_id": config.get("target_id", "edge_generic"),
+                    "error": error_msg,
+                })
+            else:
+                await self._broadcast_train_failure(run_id, project_id, error_msg)
+        except Exception:
+            logger.exception("Could not broadcast failure for run %s", run_id)
 
     def reconcile_stale_runs(self, project_id: Optional[str] = None) -> int:
         """
