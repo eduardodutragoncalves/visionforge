@@ -1,4 +1,4 @@
-import { app, BrowserWindow, shell, ipcMain, dialog, type IpcMainInvokeEvent, type OpenDialogOptions } from 'electron'
+import { app, BrowserWindow, screen, shell, ipcMain, dialog, type IpcMainInvokeEvent, type OpenDialogOptions } from 'electron'
 import path from 'node:path'
 import { release } from 'node:os'
 import http from 'node:http'
@@ -261,6 +261,22 @@ async function handleReadTextFile(targetPath: string) {
     }
 }
 
+// The interface is laid out for a 2560px-wide display. On a smaller display the
+// whole page is zoomed out by the same proportion, so the layout keeps its shape
+// instead of growing taller than the screen.
+const DESIGN_DISPLAY_WIDTH = 2560
+const MIN_DISPLAY_ZOOM = 0.65
+
+function applyDisplayZoom() {
+    if (!win || win.isDestroyed()) return
+    const { width } = screen.getDisplayMatching(win.getBounds()).workAreaSize
+    const zoom = Math.min(1, Math.max(MIN_DISPLAY_ZOOM, width / DESIGN_DISPLAY_WIDTH))
+    if (Math.abs(win.webContents.getZoomFactor() - zoom) > 0.001) {
+        win.webContents.setZoomFactor(zoom)
+        console.log(`[VisionForge] Display is ${width}px wide; interface zoom ${zoom.toFixed(2)}.`)
+    }
+}
+
 function createWindow() {
     win = new BrowserWindow({
         icon: APP_ICON,
@@ -315,6 +331,14 @@ function createWindow() {
 
     win.on('maximize', notifyMaximize)
     win.on('unmaximize', notifyMaximize)
+
+    // Chromium restores its own per-site zoom on every load, and the window can
+    // be dragged to a display of another size.
+    win.webContents.on('did-finish-load', applyDisplayZoom)
+    win.on('moved', applyDisplayZoom)
+    win.on('maximize', applyDisplayZoom)
+    screen.removeListener('display-metrics-changed', applyDisplayZoom)
+    screen.on('display-metrics-changed', applyDisplayZoom)
 
     if (isDev) {
         // The Vite plugin can advertise localhost even when it only binds IPv4.
