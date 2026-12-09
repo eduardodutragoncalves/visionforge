@@ -65,26 +65,31 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(train["boxes"][0]["x"], .1875)
         self.assertTrue(Path(train["path"]).is_file())
 
-    async def test_ndjson_renames_annotations_and_retains_negative_frame(self):
+    async def test_ndjson_renames_annotations_and_skips_reviewed_empty_frame_with_single_class(self):
         (self.root / "frame.png").write_bytes(self.image)
         source = self.root / "football.ndjson"
         records = [
-            {"type": "dataset", "task": "detect", "name": "Football", "class_names": {"4": "player1", "9": "goal"}},
+            {"type": "dataset", "task": "detect", "name": "Football", "class_names": {"4": "goalkeeper"}},
             {"type": "image", "file": "frame.png", "split": "test", "annotations": {"boxes": [[4, .5, .4, .2, .25]]}},
-            {"type": "image", "file": "frame.png", "metadata": {"reviewed": True}},
+            {
+                "type": "image", "file": "empty.png", "url": "https://cdn.ul.run/empty.png",
+                "metadata": {"reviewed": True},
+            },
         ]
         source.write_text("\n".join(map(json.dumps, records)))
         preview = importer.preview(str(source))
-        result = await importer.import_file(
-            self.project, preview["path"], preview["signature"], {4: "forward", 9: "goal"}
-        )
-        self.assertEqual(result, {"count": 2, "boxes": 1})
+        with patch.object(import_module.opener, "open", return_value=io.BytesIO(self.image)) as download:
+            result = await importer.import_file(
+                self.project, preview["path"], preview["signature"], {4: "keeper"}
+            )
+        download.assert_not_called()
+        self.assertEqual(result, {"count": 1, "boxes": 1})
         dataset = dataset_service.get_dataset(self.project)
-        self.assertEqual([item["name"] for item in dataset["classes"]], ["player", "forward", "goal"])
-        self.assertEqual(dataset["images"][0]["split"], "test")
-        self.assertEqual(dataset["images"][0]["boxes"][0]["class_id"], dataset["classes"][1]["id"])
-        self.assertEqual(dataset["images"][1]["boxes"], [])
-        self.assertTrue(dataset["images"][1]["detection_done"])
+        self.assertEqual([item["name"] for item in dataset["classes"]], ["player", "keeper"])
+        image, = dataset["images"]
+        self.assertEqual(image["split"], "test")
+        self.assertEqual(image["boxes"][0]["class_id"], dataset["classes"][1]["id"])
+        self.assertTrue(image["detection_done"])
 
     async def test_ndjson_downloads_only_matching_images_and_reports_progress(self):
         source = self.root / "remote.ndjson"

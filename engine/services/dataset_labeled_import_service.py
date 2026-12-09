@@ -449,14 +449,12 @@ class DatasetLabeledImportService:
         if not selected:
             raise ValueError("Select at least one class to import.")
 
-        images = parsed.images
-        if len(selected) < len(parsed.classes):
-            images = [
-                image for image in images
-                if selected.intersection(image.labels) or any(box["class_id"] in selected for box in image.boxes)
-            ]
-            if not images:
-                raise ValueError("No images contain the selected classes.")
+        images = [
+            image for image in parsed.images
+            if selected.intersection(image.labels) or any(box["class_id"] in selected for box in image.boxes)
+        ]
+        if not images:
+            raise ValueError("No images contain the selected classes.")
 
         total = len(images)
         phase = "downloading" if any(image.url for image in images) else "preparing"

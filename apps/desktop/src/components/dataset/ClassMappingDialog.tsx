@@ -48,7 +48,7 @@ export function ClassMappingDialog({
                     Uncheck a class to skip it. Give multiple source classes the same target name to merge them.
                 </p>
                 {filterImages && (
-                    <p className="mt-1 text-sm text-secondary">When you skip classes, only images with a selected class are imported.</p>
+                    <p className="mt-1 text-sm text-secondary">Only images with annotations for a selected class are imported.</p>
                 )}
                 {projectLabels && (
                     <datalist id={labelsId}>
