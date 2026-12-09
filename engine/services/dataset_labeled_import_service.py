@@ -9,6 +9,7 @@ import re
 import shutil
 import time
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from itertools import zip_longest
@@ -20,6 +21,9 @@ from urllib.parse import urlencode, urljoin
 from urllib.request import Request
 from zipfile import ZipFile
 
+from anyio import from_thread, to_thread
+
+from engine.core.events import manager
 from engine.io import paths
 from engine.services import roboflow_catalog
 from engine.services.catalog_classes import (
@@ -333,13 +337,16 @@ class DatasetLabeledImportService:
         if signature != _signature(path):
             raise ValueError("The dataset file changed during inspection. Choose it again.")
         counts = Counter(box["class_id"] for image in parsed.images for box in image.boxes)
-        label_counts = Counter(label for image in parsed.images for label in set(image.labels))
+        image_counts = Counter(
+            class_id for image in parsed.images
+            for class_id in set(image.labels).union(box["class_id"] for box in image.boxes)
+        )
         return {
             "path": str(path), "signature": signature, "name": parsed.name, "format": parsed.format,
             "image_count": len(parsed.images), "box_count": sum(counts.values()),
             "classes": [{
-                "id": class_id, "name": name,
-                **({"image_count": label_counts[class_id]} if task == "classification" else {"boxes": counts[class_id]}),
+                "id": class_id, "name": name, "image_count": image_counts[class_id],
+                **({"boxes": counts[class_id]} if task == "detection" else {}),
             } for class_id, name in parsed.classes.items()],
         }
 
@@ -397,7 +404,7 @@ class DatasetLabeledImportService:
             raise
 
     @staticmethod
-    def _stage(path: Path, images: list[LabeledImage], staging: Path):
+    def _stage(path: Path, images: list[LabeledImage], staging: Path, on_image: Callable[[int], None] | None = None):
         files = []
         with ExitStack() as stack:
             archive = stack.enter_context(ZipFile(path)) if path.suffix.lower() == ".zip" else None
@@ -422,9 +429,14 @@ class DatasetLabeledImportService:
                 except (HTTPError, URLError, TimeoutError) as exc:
                     raise ValueError(f"Could not download {image.file.name}. Download a fresh NDJSON export or import a YOLO ZIP.") from exc
                 files.append((output, image.split, image.boxes, image.reviewed, image.labels))
+                if on_image is not None:
+                    on_image(len(files))
         return files
 
-    async def import_file(self, project_id: str, file_path: str, signature: str, class_mapping: dict[int, str | None]):
+    async def import_file(
+        self, project_id: str, file_path: str, signature: str, class_mapping: dict[int, str | None],
+        request_id: str | None = None,
+    ):
         task = dataset_service.get_dataset(project_id)["task"]
         path = Path(file_path).expanduser().resolve(strict=True)
         if _signature(path) != signature:
@@ -433,6 +445,38 @@ class DatasetLabeledImportService:
         if class_mapping.keys() != parsed.classes.keys() or any(name is not None and not name.strip() for name in class_mapping.values()):
             raise ValueError("Choose a target class or skip each source class.")
         names = {class_id: name.strip() if name is not None else None for class_id, name in class_mapping.items()}
+        selected = {class_id for class_id, name in names.items() if name is not None}
+        if not selected:
+            raise ValueError("Select at least one class to import.")
+
+        images = parsed.images
+        if len(selected) < len(parsed.classes):
+            images = [
+                image for image in images
+                if selected.intersection(image.labels) or any(box["class_id"] in selected for box in image.boxes)
+            ]
+            if not images:
+                raise ValueError("No images contain the selected classes.")
+
+        total = len(images)
+        phase = "downloading" if any(image.url for image in images) else "preparing"
+
+        async def report_progress(status: str, processed: int):
+            if request_id is not None:
+                await manager.broadcast("dataset/labeled_import_progress", {
+                    "project_id": project_id, "request_id": request_id, "status": status,
+                    "processed": processed, "total": total, "source_total": len(parsed.images),
+                })
+
+        last_reported = time.monotonic()
+
+        def report_image(processed: int):
+            nonlocal last_reported
+            now = time.monotonic()
+            if processed == total or now - last_reported >= 0.25:
+                from_thread.run(report_progress, phase, processed)
+                last_reported = now
+
         catalog = self._catalog_source(project_id, path)
         labeled_dataset = {
             "name": f"{catalog['owner']}/{catalog['slug']}" if catalog else path.name,
@@ -444,9 +488,11 @@ class DatasetLabeledImportService:
         # Dataset rows live in SQLite, so nothing else guarantees this folder exists.
         paths.ensure_dirs(project_dir)
         with TemporaryDirectory(prefix=".labeled-stage-", dir=project_dir) as directory:
-            files = await asyncio.to_thread(self._stage, path, parsed.images, Path(directory))
+            await report_progress(phase, 0)
+            files = await to_thread.run_sync(self._stage, path, images, Path(directory), report_image if request_id else None)
             if _signature(path) != signature:
                 raise ValueError("The dataset file changed during import. Choose it again.")
+            await report_progress("saving", total)
             result = dataset_service.commit_labeled_import(project_id, str(path), files, names, labeled_dataset)
         return result
 

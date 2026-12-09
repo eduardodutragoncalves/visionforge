@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
@@ -7,7 +7,7 @@ export type ImportClass = { id: number; name: string; boxes?: number; image_coun
 export type ClassMapping = Record<number, string | null>;
 
 export function ClassMappingDialog({
-    title, subtitle, classes, initialMapping, projectLabels, saving, action, error, onClose, onSave,
+    title, subtitle, classes, initialMapping, projectLabels, saving, action, error, filterImages, progress, onClose, onSave,
 }: {
     title: string;
     subtitle: string;
@@ -17,6 +17,8 @@ export function ClassMappingDialog({
     saving: boolean;
     action: string;
     error: string;
+    filterImages?: boolean;
+    progress?: ReactNode;
     onClose: () => void;
     onSave: (mapping: ClassMapping) => void;
 }) {
@@ -28,6 +30,8 @@ export function ClassMappingDialog({
             keep: initialMapping?.[id] !== null,
         }]))
     );
+    const targets = Object.values(mapping);
+    const needsSelection = filterImages && !targets.some((target) => target.keep);
     return (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby={titleId}>
             <div className="modal-card max-h-[90vh] max-w-[760px] overflow-y-auto">
@@ -43,6 +47,9 @@ export function ClassMappingDialog({
                 <p className="mt-3 text-sm text-secondary">
                     Uncheck a class to skip it. Give multiple source classes the same target name to merge them.
                 </p>
+                {filterImages && (
+                    <p className="mt-1 text-sm text-secondary">When you skip classes, only images with a selected class are imported.</p>
+                )}
                 {projectLabels && (
                     <datalist id={labelsId}>
                         {projectLabels.map((label) => <option key={label} value={label} />)}
@@ -63,8 +70,14 @@ export function ClassMappingDialog({
                                     }}
                                 />
                                 <span>{item.name}</span>
-                                {item.boxes != null && <span className="text-xs tabular-nums text-secondary">{item.boxes.toLocaleString()} boxes</span>}
-                                {item.image_count != null && <span className="text-xs tabular-nums text-secondary">{item.image_count.toLocaleString()} images</span>}
+                                {(item.boxes != null || item.image_count != null) && (
+                                    <span className="text-xs tabular-nums text-secondary">
+                                        {[
+                                            item.boxes != null ? `${item.boxes.toLocaleString()} boxes` : null,
+                                            item.image_count != null ? `${item.image_count.toLocaleString()} images` : null,
+                                        ].filter(Boolean).join(' · ')}
+                                    </span>
+                                )}
                             </label>
                             <Input
                                 aria-label={`Target class for ${item.name}`}
@@ -80,6 +93,7 @@ export function ClassMappingDialog({
                         </div>
                     ))}
                 </div>
+                {progress}
                 {error && <p role="alert" className="mt-2 text-xs text-error">{error}</p>}
                 <div className="modal-actions mt-4">
                     <Button variant="secondary" size="sm" onClick={onClose} disabled={saving}>Cancel</Button>
@@ -88,9 +102,9 @@ export function ClassMappingDialog({
                         onClick={() => onSave(Object.fromEntries(Object.entries(mapping).map(([id, target]) => [
                             id, target.keep ? target.name : null,
                         ])))}
-                        disabled={saving || Object.values(mapping).some((target) => target.keep && !target.name.trim())}
+                        disabled={saving || needsSelection || targets.some((target) => target.keep && !target.name.trim())}
                     >
-                        {saving ? 'Saving…' : action}
+                        {saving ? (filterImages ? 'Importing…' : 'Saving…') : action}
                     </Button>
                 </div>
             </div>

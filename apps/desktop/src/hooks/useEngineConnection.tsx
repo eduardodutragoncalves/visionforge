@@ -83,6 +83,8 @@ export const useEngineConnection = () => {
                         window.dispatchEvent(new CustomEvent('vf-export-completed', { detail: msg.data }));
                     } else if (msg.event === 'export/failed') {
                         window.dispatchEvent(new CustomEvent('vf-export-failed', { detail: msg.data }));
+                    } else if (msg.event === 'dataset/labeled_import_progress') {
+                        window.dispatchEvent(new CustomEvent('vf-labeled-import-progress', { detail: msg.data }));
                     }
                 } catch {
                     console.error("Failed to parse WS msg", event.data);

@@ -41,6 +41,7 @@ class LabeledDatasetImportRequest(BaseModel):
     path: str
     signature: str
     class_mapping: dict[int, Optional[str]]
+    request_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 class ScanDatasetRequest(BaseModel):
     path: str
@@ -454,7 +455,7 @@ async def preview_labeled_dataset(project_id: str, request: ImportDatasetRequest
 async def import_labeled_dataset(project_id: str, request: LabeledDatasetImportRequest):
     try:
         return await dataset_labeled_import_service.import_file(
-            project_id, request.path, request.signature, request.class_mapping,
+            project_id, request.path, request.signature, request.class_mapping, request.request_id,
         )
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -55,17 +55,15 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
         imported = await importer.import_file(
             self.project, preview["path"], preview["signature"], {0: "player", 1: "PLAYER", 2: None}
         )
-        self.assertEqual(imported, {"count": 2, "boxes": 2})
+        self.assertEqual(imported, {"count": 1, "boxes": 2})
         dataset = dataset_service.get_dataset(self.project)
         self.assertEqual(dataset["classes"], [{"id": 17, "name": "player", "color": "#112233"}])
-        train, val = dataset["images"]
-        self.assertEqual((train["split"], val["split"]), ("train", "val"))
+        train, = dataset["images"]
+        self.assertEqual(train["split"], "train")
         self.assertTrue(train["detection_done"])
-        self.assertFalse(val["detection_done"])
         self.assertEqual([entry["class_id"] for entry in train["boxes"]], [17, 17])
         self.assertEqual(train["boxes"][0]["x"], .1875)
-        self.assertNotEqual(train["path"], val["path"])
-        self.assertTrue(Path(train["path"]).is_file() and Path(val["path"]).is_file())
+        self.assertTrue(Path(train["path"]).is_file())
 
     async def test_ndjson_renames_annotations_and_retains_negative_frame(self):
         (self.root / "frame.png").write_bytes(self.image)
@@ -73,39 +71,56 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
         records = [
             {"type": "dataset", "task": "detect", "name": "Football", "class_names": {"4": "player1", "9": "goal"}},
             {"type": "image", "file": "frame.png", "split": "test", "annotations": {"boxes": [[4, .5, .4, .2, .25]]}},
-            {"type": "image", "file": "frame.png", "metadata": {"reviewed": True}, "annotations": {"boxes": [[9, .5, .5, .4, .4]]}},
+            {"type": "image", "file": "frame.png", "metadata": {"reviewed": True}},
         ]
         source.write_text("\n".join(map(json.dumps, records)))
         preview = importer.preview(str(source))
         result = await importer.import_file(
-            self.project, preview["path"], preview["signature"], {4: "forward", 9: None}
+            self.project, preview["path"], preview["signature"], {4: "forward", 9: "goal"}
         )
         self.assertEqual(result, {"count": 2, "boxes": 1})
         dataset = dataset_service.get_dataset(self.project)
-        self.assertEqual([item["name"] for item in dataset["classes"]], ["player", "forward"])
+        self.assertEqual([item["name"] for item in dataset["classes"]], ["player", "forward", "goal"])
         self.assertEqual(dataset["images"][0]["split"], "test")
         self.assertEqual(dataset["images"][0]["boxes"][0]["class_id"], dataset["classes"][1]["id"])
         self.assertEqual(dataset["images"][1]["boxes"], [])
         self.assertTrue(dataset["images"][1]["detection_done"])
 
-    async def test_ndjson_downloads_image_from_its_record_url(self):
+    async def test_ndjson_downloads_only_matching_images_and_reports_progress(self):
         source = self.root / "remote.ndjson"
         image_url = "https://cdn.ul.run/frame.png?Expires=123&Signature=test"
         records = [
-            {"type": "dataset", "task": "detect", "class_names": {"0": "player"}},
+            {"type": "dataset", "task": "detect", "class_names": {"0": "player", "1": "goal"}},
+            {
+                "type": "image", "file": "goal.png", "url": "https://cdn.ul.run/goal.png",
+                "annotations": {"boxes": [[1, .5, .5, .2, .2]]},
+            },
             {
                 "type": "image", "file": "frame.png", "url": image_url, "split": "val",
-                "annotations": {"boxes": [[0, .5, .5, .2, .2]]},
+                "annotations": {"boxes": [[0, .5, .5, .2, .2], [1, .5, .5, .4, .4]]},
             },
+            {"type": "image", "file": "empty.png", "url": "https://cdn.ul.run/empty.png"},
         ]
         source.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
-        with patch.object(import_module.opener, "open", return_value=io.BytesIO(self.image)) as download:
+        with (
+            patch.object(import_module.opener, "open", return_value=io.BytesIO(self.image)) as download,
+            patch.object(import_module.manager, "broadcast") as broadcast,
+        ):
             preview = importer.preview(str(source))
+            self.assertEqual([entry["image_count"] for entry in preview["classes"]], [1, 2])
             download.assert_not_called()
-            result = await importer.import_file(self.project, preview["path"], preview["signature"], {0: "player"})
+            result = await importer.import_file(
+                self.project, preview["path"], preview["signature"], {0: "player", 1: None}, request_id="test-import",
+            )
 
         download.assert_called_once()
         self.assertEqual(download.call_args.args[0].full_url, image_url)
+        self.assertEqual([call.args for call in broadcast.await_args_list], [
+            ("dataset/labeled_import_progress", {
+                "project_id": self.project, "request_id": "test-import", "status": status,
+                "processed": processed, "total": 1, "source_total": 3,
+            }) for status, processed in [("downloading", 0), ("downloading", 1), ("saving", 1)]
+        ])
         self.assertEqual(result, {"count": 1, "boxes": 1})
         image, = dataset_service.get_dataset(self.project)["images"]
         self.assertEqual(image["split"], "val")
@@ -138,12 +153,11 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
         mapping = {row["id"]: None if row["name"] == "goal" else "player" for row in preview["classes"]}
         result = await importer.import_file(self.project, preview["path"], preview["signature"], mapping)
 
-        self.assertEqual(result, {"count": 3, "boxes": 2})
-        train, val, unreviewed = dataset_service.get_dataset(self.project)["images"]
-        self.assertEqual([train["split"], val["split"], unreviewed["split"]], ["train", "val", "val"])
+        self.assertEqual(result, {"count": 2, "boxes": 2})
+        train, val = dataset_service.get_dataset(self.project)["images"]
+        self.assertEqual([train["split"], val["split"]], ["train", "val"])
         self.assertEqual(train["boxes"], [{"class_id": 17, "x": .125, "y": .25, "w": .375, "h": .5}])
         self.assertEqual(val["boxes"], [{"class_id": 17, "x": 0, "y": 0, "w": .25, "h": .375}])
-        self.assertFalse(unreviewed["detection_done"])
 
     async def test_pascal_voc_preserves_boxes_and_image_set(self):
         source = self.root / "match-voc.zip"
@@ -179,11 +193,11 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(item["image_count"] for item in preview["classes"]), 3)
         mapping = {entry["id"]: None if entry["name"] == "goal" else "player" for entry in preview["classes"]}
         result = await importer.import_file(self.project, preview["path"], preview["signature"], mapping)
-        self.assertEqual(result, {"count": 3, "boxes": 0, "labels": 2})
+        self.assertEqual(result, {"count": 2, "boxes": 0, "labels": 2})
         images = {entry["split"]: entry for entry in dataset_service.get_dataset(self.project)["images"]}
         self.assertEqual(images["train"]["labels"], [17])
         self.assertEqual(images["val"]["labels"], [17])
-        self.assertEqual(images["test"]["labels"], [])
+        self.assertNotIn("test", images)
 
     def test_catalog_search_uses_project_classification_task(self):
         def list_datasets(request, timeout):

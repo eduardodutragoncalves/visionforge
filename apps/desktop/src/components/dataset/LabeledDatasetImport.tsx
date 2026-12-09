@@ -44,6 +44,14 @@ type ImportPreview = {
     box_count: number;
     classes: ImportClass[];
 };
+type ImportProgress = {
+    project_id: string;
+    request_id: string;
+    status: 'downloading' | 'preparing' | 'saving';
+    processed: number;
+    total: number;
+    source_total: number;
+};
 type CatalogPage = { datasets: CatalogDataset[]; next_page: number | null };
 type CatalogSearch = { query: string; classes: string[]; results: CatalogDataset[]; nextPage: number | null };
 type CatalogDownload = { provider: CatalogProvider; dataset: CatalogDataset } & (
@@ -123,6 +131,43 @@ async function catalogRequest<T>(input: CatalogRequest): Promise<T> {
     return request<T>(projectId, `/${operation}`, body);
 }
 
+const IMPORT_STAGE_LABEL = {
+    downloading: 'Downloading images…', preparing: 'Preparing images…', saving: 'Saving dataset…',
+};
+
+function DatasetImportProgress({ progress }: { progress: ImportProgress | null }) {
+    const label = progress ? IMPORT_STAGE_LABEL[progress.status] : 'Reading dataset…';
+    const percent = progress ? Math.floor(progress.processed * 100 / progress.total) : 0;
+    return (
+        <div className="mt-4 space-y-2 rounded-lg border border-graphite-700/70 p-3 text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <span role="status" className="inline-flex items-center gap-2">
+                    <span className="motion-safe:animate-spin" aria-hidden="true"><Loader2 size={14} /></span>
+                    {label}
+                </span>
+                {progress && (
+                    <span className="tabular-nums text-secondary">
+                        {progress.processed.toLocaleString()} / {progress.total.toLocaleString()} images · {percent}%
+                    </span>
+                )}
+            </div>
+            {progress && (
+                <>
+                    <div role="progressbar" aria-label="Dataset import progress" aria-valuenow={percent}
+                        className="h-2 overflow-hidden rounded-full bg-graphite-800">
+                        <div className="h-full rounded-full bg-accent-primary motion-safe:transition-[width]" style={{ width: `${percent}%` }} />
+                    </div>
+                    {progress.total < progress.source_total && (
+                        <p className="text-xs text-secondary">
+                            {progress.total.toLocaleString()} of {progress.source_total.toLocaleString()} images match the selected classes.
+                        </p>
+                    )}
+                </>
+            )}
+        </div>
+    );
+}
+
 export const LabeledDatasetImport = ({
     projectId, task, sources, onImported,
 }: {
@@ -146,8 +191,21 @@ export const LabeledDatasetImport = ({
     const downloads = useCatalogDownloads((state) => state[downloadScope] ?? EMPTY_DOWNLOADS);
     const [preview, setPreview] = useState<(ImportPreview & { downloadKey?: string }) | null>(null);
     const [operation, setOperation] = useState<'preview' | 'import' | null>(null);
+    const importRequest = useRef<string | null>(null);
+    const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
+
+    useEffect(() => {
+        const handleProgress = (event: Event) => {
+            const progress = (event as CustomEvent<ImportProgress>).detail;
+            if (progress.project_id === projectId && progress.request_id === importRequest.current) {
+                setImportProgress(progress);
+            }
+        };
+        window.addEventListener('vf-labeled-import-progress', handleProgress);
+        return () => window.removeEventListener('vf-labeled-import-progress', handleProgress);
+    }, [projectId]);
 
     const { history, imported } = useMemo(() => {
         const imported = new Set<string>();
@@ -293,14 +351,18 @@ export const LabeledDatasetImport = ({
     };
 
     const importDataset = async (mapping: ClassMapping) => {
-        if (!preview || operation) return;
+        if (!preview || operation || importRequest.current) return;
+        const requestId = crypto.randomUUID();
+        importRequest.current = requestId;
         setOperation('import');
+        setImportProgress(null);
         setError('');
         try {
             const result = await request<{ count: number; boxes: number; labels?: number }>(projectId, '', {
                 path: preview.path,
                 signature: preview.signature,
                 class_mapping: mapping,
+                request_id: requestId,
             });
             if (preview.downloadKey) updateDownload(downloadScope, preview.downloadKey);
             setPreview(null);
@@ -315,6 +377,7 @@ export const LabeledDatasetImport = ({
         } catch (error) {
             setError(error instanceof Error ? error.message : 'Could not import this dataset.');
         } finally {
+            importRequest.current = null;
             setOperation(null);
         }
     };
@@ -559,6 +622,8 @@ export const LabeledDatasetImport = ({
                     saving={operation === 'import'}
                     action="Import dataset"
                     error={error}
+                    filterImages
+                    progress={operation === 'import' && <DatasetImportProgress progress={importProgress} />}
                     onClose={() => setPreview(null)}
                     onSave={(mapping) => void importDataset(mapping)}
                 />
