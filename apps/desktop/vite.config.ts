@@ -1,10 +1,12 @@
 import { defineConfig } from 'vite'
 import path from 'node:path'
+import { startup } from 'vite-plugin-electron'
 import electron from 'vite-plugin-electron/simple'
 import react from '@vitejs/plugin-react'
 
 delete process.env.ELECTRON_RUN_AS_NODE;
 delete process.env.ELECTRON_NO_ATTACH_CONSOLE;
+startup.treeKill = true;
 
 // Either the main or the preload build can finish last.
 function startVisionForge({ startup }: { startup: (args: string[], options: { cwd: string }) => Promise<unknown> }) {
