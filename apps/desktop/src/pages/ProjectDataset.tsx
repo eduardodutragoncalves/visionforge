@@ -2756,8 +2756,8 @@ export const ProjectDataset = () => {
         options?: { skipConfirmation?: boolean; onCleanupWarning?: (message: string) => void }
     ) => {
         if (!projectId || imageIds.length === 0) return false;
-        if (confirmImageDeletion && !options?.skipConfirmation) {
-            const confirmed = window.confirm(`Delete ${imageIds.length} image(s) from this project?`);
+        if (imageIds.length > 1 && confirmImageDeletion && !options?.skipConfirmation) {
+            const confirmed = window.confirm(`Delete ${imageIds.length} images from this project?`);
             if (!confirmed) return false;
         }
         try {
@@ -2821,9 +2821,11 @@ export const ProjectDataset = () => {
     const handleDeleteSelectedDetectionImages = async () => {
         if (detectionBulkDeleting || selectedDetectionDeleteIds.length === 0) return;
         const ids = selectedDetectionDeleteIds;
-        const description = detectionTab === 'labeled' ? 'labeled' : 'unlabeled';
-        const warning = detectionTab === 'labeled' ? ' Their annotations will also be deleted.' : '';
-        if (confirmImageDeletion && !window.confirm(`Delete ${ids.length} ${description} image(s) from this dataset?${warning}`)) return;
+        if (ids.length > 1 && confirmImageDeletion) {
+            const description = detectionTab === 'labeled' ? 'labeled' : 'unlabeled';
+            const warning = detectionTab === 'labeled' ? ' Their annotations will also be deleted.' : '';
+            if (!window.confirm(`Delete ${ids.length} ${description} images from this dataset?${warning}`)) return;
+        }
         setDetectionBulkDeleting(true);
         setDetectionBulkDeleteError(null);
         try {

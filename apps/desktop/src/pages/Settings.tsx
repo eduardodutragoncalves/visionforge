@@ -245,7 +245,7 @@ export const Settings = () => {
                         checked={confirmImageDeletion}
                         onChange={(event) => setConfirmImageDeletion(event.target.checked)}
                     />
-                    Confirm before deleting images
+                    Confirm before deleting multiple images
                 </label>
             </Card>
             <CatalogSettings />
