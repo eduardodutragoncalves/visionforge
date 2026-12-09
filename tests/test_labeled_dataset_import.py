@@ -298,6 +298,38 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(dataset_service.get_dataset("different-project")["sources"], [])
 
+    async def test_import_skips_existing_image_content_and_keeps_its_annotations(self):
+        def bitmap(color):
+            buffer = io.BytesIO()
+            Image.new("RGB", (32, 32), color).save(buffer, format="BMP")
+            return buffer.getvalue()
+
+        async def import_zip(name, target_class, images, box):
+            path = self.root / name
+            with ZipFile(path, "w") as archive:
+                archive.writestr("data.yaml", f"names: [{target_class}]\n")
+                for stem, image in images.items():
+                    archive.writestr(f"images/{stem}.bmp", image)
+                    archive.writestr(f"labels/{stem}.txt", box + "\n")
+            preview = importer.preview(str(path))
+            return await importer.import_file(self.project, preview["path"], preview["signature"], {0: target_class})
+
+        green, blue = bitmap("green"), bitmap("blue")
+        self.assertEqual(len(green), len(blue))
+        await import_zip("first.zip", "player", {"frame": green}, "0 0.25 0.25 0.25 0.25")
+        original, = dataset_service.get_dataset(self.project)["images"]
+
+        result = await import_zip("second.zip", "referee", {"different-name": green, "frame": blue}, "0 0.75 0.75 0.25 0.25")
+        self.assertEqual(result, {"count": 1, "boxes": 1, "skipped_duplicates": 1})
+        dataset = dataset_service.get_dataset(self.project)
+        self.assertEqual(dataset["images"][0], original)
+        self.assertEqual(Path(dataset["images"][1]["path"]).read_bytes(), blue)
+        self.assertEqual(dataset["sources"][-1]["labeled_dataset"]["image_count"], 1)
+
+        result = await import_zip("all-duplicates.zip", "goalkeeper", {"copied": green}, "0 0.5 0.5 0.5 0.5")
+        self.assertEqual(result, {"count": 0, "boxes": 0, "skipped_duplicates": 1})
+        self.assertEqual(dataset_service.get_dataset(self.project), dataset)
+
     async def test_refuses_unsafe_paths_or_files_changed_after_preview(self):
         source = self.root / "match.zip"
         with ZipFile(source, "w") as archive:

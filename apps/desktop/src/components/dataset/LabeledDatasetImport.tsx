@@ -359,7 +359,7 @@ export const LabeledDatasetImport = ({
         setImportProgress(null);
         setError('');
         try {
-            const result = await request<{ count: number; boxes: number; labels?: number }>(projectId, '', {
+            const result = await request<{ count: number; boxes: number; labels?: number; skipped_duplicates?: number }>(projectId, '', {
                 path: preview.path,
                 signature: preview.signature,
                 class_mapping: mapping,
@@ -368,13 +368,19 @@ export const LabeledDatasetImport = ({
             setPreview(null);
             const annotations = result.labels ?? result.boxes;
             const unit = result.labels != null ? (annotations === 1 ? 'label' : 'labels') : (annotations === 1 ? 'box' : 'boxes');
-            setNotice(
-                `Imported ${result.count.toLocaleString()} ${result.count === 1 ? 'image' : 'images'} and ` +
-                `${annotations.toLocaleString()} ${unit}.`
-            );
-            await onImported();
-            if (preview.downloadKey) updateDownload(downloadScope, preview.downloadKey);
-            setRevision((current) => current + 1);
+            const summary = `Imported ${result.count.toLocaleString()} ${result.count === 1 ? 'image' : 'images'} and ` +
+                `${annotations.toLocaleString()} ${unit}.`;
+            const skipped = result.skipped_duplicates ?? 0;
+            const duplicates = `Skipped ${skipped.toLocaleString()} duplicate ${skipped === 1 ? 'image' : 'images'}.`;
+            setNotice([
+                result.count ? summary : 'All selected images already exist in this project.',
+                skipped ? duplicates : null,
+            ].filter(Boolean).join(' '));
+            if (result.count > 0) {
+                await onImported();
+                if (preview.downloadKey) updateDownload(downloadScope, preview.downloadKey);
+                setRevision((current) => current + 1);
+            }
         } catch (error) {
             setError(error instanceof Error ? error.message : 'Could not import this dataset.');
         } finally {

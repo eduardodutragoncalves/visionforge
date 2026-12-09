@@ -5,6 +5,7 @@ import logging
 import random
 import re
 import shutil
+import stat
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,6 +35,8 @@ CLASS_COLOR_POOL = [
 ]
 THUMBNAIL_MIN_SIZE = 64
 THUMBNAIL_MAX_SIZE = 1024
+
+LabeledImportImage = Tuple[Path, str, List[Dict[str, Any]], bool, List[int]]
 THUMBNAIL_DEFAULT_SIZE = 256
 
 def _now() -> str:
@@ -118,7 +121,7 @@ class DatasetService:
 
         return thumbnail_path
 
-    def _file_content_hash(self, file_path: str, chunk_size: int = 1024 * 1024) -> str:
+    def _file_content_hash(self, file_path: str | Path, chunk_size: int = 1024 * 1024) -> str:
         digest = hashlib.sha256()
         with open(file_path, "rb") as fh:
             while True:
@@ -446,11 +449,39 @@ class DatasetService:
             raise ValueError(f"{video}: {result['issues'][0]['message']}")
         return result
 
+    def _skip_existing_images(
+        self, prepared: List[LabeledImportImage], existing_images: List[Dict[str, Any]],
+    ) -> List[LabeledImportImage]:
+        if not existing_images:
+            return prepared
+
+        candidate_sizes = {image[0]: image[0].stat().st_size for image in prepared}
+        sizes = set(candidate_sizes.values())
+        existing_hashes: dict[int, set[str]] = {}
+        for image in existing_images:
+            path = image["path"]
+            try:
+                file_stat = os.stat(path)
+                size = file_stat.st_size
+                if size in sizes and stat.S_ISREG(file_stat.st_mode):
+                    existing_hashes.setdefault(size, set()).add(self._file_content_hash(path))
+            except OSError:
+                # A missing or unreadable project image cannot establish a duplicate.
+                continue
+
+        unique = []
+        for image in prepared:
+            path = image[0]
+            hashes = existing_hashes.get(candidate_sizes[path])
+            if not hashes or self._file_content_hash(path) not in hashes:
+                unique.append(image)
+        return unique
+
     def commit_labeled_import(
         self,
         project_id: str,
         source: str,
-        prepared: List[Tuple[Path, str, List[Dict[str, Any]], bool, List[int]]],
+        prepared: List[LabeledImportImage],
         class_mapping: Dict[int, Optional[str]],
         labeled_dataset: Dict[str, Any],
     ) -> Dict[str, Any]:
@@ -458,6 +489,17 @@ class DatasetService:
         task = labeled_dataset["task"]
         if dataset.get("task") != task:
             raise ValueError("The project task changed during import. Inspect the dataset again.")
+        images = dataset.setdefault("images", [])
+        unique = self._skip_existing_images(prepared, images)
+        skipped = len(prepared) - len(unique)
+        result = {"count": len(unique), "boxes": 0}
+        if skipped:
+            result["skipped_duplicates"] = skipped
+        if task == "classification":
+            result["labels"] = 0
+        if not unique:
+            return result
+
         dataset_dir, images_dir, _ = self._ensure_dataset_dirs(project_id)
         classes = dataset.setdefault("classes", [])
         class_ids = {entry["name"].strip().casefold(): entry["id"] for entry in classes}
@@ -473,13 +515,12 @@ class DatasetService:
                 next_id += 1
             mapped_ids[source_id] = class_ids[key]
 
-        images = dataset.setdefault("images", [])
         known_paths = {image["path"] for image in images}
         published = []
         box_count = 0
         label_count = 0
         try:
-            for file, split, source_boxes, reviewed, source_labels in prepared:
+            for file, split, source_boxes, reviewed, source_labels in unique:
                 destination = self._unique_destination(images_dir, file.name, known_paths)
                 file.rename(destination)
                 published.append(destination)
@@ -517,7 +558,7 @@ class DatasetService:
                 except OSError:
                     logger.warning("Could not clean up uncommitted dataset import file: %s", output, exc_info=True)
             raise
-        result = {"count": len(published), "boxes": box_count}
+        result["boxes"] = box_count
         if task == "classification":
             result["labels"] = label_count
         return result
