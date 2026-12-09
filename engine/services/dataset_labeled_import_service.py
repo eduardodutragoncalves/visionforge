@@ -413,7 +413,7 @@ class DatasetLabeledImportService:
                             shutil.copyfileobj(source, destination, length=1024 * 1024)
                     elif image.url:
                         with _open_download(image.url) as source:
-                            output.write(read_limited(source, MAX_IMAGE_BYTES))
+                            output.write_bytes(read_limited(source, MAX_IMAGE_BYTES))
                     else:
                         local = (path.parent / str(image.file)).resolve()
                         if not local.is_relative_to(path.parent) or not local.is_file():

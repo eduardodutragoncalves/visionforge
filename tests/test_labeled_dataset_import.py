@@ -88,6 +88,29 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dataset["images"][1]["boxes"], [])
         self.assertTrue(dataset["images"][1]["detection_done"])
 
+    async def test_ndjson_downloads_image_from_its_record_url(self):
+        source = self.root / "remote.ndjson"
+        image_url = "https://cdn.ul.run/frame.png?Expires=123&Signature=test"
+        records = [
+            {"type": "dataset", "task": "detect", "class_names": {"0": "player"}},
+            {
+                "type": "image", "file": "frame.png", "url": image_url, "split": "val",
+                "annotations": {"boxes": [[0, .5, .5, .2, .2]]},
+            },
+        ]
+        source.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+        with patch.object(import_module.opener, "open", return_value=io.BytesIO(self.image)) as download:
+            preview = importer.preview(str(source))
+            download.assert_not_called()
+            result = await importer.import_file(self.project, preview["path"], preview["signature"], {0: "player"})
+
+        download.assert_called_once()
+        self.assertEqual(download.call_args.args[0].full_url, image_url)
+        self.assertEqual(result, {"count": 1, "boxes": 1})
+        image, = dataset_service.get_dataset(self.project)["images"]
+        self.assertEqual(image["split"], "val")
+        self.assertEqual(Path(image["path"]).read_bytes(), self.image)
+
     async def test_coco_converts_split_annotations_before_class_mapping(self):
         source = self.root / "match-coco.zip"
         game = {"id": 10, "file_name": "game.png", "width": 32, "height": 32}
