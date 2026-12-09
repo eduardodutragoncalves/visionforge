@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Literal
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 from engine.io import manifests, paths
+from engine.services.catalog_http import check_catalog_connection
 
 router = APIRouter()
 
@@ -94,6 +95,19 @@ class LlmSettingsInput(BaseModel):
     active_provider: str | None = None
     providers: Dict[str, ProviderSettingsInput] | None = None
     assignments: Dict[str, UseCaseSettingsInput] | None = None
+
+
+class CatalogConnectionInput(BaseModel):
+    api_key: SecretStr
+
+
+@router.post("/settings/dataset-catalogs/{provider}/test-connection")
+def test_catalog_connection(provider: Literal["ultralytics", "kaggle", "roboflow"], request: CatalogConnectionInput):
+    try:
+        check_catalog_connection(provider, request.api_key.get_secret_value())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"connected": True}
 
 
 def _first_model(provider_id: str) -> str:

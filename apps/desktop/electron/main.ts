@@ -374,7 +374,7 @@ app.whenReady().then(() => {
     })
     ipcMain.handle('dataset-catalog:save-token', (event, provider, token) => {
         assertCatalogSender(event)
-        return saveCatalogToken(provider, token)
+        return saveCatalogToken(ENGINE_PORT, provider, token)
     })
     ipcMain.handle('dataset-catalog:request', (event, request) => {
         assertCatalogSender(event)

@@ -6,6 +6,7 @@ import { isCatalogProvider, type CatalogProvider, type CatalogRequest, type Cata
 
 const credentialDirectory = () => path.join(app.getPath('userData'), 'catalog-credentials');
 const credentialPath = (provider: CatalogProvider) => path.join(credentialDirectory(), `${provider}.bin`);
+const pendingTokenChecks = new Set<CatalogProvider>();
 
 export function catalogTokenStatus() {
     return {
@@ -22,8 +23,28 @@ function requireEncryption() {
     }
 }
 
-export function saveCatalogToken(provider: CatalogProvider, value: string | null) {
+async function checkCatalogConnection(port: string, provider: CatalogProvider, token: string) {
+    let response: Response;
+    try {
+        response = await fetch(`http://127.0.0.1:${port}/settings/dataset-catalogs/${provider}/test-connection`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            redirect: 'error',
+            body: JSON.stringify({ api_key: token }),
+            signal: AbortSignal.timeout(15_000),
+        });
+    } catch {
+        throw new Error('The VisionForge engine did not respond to the connection test. Try again.');
+    }
+    const result = await response.json().catch(() => null) as { connected?: boolean; detail?: unknown } | null;
+    if (!response.ok || result?.connected !== true) {
+        throw new Error(typeof result?.detail === 'string' ? result.detail : 'Could not verify the connection. Try again.');
+    }
+}
+
+export async function saveCatalogToken(port: string, provider: CatalogProvider, value: string | null) {
     if (!isCatalogProvider(provider)) throw new Error('Unsupported dataset catalog.');
+    if (pendingTokenChecks.has(provider)) throw new Error('A connection test is already in progress for this catalog.');
     const destination = credentialPath(provider);
     if (value === null) {
         rmSync(destination, { force: true });
@@ -34,16 +55,22 @@ export function saveCatalogToken(provider: CatalogProvider, value: string | null
         throw new Error('Enter a valid API token.');
     }
     requireEncryption();
-    const encrypted = safeStorage.encryptString(token);
-    mkdirSync(credentialDirectory(), { recursive: true, mode: 0o700 });
-    const temporary = `${destination}.${randomUUID()}.tmp`;
+    pendingTokenChecks.add(provider);
     try {
-        writeFileSync(temporary, encrypted, { mode: 0o600, flag: 'wx' });
-        renameSync(temporary, destination);
+        await checkCatalogConnection(port, provider, token);
+        const encrypted = safeStorage.encryptString(token);
+        mkdirSync(credentialDirectory(), { recursive: true, mode: 0o700 });
+        const temporary = `${destination}.${randomUUID()}.tmp`;
+        try {
+            writeFileSync(temporary, encrypted, { mode: 0o600, flag: 'wx' });
+            renameSync(temporary, destination);
+        } finally {
+            rmSync(temporary, { force: true });
+        }
+        return catalogTokenStatus();
     } finally {
-        rmSync(temporary, { force: true });
+        pendingTokenChecks.delete(provider);
     }
-    return catalogTokenStatus();
 }
 
 function readCatalogToken(provider: CatalogProvider) {

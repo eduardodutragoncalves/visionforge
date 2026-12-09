@@ -2,6 +2,7 @@
 
 import json
 import os
+from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -10,6 +11,12 @@ from engine.services.dataset_detection_formats import MAX_METADATA_BYTES, read_l
 
 NETWORK_TIMEOUT = 30
 PROVIDER_NAMES = {"ultralytics": "Ultralytics", "kaggle": "Kaggle", "roboflow": "Roboflow"}
+CONNECTION_ENDPOINTS = {
+    "ultralytics": ("https://api.ultralytics.com/v1/account/summary", "username"),
+    "kaggle": ("https://api.kaggle.com/v1/api.v1.DiagnosticsService/Hello", "userName"),
+    "roboflow": ("https://api.roboflow.com/", "workspace"),
+}
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -26,6 +33,39 @@ def _provider_headers(provider: str, api_key: str | None, accept: str = "applica
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers
+
+
+def check_catalog_connection(provider: str, api_key: str) -> None:
+    token = api_key.strip()
+    if not token or len(token) > 4096 or not all("!" <= char <= "~" for char in token):
+        raise ValueError("Enter a valid API token.")
+
+    brand = PROVIDER_NAMES[provider]
+    url, account_field = CONNECTION_ENDPOINTS[provider]
+    headers = _provider_headers(provider, token)
+    data = None
+    if provider == "kaggle":
+        headers["Content-Type"] = "application/json"
+        data = b"{}"
+
+    try:
+        with opener.open(Request(url, data=data, headers=headers), timeout=10) as response:
+            payload = _read_json_response(response)
+    except HTTPError as error:
+        error.close()
+        if error.code == 401:
+            raise ValueError(f"{brand} rejected this API token. Check or replace it and try again.") from None
+        if error.code == 403:
+            raise ValueError(f"This API token does not have access to {brand}. Check its permissions and try again.") from None
+        if error.code == 429:
+            raise ValueError(f"{brand} is limiting requests. Try again shortly.") from None
+        raise ValueError(f"Could not verify the connection to {brand}. Try again shortly.") from None
+    except (HTTPException, OSError, ValueError):
+        raise ValueError(f"Could not verify the connection to {brand}. Try again shortly.") from None
+
+    account = payload.get(account_field) if isinstance(payload, dict) else None
+    if not isinstance(account, str) or not account.strip():
+        raise ValueError(f"{brand} did not confirm an account for this API token.")
 
 
 def _open_download(url: str):

@@ -17,6 +17,7 @@ function isCatalogProvider(value) {
 }
 const credentialDirectory = () => path.join(electron.app.getPath("userData"), "catalog-credentials");
 const credentialPath = (provider) => path.join(credentialDirectory(), `${provider}.bin`);
+const pendingTokenChecks = /* @__PURE__ */ new Set();
 function catalogTokenStatus() {
   return {
     kaggle: fs.existsSync(credentialPath("kaggle")),
@@ -29,8 +30,27 @@ function requireEncryption() {
     throw new Error("The system credential store is unavailable. Unlock or enable it to use saved catalog tokens.");
   }
 }
-function saveCatalogToken(provider, value) {
+async function checkCatalogConnection(port, provider, token) {
+  let response;
+  try {
+    response = await fetch(`http://127.0.0.1:${port}/settings/dataset-catalogs/${provider}/test-connection`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      redirect: "error",
+      body: JSON.stringify({ api_key: token }),
+      signal: AbortSignal.timeout(15e3)
+    });
+  } catch {
+    throw new Error("The VisionForge engine did not respond to the connection test. Try again.");
+  }
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result?.connected !== true) {
+    throw new Error(typeof result?.detail === "string" ? result.detail : "Could not verify the connection. Try again.");
+  }
+}
+async function saveCatalogToken(port, provider, value) {
   if (!isCatalogProvider(provider)) throw new Error("Unsupported dataset catalog.");
+  if (pendingTokenChecks.has(provider)) throw new Error("A connection test is already in progress for this catalog.");
   const destination = credentialPath(provider);
   if (value === null) {
     fs.rmSync(destination, { force: true });
@@ -41,16 +61,22 @@ function saveCatalogToken(provider, value) {
     throw new Error("Enter a valid API token.");
   }
   requireEncryption();
-  const encrypted = electron.safeStorage.encryptString(token);
-  fs.mkdirSync(credentialDirectory(), { recursive: true, mode: 448 });
-  const temporary = `${destination}.${node_crypto.randomUUID()}.tmp`;
+  pendingTokenChecks.add(provider);
   try {
-    fs.writeFileSync(temporary, encrypted, { mode: 384, flag: "wx" });
-    fs.renameSync(temporary, destination);
+    await checkCatalogConnection(port, provider, token);
+    const encrypted = electron.safeStorage.encryptString(token);
+    fs.mkdirSync(credentialDirectory(), { recursive: true, mode: 448 });
+    const temporary = `${destination}.${node_crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temporary, encrypted, { mode: 384, flag: "wx" });
+      fs.renameSync(temporary, destination);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+    return catalogTokenStatus();
   } finally {
-    fs.rmSync(temporary, { force: true });
+    pendingTokenChecks.delete(provider);
   }
-  return catalogTokenStatus();
 }
 function readCatalogToken(provider) {
   const source = credentialPath(provider);
@@ -384,7 +410,7 @@ electron.app.whenReady().then(() => {
   });
   electron.ipcMain.handle("dataset-catalog:save-token", (event, provider, token) => {
     assertCatalogSender(event);
-    return saveCatalogToken(provider, token);
+    return saveCatalogToken(ENGINE_PORT, provider, token);
   });
   electron.ipcMain.handle("dataset-catalog:request", (event, request) => {
     assertCatalogSender(event);
