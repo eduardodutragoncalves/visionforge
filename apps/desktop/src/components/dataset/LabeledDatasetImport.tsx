@@ -234,7 +234,7 @@ export const LabeledDatasetImport = ({
     const rows = useMemo(() => {
         const references = new Set<string>();
         const groups = new Map<string, CatalogDataset>();
-        const priority = (key: string) => downloads[key] ? 2 : imported.has(key) ? 1 : 0;
+        const priority = (key: string) => imported.has(key) ? 2 : downloads[key] ? 1 : 0;
         for (const dataset of search?.results ?? []) {
             const key = catalogKey(provider, dataset.owner, dataset.slug);
             if (references.has(key)) continue;
@@ -258,7 +258,7 @@ export const LabeledDatasetImport = ({
     }, [downloads, imported, search, provider]);
 
     const visibleKeys = new Set(rows.map((dataset) => catalogKey(provider, dataset.owner, dataset.slug)));
-    const otherDownloads = Object.entries(downloads).filter(([key]) => !visibleKeys.has(key));
+    const otherDownloads = Object.entries(downloads).filter(([key]) => !visibleKeys.has(key) && !imported.has(key));
 
     const fetchPage = useCallback(async (term: string, classes: string[], page: number) => {
         const target = JSON.stringify([provider, term, classes, page]);
@@ -317,6 +317,7 @@ export const LabeledDatasetImport = ({
     const download = async (sourceProvider: CatalogProvider, dataset: CatalogDataset) => {
         const { owner, slug } = dataset;
         const key = catalogKey(sourceProvider, owner, slug);
+        if (imported.has(key) || operation === 'import') return;
         const current = useCatalogDownloads.getState()[downloadScope]?.[key];
         if (current?.status === 'downloading' || current?.status === 'ready') return;
         const source = { provider: sourceProvider, dataset };
@@ -364,7 +365,6 @@ export const LabeledDatasetImport = ({
                 class_mapping: mapping,
                 request_id: requestId,
             });
-            if (preview.downloadKey) updateDownload(downloadScope, preview.downloadKey);
             setPreview(null);
             const annotations = result.labels ?? result.boxes;
             const unit = result.labels != null ? (annotations === 1 ? 'label' : 'labels') : (annotations === 1 ? 'box' : 'boxes');
@@ -373,6 +373,7 @@ export const LabeledDatasetImport = ({
                 `${annotations.toLocaleString()} ${unit}.`
             );
             await onImported();
+            if (preview.downloadKey) updateDownload(downloadScope, preview.downloadKey);
             setRevision((current) => current + 1);
         } catch (error) {
             setError(error instanceof Error ? error.message : 'Could not import this dataset.');
@@ -436,7 +437,8 @@ export const LabeledDatasetImport = ({
 
     const renderResult = (dataset: CatalogDataset, sourceProvider: CatalogProvider) => {
         const key = catalogKey(sourceProvider, dataset.owner, dataset.slug);
-        const job = downloads[key];
+        const alreadyImported = imported.has(key);
+        const job = alreadyImported ? undefined : downloads[key];
         const downloading = job?.status === 'downloading';
         return (
             <li key={key} className={clsx('flex flex-wrap items-center justify-between gap-2 py-3', downloading && 'bg-accent-primary/5')}>
@@ -454,23 +456,22 @@ export const LabeledDatasetImport = ({
                     {dataset.description && <p className="mt-1 text-xs text-secondary">{dataset.description}</p>}
                     <p className="mt-1 text-xs text-secondary">{FORMAT_HINTS[dataset.format_hint] ?? FORMAT_HINTS.unknown}</p>
                     {renderClasses(dataset)}
-                    {imported.has(key) && (
-                        <p className="mt-1 flex items-center gap-1 text-xs text-accent-success">
-                            <Check size={13} aria-hidden="true" /> Imported in this project
-                        </p>
-                    )}
                     {job?.status === 'failed' && <p role="alert" className="mt-1 text-xs text-error">{job.message}</p>}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                     <a className="px-2 text-xs text-accent-primary hover:underline" href={dataset.url} target="_blank" rel="noreferrer">
                         Open on {DATASET_CATALOGS[sourceProvider].label}
                     </a>
-                    {job?.status === 'ready' ? (
+                    {alreadyImported ? (
+                        <span className="inline-flex items-center gap-1 text-xs text-accent-success">
+                            <Check size={13} aria-hidden="true" /> Imported in this project
+                        </span>
+                    ) : job?.status === 'ready' ? (
                         <Button size="sm" variant="secondary" disabled={operation !== null} onClick={() => openPreview(job.preview, key)}>
                             Review classes
                         </Button>
                     ) : dataset.format_hint !== 'tabular' && (
-                        <Button size="sm" variant="secondary" disabled={downloading} onClick={() => void download(sourceProvider, dataset)}>
+                        <Button size="sm" variant="secondary" disabled={downloading || operation === 'import'} onClick={() => void download(sourceProvider, dataset)}>
                             {downloading ? (
                                 <span role="status" className="inline-flex items-center gap-2">
                                     <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden="true" />
