@@ -419,7 +419,7 @@ export const ProjectDataset = () => {
     const setDetectionTab = (tab: 'unlabeled' | 'labeled') => {
         if (projectId) changeDetectionTab(projectId, tab);
     };
-    const [detectionDeleteSelection, setDetectionDeleteSelection] = useState<Set<string>>(() => new Set());
+    const [detectionSelection, setDetectionSelection] = useState<Set<string>>(() => new Set());
     const [detectionBulkDeleting, setDetectionBulkDeleting] = useState(false);
     const [detectionBulkDeleteError, setDetectionBulkDeleteError] = useState<string | null>(null);
     const [labeledClassFilter, setLabeledClassFilter] = useState<number | null>(null);
@@ -831,11 +831,6 @@ export const ProjectDataset = () => {
         [detectionSuggestionsByImage]
     );
     const pendingDetectionSuggestionCount = pendingDetectionSuggestionIds.length;
-    const selectedDetectionSuggestionIds = useMemo(
-        () => Array.from(selectedIds).filter((id) => Boolean(detectionSuggestionsByImage[id])),
-        [selectedIds, detectionSuggestionsByImage]
-    );
-    const selectedDetectionSuggestionCount = selectedDetectionSuggestionIds.length;
     const renderedClassificationImages = useMemo(
         () => visibleImages.slice(0, classificationRenderCount),
         [visibleImages, classificationRenderCount]
@@ -879,10 +874,11 @@ export const ProjectDataset = () => {
         const eligible = isClassification
             ? pageUnlabeledImages
             : detectionUnlabeledImages.filter((image) => image.boxes.length === 0);
-        const selected = eligible.filter((image) => selectedIds.has(image.id));
-        const usesSelection = selected.length > 0;
+        const selection = isClassification ? selectedIds : detectionSelection;
+        const selected = eligible.filter((image) => selection.has(image.id));
+        const usesSelection = isClassification ? selected.length > 0 : selection.size > 0;
         return { imageIds: (usesSelection ? selected : eligible).map((image) => image.id), usesSelection };
-    }, [detectionUnlabeledImages, isClassification, pageUnlabeledImages, selectedIds]);
+    }, [detectionSelection, detectionUnlabeledImages, isClassification, pageUnlabeledImages, selectedIds]);
     const isImagePagePartial = images.length < imageTotal;
     const usesBuiltinClassifier = autoLabelModels.some((model) => model.id === autoLabelModelId && model.builtin);
     const preAnnotationTargetCount = preAnnotationScope.imageIds.length;
@@ -898,8 +894,8 @@ export const ProjectDataset = () => {
     }, [detectionLabeledImages, detectionLabeledClassFilters]);
     const detectionVisibleImages =
         detectionTab === 'labeled' ? filteredDetectionLabeledImages : detectionUnlabeledImages;
-    const detectionDeleteFilterKey = detectionLabeledClassFilters.join(',');
-    const detectionGalleryScope = `${projectId}:${detectionTab}:${detectionDeleteFilterKey}:${imageOffset}`;
+    const detectionLabeledFilterKey = detectionLabeledClassFilters.join(',');
+    const detectionGalleryScope = `${projectId}:${detectionTab}:${detectionLabeledFilterKey}:${imageOffset}`;
     const detectionWindow = useThumbnailWindow({
         enabled: isLabeling && dataset?.task === 'detection',
         scope: detectionGalleryScope,
@@ -911,14 +907,19 @@ export const ProjectDataset = () => {
     const scrollToDetectionThumbnail = detectionWindow.scrollToIndex;
     const renderedDetectionImages = detectionVisibleImages.slice(detectionWindow.start, detectionWindow.end);
     // Never submit IDs hidden by a tab change, filter, or labeling update.
-    const selectedDetectionDeleteIds = useMemo(
-        () => detectionVisibleImages.filter((image) => detectionDeleteSelection.has(image.id)).map((image) => image.id),
-        [detectionVisibleImages, detectionDeleteSelection]
+    const selectedDetectionIds = useMemo(
+        () => detectionVisibleImages.filter((image) => detectionSelection.has(image.id)).map((image) => image.id),
+        [detectionVisibleImages, detectionSelection]
     );
+    const selectedDetectionSuggestionIds = useMemo(
+        () => selectedDetectionIds.filter((id) => Boolean(detectionSuggestionsByImage[id])),
+        [selectedDetectionIds, detectionSuggestionsByImage]
+    );
+    const selectedDetectionSuggestionCount = selectedDetectionSuggestionIds.length;
     useEffect(() => {
-        setDetectionDeleteSelection((previous) => previous.size ? new Set() : previous);
+        setDetectionSelection((previous) => previous.size ? new Set() : previous);
         setDetectionBulkDeleteError(null);
-    }, [projectId, detectionTab, detectionDeleteFilterKey]);
+    }, [projectId, detectionTab, detectionLabeledFilterKey]);
     const classificationRange = useThumbnailRange({
         scope: `${projectId}:${classificationTab}:${labeledClassFilter}:${unlabeledSuggestionFilter}:${classificationAugmentedFilter}`,
         images: visibleImages,
@@ -930,9 +931,9 @@ export const ProjectDataset = () => {
     const detectionRange = useThumbnailRange({
         scope: detectionGalleryScope,
         images: detectionVisibleImages,
-        selected: detectionDeleteSelection,
+        selected: detectionSelection,
         columns: detectionWindow.columns,
-        onSelect: setDetectionDeleteSelection,
+        onSelect: setDetectionSelection,
         onMove: (id, index) => {
             scrollToDetectionThumbnail(index);
             setActiveImageId(id);
@@ -1813,7 +1814,7 @@ export const ProjectDataset = () => {
                 await fetchDataset();
             }
             await fetchDetectionSuggestions(detectionModelKey, detectionEngine);
-            setSelectedIds((prev) => {
+            setDetectionSelection((prev) => {
                 const next = new Set(prev);
                 selectedDetectionSuggestionIds.forEach((id) => next.delete(id));
                 return next;
@@ -1855,7 +1856,7 @@ export const ProjectDataset = () => {
             const payload = await res.json();
             await fetchDataset();
             await fetchDetectionSuggestions(resolvedSize, detectionEngine);
-            setSelectedIds((prev) => {
+            setDetectionSelection((prev) => {
                 const next = new Set(prev);
                 next.delete(imageId);
                 return next;
@@ -2802,6 +2803,9 @@ export const ProjectDataset = () => {
             imageIds.forEach((id) => next.delete(id));
             return next;
         });
+        if (dataset?.task === 'detection') {
+            setDetectionSelection((prev) => new Set([...prev].filter((id) => !imageIds.includes(id))));
+        }
         if (previewImageId && imageIds.includes(previewImageId)) {
             setPreviewImageId(null);
         }
@@ -2812,11 +2816,11 @@ export const ProjectDataset = () => {
         detectionRange.reset();
         setDetectionBulkDeleteError(null);
         if (!extendSelection) {
-            setDetectionDeleteSelection(new Set([id]));
+            setDetectionSelection(new Set([id]));
             setActiveImageId(id);
             return;
         }
-        setDetectionDeleteSelection((previous) => {
+        setDetectionSelection((previous) => {
             const next = new Set(previous);
             if (next.has(id)) next.delete(id);
             else next.add(id);
@@ -2825,8 +2829,8 @@ export const ProjectDataset = () => {
     };
 
     const handleDeleteSelectedDetectionImages = async () => {
-        if (detectionBulkDeleting || selectedDetectionDeleteIds.length === 0) return;
-        const ids = selectedDetectionDeleteIds;
+        if (detectionBulkDeleting || selectedDetectionIds.length === 0) return;
+        const ids = selectedDetectionIds;
         if (ids.length > 1 && confirmImageDeletion) {
             const description = detectionTab === 'labeled' ? 'labeled' : 'unlabeled';
             const warning = detectionTab === 'labeled' ? ' Their annotations will also be deleted.' : '';
@@ -2835,16 +2839,11 @@ export const ProjectDataset = () => {
         setDetectionBulkDeleting(true);
         setDetectionBulkDeleteError(null);
         try {
-            if (await handleDeleteImages(ids, {
+            const deleted = await handleDeleteImages(ids, {
                 skipConfirmation: true,
                 onCleanupWarning: setDetectionBulkDeleteError
-            })) {
-                setDetectionDeleteSelection((previous) => {
-                    const next = new Set(previous);
-                    ids.forEach((id) => next.delete(id));
-                    return next;
-                });
-            } else {
+            });
+            if (!deleted) {
                 setDetectionBulkDeleteError('Could not delete the selected images. Try again.');
             }
         } finally {
@@ -3701,6 +3700,12 @@ export const ProjectDataset = () => {
             const result: { image: DatasetImage; boxes_accepted: number; unmapped_boxes: number } = await response.json();
             if (detectionReviewRequestRef.current !== review) return;
             setImages((images) => images.map((image) => image.id === currentImageId ? result.image : image));
+            setDetectionSelection((current) => {
+                if (!current.has(currentImageId)) return current;
+                const next = new Set(current);
+                next.delete(currentImageId);
+                return next;
+            });
             setDetectionSuggestionsByImage((current) => {
                 const next = { ...current };
                 delete next[currentImageId];
@@ -3748,6 +3753,33 @@ export const ProjectDataset = () => {
             )}
         </>
     );
+
+    const renderPendingDetectionBoxes = () => {
+        const boxes = selectedDetectionSuggestion?.boxes;
+        if (!boxes?.length) return null;
+        return (
+            <div className="space-y-2">
+                <h4 className="text-xs uppercase tracking-[0.3em] text-accent-warning">Suggested boxes</h4>
+                <ul aria-label="Suggested boxes" className="space-y-1">
+                    {boxes.map((box, index) => (
+                        <li
+                            key={box.source_box_index ?? index}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded border border-accent-warning/40 px-2 py-1 text-xs"
+                        >
+                            <span>{box.dataset_class_id === null ? box.class_name : classMap.get(box.dataset_class_id) ?? box.class_name}</span>
+                            <span className="text-secondary">
+                                {Math.round(box.confidence * 100)}% confidence
+                                {!box.has_dataset_class && ' · No matching dataset class'}
+                            </span>
+                        </li>
+                    ))}
+                </ul>
+                <p className="text-xs text-secondary">
+                    Save and next (S) saves suggestions that match a dataset class and marks the image as reviewed.
+                </p>
+            </div>
+        );
+    };
 
     const totalSelected = selectedIds.size;
 
@@ -3911,7 +3943,7 @@ export const ProjectDataset = () => {
             if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
             if (isEditableTarget(event.target)) return;
             if (event.key !== 'Delete') return;
-            if (event.target instanceof Node && detectionGridRef.current?.contains(event.target) && selectedDetectionDeleteIds.length > 0) {
+            if (event.target instanceof Node && detectionGridRef.current?.contains(event.target) && selectedDetectionIds.length > 0) {
                 event.preventDefault();
                 void handleDeleteSelectedDetectionImages();
                 return;
@@ -3931,7 +3963,7 @@ export const ProjectDataset = () => {
         window.addEventListener('keydown', handleDeleteDetection);
         return () => window.removeEventListener('keydown', handleDeleteDetection);
     }, [
-        isLabeling, dataset?.task, selectedImage, selectedDetectionDeleteIds, editingBoxIndex, inlineBoxTarget,
+        isLabeling, dataset?.task, selectedImage, selectedDetectionIds, editingBoxIndex, inlineBoxTarget,
         handleDeleteImage, handleRemoveBox, handleDeleteSelectedDetectionImages,
     ]);
 
@@ -4443,6 +4475,12 @@ export const ProjectDataset = () => {
                                         size="sm"
                                         variant="ghost"
                                         onClick={() => {
+                                            if (!isClassification) {
+                                                const firstSuggestion = detectionUnlabeledImages.find(
+                                                    (image) => detectionSuggestionsByImage[image.id]?.boxes.length
+                                                );
+                                                if (firstSuggestion) setActiveImageId(firstSuggestion.id);
+                                            }
                                             setClassificationTab('unlabeled');
                                             setDetectionTab('unlabeled');
                                             setUnlabeledSuggestionFilter(null);
@@ -5574,8 +5612,9 @@ export const ProjectDataset = () => {
                                             </div>
                                         ))}
                                         {selectedImage.boxes.length === 0 && (
-                                            <div className="text-xs text-secondary">No boxes yet.</div>
+                                            <div className="text-xs text-secondary">No saved boxes.</div>
                                         )}
+                                        {renderPendingDetectionBoxes()}
                                         {editingBoxDraft && (
                                             <div className="mt-3 rounded-xl border border-accent-primary/40 bg-graphite-900 p-3 space-y-3">
                                                 <div className="text-xs uppercase tracking-[0.3em] text-secondary">
@@ -5716,7 +5755,7 @@ export const ProjectDataset = () => {
                                         variant="ghost"
                                         onClick={() => setDetectionShowSuggestions((prev) => !prev)}
                                     >
-                                        {detectionShowSuggestions ? 'Hide suggestions' : 'Show suggestions'}
+                                        {detectionShowSuggestions ? 'Hide suggestions on image' : 'Show suggestions on image'}
                                     </Button>
                                 </div>
                                 {selectedDetectionSuggestion && (
@@ -5732,11 +5771,6 @@ export const ProjectDataset = () => {
                                 <div className="mt-2 text-[10px] uppercase tracking-[0.26em] text-secondary">
                                     Click a box or its label to choose a class. Drag a handle on a saved box to resize it.
                                 </div>
-                                {selectedDetectionSuggestion && (
-                                    <p className="mt-2 text-xs text-secondary">
-                                        Save and next keeps your edits and the remaining suggestions that have a dataset class.
-                                    </p>
-                                )}
                             </div>
 
                             <div
@@ -5901,16 +5935,16 @@ export const ProjectDataset = () => {
 
                                     <div className="flex flex-wrap items-center gap-2">
                                         <span className="text-xs text-secondary" aria-live="polite">
-                                            {selectedDetectionDeleteIds.length} selected
+                                            {selectedDetectionIds.length} selected
                                         </span>
                                         <Button
                                             size="sm"
                                             variant="secondary"
                                             onClick={() => {
                                                 detectionRange.reset();
-                                                setDetectionDeleteSelection(new Set());
+                                                setDetectionSelection(new Set());
                                             }}
-                                            disabled={detectionBulkDeleting || selectedDetectionDeleteIds.length === 0}
+                                            disabled={detectionBulkDeleting || selectedDetectionIds.length === 0}
                                         >
                                             Clear selection
                                         </Button>
@@ -5919,7 +5953,7 @@ export const ProjectDataset = () => {
                                             variant="secondary"
                                             className="border-accent-error/60 text-accent-error hover:text-white"
                                             onClick={() => void handleDeleteSelectedDetectionImages()}
-                                            disabled={detectionBulkDeleting || selectedDetectionDeleteIds.length === 0}
+                                            disabled={detectionBulkDeleting || selectedDetectionIds.length === 0}
                                         >
                                             {detectionBulkDeleting ? 'Deleting…' : 'Delete selected'}
                                         </Button>
@@ -5962,7 +5996,7 @@ export const ProjectDataset = () => {
                                                             className={clsx(
                                                                 'image-card relative text-left',
                                                                 activeImageId === image.id && 'image-card-selected',
-                                                                detectionDeleteSelection.has(image.id) && 'outline outline-1 -outline-offset-4 outline-amber-400'
+                                                                detectionSelection.has(image.id) && 'outline outline-1 -outline-offset-4 outline-amber-400'
                                                             )}
                                                         >
                                                             <button
@@ -5970,7 +6004,7 @@ export const ProjectDataset = () => {
                                                                 data-thumbnail-focus
                                                                 aria-label={`Open image ${index + 1} for labeling`}
                                                                 aria-current={activeImageId === image.id ? 'true' : undefined}
-                                                                aria-pressed={detectionDeleteSelection.has(image.id)}
+                                                                aria-pressed={detectionSelection.has(image.id)}
                                                                 disabled={detectionBulkDeleting}
                                                                 onClick={(event) => selectDetectionThumbnail(image.id, event.shiftKey)}
                                                                 onKeyDown={(event) => {
@@ -5982,12 +6016,12 @@ export const ProjectDataset = () => {
                                                             >
                                                                 <span className="mb-1 flex min-h-6 items-center gap-2 pr-8">
                                                                     <span className="text-[10px] tabular-nums text-secondary">{index + 1}</span>
-                                                                    {image.detection_done && detectionSuggestionsByImage[image.id]?.boxes.length ? (
+                                                                    {detectionSuggestionsByImage[image.id]?.boxes.length ? (
                                                                         <span className="truncate text-[10px] uppercase text-accent-warning">Pending suggestions</span>
                                                                     ) : image.detection_done && (
                                                                         <span className="truncate text-[10px] uppercase text-accent-success">Done</span>
                                                                     )}
-                                                                    {detectionDeleteSelection.has(image.id) && (
+                                                                    {detectionSelection.has(image.id) && (
                                                                         <span className="text-[10px] uppercase text-amber-300">Selected</span>
                                                                     )}
                                                                 </span>
@@ -6180,8 +6214,9 @@ export const ProjectDataset = () => {
                                                 </div>
                                             ))}
                                             {selectedImage.boxes.length === 0 && (
-                                                <div className="text-xs text-secondary">No boxes yet.</div>
+                                                <div className="text-xs text-secondary">No saved boxes.</div>
                                             )}
+                                            {renderPendingDetectionBoxes()}
                                             {editingBoxDraft && (
                                                 <div className="mt-3 rounded-xl border border-accent-primary/40 bg-graphite-900 p-3 space-y-3">
                                                     <div className="text-xs uppercase tracking-[0.3em] text-secondary">
