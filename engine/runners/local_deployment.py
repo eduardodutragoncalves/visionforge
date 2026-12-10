@@ -21,7 +21,7 @@ def main():
     from werkzeug.serving import make_server
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from deployment_demo import create_demo_app
+    from deployment_demo import DemoRuntimes, create_demo_app
 
     sys.path.insert(0, package_dir)
     import inference_server
@@ -29,7 +29,14 @@ def main():
     inference_server.get_runtime()
     api = make_server("127.0.0.1", 0, inference_server.APP, threaded=True)
     api_url = f"http://127.0.0.1:{api.server_port}"
-    demo_app = create_demo_app(Path(package_dir), inference_server.get_runtime, api_url=api_url)
+
+    def make_runtimes():
+        return DemoRuntimes(
+            Path(package_dir), inference_server.MODEL_TASK, inference_server.DEFAULT_BACKEND_ORDER,
+            inference_server.get_runtime, inference_server.SELECTED_BACKEND,
+        )
+
+    demo_app = create_demo_app(Path(package_dir), make_runtimes, api_url=api_url)
     demo = make_server("127.0.0.1", 0, demo_app, threaded=True)
     Thread(target=api.serve_forever, daemon=True).start()
     print(f"VF_LOCAL_READY {api.server_port} {demo.server_port}", flush=True)

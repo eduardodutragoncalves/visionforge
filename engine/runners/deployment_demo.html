@@ -48,6 +48,10 @@
         .primary:hover:enabled { background: #153b8f; }
         .secondary { background: white; border-color: #b5c7e8; color: var(--accent); }
         .secondary:hover { background: #eff5ff; }
+        .device-picker { margin-top: 17px; }
+        .device-picker label { display: block; margin-bottom: 5px; font-size: .9rem; font-weight: 650; }
+        .device-picker select { max-width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: white; color: inherit; font: inherit; font-size: .9rem; }
+        .device-picker p { margin-top: 6px; color: var(--muted); font-size: .83rem; }
         .toolbar { display: flex; gap: 12px; justify-content: space-between; align-items: center; margin-top: 17px; }
         .summary { color: var(--muted); font-size: .9rem; }
         .feedback { margin-top: 12px; color: #9f251f; font-size: .9rem; }
@@ -57,6 +61,8 @@
         .file-heading { display: flex; gap: 12px; justify-content: space-between; align-items: flex-start; }
         .file-name { font-size: .98rem; font-weight: 680; overflow-wrap: anywhere; }
         .file-meta { color: var(--muted); margin-top: 3px; font-size: .8rem; }
+        .file-device { color: var(--accent); font-weight: 650; }
+        .file-device:not(:empty)::before { content: " · "; color: var(--muted); }
         .remove { background: none; border: 0; padding: 2px 0 2px 8px; color: var(--accent); }
         .file-status { display: flex; justify-content: space-between; gap: 8px; margin: 11px 0 5px; font-size: .86rem; }
         .phase { font-weight: 650; }
@@ -99,6 +105,7 @@
         <p class="activity-name" id="activity-name"></p>
         <div class="activity-info">
             <strong id="activity-detail"></strong>
+            <span id="activity-device"></span>
             <span id="activity-time"></span>
             {% if not monitor_only %}<a id="activity-link" target="_blank" rel="noopener" hidden>Open progress view</a>{% endif %}
             <a id="activity-result" hidden>View result</a>
@@ -112,6 +119,13 @@
             <p>Add one or more files. You can mix images and videos.</p>
             <button type="button" class="button secondary" id="choose">Choose files</button>
             <input type="file" id="files" accept="{{ (image_extensions + video_extensions) | join(',') }}" multiple hidden>
+        </div>
+        <div class="device-picker">
+            <label for="inference-device">Inference device</label>
+            <select id="inference-device" aria-describedby="device-hint">
+                <option value="auto">Automatic</option>
+            </select>
+            <p id="device-hint" hidden>With both GPUs selected, multiple files can run in parallel. A single video shares its frames across both GPUs.</p>
         </div>
         <div class="toolbar">
             <p class="summary" id="summary" role="status">No files selected</p>
@@ -128,7 +142,7 @@
         <div class="file-heading">
             <div>
                 <p class="file-name"></p>
-                <p class="file-meta"></p>
+                <p class="file-meta"><span class="file-format"></span><span class="file-device"></span></p>
             </div>
             <button type="button" class="remove">Remove</button>
         </div>
@@ -148,6 +162,8 @@
     const input = document.querySelector('#files');
     const dropzone = document.querySelector('#dropzone');
     const runButton = document.querySelector('#run');
+    const deviceSelect = document.querySelector('#inference-device');
+    const deviceHint = document.querySelector('#device-hint');
     const queue = document.querySelector('#queue');
     const summary = document.querySelector('#summary');
     const feedback = document.querySelector('#feedback');
@@ -156,6 +172,7 @@
     const activityTitle = document.querySelector('#activity-title');
     const activityName = document.querySelector('#activity-name');
     const activityDetail = document.querySelector('#activity-detail');
+    const activityDevice = document.querySelector('#activity-device');
     const activityTime = document.querySelector('#activity-time');
     const activityConnection = document.querySelector('#activity-connection');
     const activityProgress = document.querySelector('#activity-progress');
@@ -163,6 +180,8 @@
     const activityResult = document.querySelector('#activity-result');
     const statusesToPoll = ['restoring', 'queued', 'processing'];
     const storageKey = 'visionforge-demo-jobs';
+    const deviceStorageKey = 'visionforge-demo-device';
+    const deviceOptions = new Map([['auto', ['auto']]]);
     let uploading = false;
     let polling = false;
     let lastUpdate;
@@ -179,6 +198,39 @@
         const mins = Math.floor(seconds / 60);
         const secs = seconds % 60;
         return mins ? `${mins}m ${secs}s` : `${secs}s`;
+    }
+
+    function formatDevices(devices = []) {
+        return devices.map(device => {
+            if (device.startsWith('cuda:')) return 'GPU ' + device.slice(5);
+            if (device === 'mps') return 'Apple GPU';
+            if (device === 'cpu') return 'CPU';
+            return 'Automatic';
+        }).join(' + ');
+    }
+
+    async function loadDevices() {
+        try {
+            const response = await fetch('/api/jobs', { cache: 'no-store' });
+            if (!response.ok) return;
+            const { devices = [] } = await response.json();
+            for (const device of devices) {
+                deviceOptions.set(device.id, [device.id]);
+                deviceSelect.add(new Option(device.label, device.id));
+            }
+            const gpus = devices.filter(device => device.id !== 'cpu');
+            if (gpus.length > 1) {
+                deviceOptions.set('parallel', gpus.map(device => device.id));
+                const label = gpus.length === 2 ? 'Both GPUs (parallel)' : 'All GPUs (parallel)';
+                deviceSelect.add(new Option(label, 'parallel'));
+                deviceHint.textContent = 'With multiple GPUs selected, files can run in parallel. A single video shares its frames across the selected GPUs.';
+                deviceHint.hidden = false;
+            }
+            const saved = localStorage.getItem(deviceStorageKey);
+            if (deviceOptions.has(saved)) deviceSelect.value = saved;
+        } catch {
+            // Automatic mode remains available when device detection or storage is unavailable.
+        }
     }
 
     function refreshActivity() {
@@ -198,6 +250,7 @@
             activity.dataset.state = status;
             activityName.textContent = job && !job.filename && !current.file ? (current.size ? formatSize(current.size) : '') : name;
             activityDetail.textContent = current.detail.textContent;
+            activityDevice.textContent = formatDevices(job?.devices);
             activityTime.textContent = job?.started_at
                 ? formatElapsed(Math.max(0, Math.floor((job.finished_at || Date.now() / 1000) - job.started_at))) + ' elapsed'
                 : '';
@@ -252,7 +305,7 @@
         Object.assign(item, { name, size, kind });
         item.row.querySelector('.file-name').textContent = name;
         const type = kind === 'video' ? 'Video' : kind === 'image' ? 'Image' : '';
-        item.row.querySelector('.file-meta').textContent = size ? `${type} · ${formatSize(size)}` : type;
+        item.row.querySelector('.file-format').textContent = size ? `${type} · ${formatSize(size)}` : type;
         item.progress.setAttribute('aria-label', `Progress for ${name}`);
         item.remove.setAttribute('aria-label', `Remove ${name}`);
     }
@@ -322,6 +375,7 @@
 
     function applyJob(item, job) {
         item.job = job;
+        item.row.querySelector('.file-device').textContent = formatDevices(job.devices);
         if (!item.kind) updateFileDetails(item, job.filename || (job.kind === 'video' ? 'Video inference' : 'Image inference'), job.size, job.kind);
         if (job.status === 'completed') {
             const frames = job.frames ? `${job.frames.toLocaleString()} frames processed` : '';
@@ -395,7 +449,7 @@
         window.setTimeout(poll, 750);
     }
 
-    function upload(item) {
+    function upload(item, devices, splitVideo) {
         return new Promise(resolve => {
             const request = new XMLHttpRequest();
             display(item, 'uploading', 'Uploading', `0 B / ${formatSize(item.size)} · 0%`, 0);
@@ -422,7 +476,10 @@
                 display(item, 'failed', 'Upload failed', 'Could not connect to the deployment demo.');
                 resolve();
             });
-            request.open('POST', '/api/jobs?filename=' + encodeURIComponent(item.file.name));
+            const query = new URLSearchParams({ filename: item.file.name });
+            devices.forEach(device => query.append('device', device));
+            if (splitVideo) query.set('split_video', '1');
+            request.open('POST', '/api/jobs?' + query.toString());
             request.setRequestHeader('Content-Type', 'application/octet-stream');
             request.responseType = 'json';
             request.send(item.file);
@@ -450,12 +507,24 @@
     });
     runButton.addEventListener('click', async () => {
         const batch = Array.from(entries).filter(item => item.status === 'ready');
+        const devices = deviceOptions.get(deviceSelect.value);
+        const splitVideo = batch.length === 1 && batch[0].kind === 'video' && devices.length > 1;
         uploading = true;
+        deviceSelect.disabled = true;
         batch.forEach(item => display(item, 'pending', 'Waiting to upload'));
-        for (const item of batch) await upload(item);
+        for (const item of batch) await upload(item, devices, splitVideo);
         uploading = false;
+        deviceSelect.disabled = false;
         refreshSummary();
     });
+    deviceSelect.addEventListener('change', () => {
+        try {
+            localStorage.setItem(deviceStorageKey, deviceSelect.value);
+        } catch {
+            // Device selection still applies to this page.
+        }
+    });
+    if (!document.body.hasAttribute('data-monitor')) void loadDevices();
 
     const linkedJob = new URLSearchParams(window.location.search).get('job');
     const restoredJobs = new Set(linkedJob && /^[a-f0-9]{32}$/.test(linkedJob) ? [linkedJob] : savedJobIds());

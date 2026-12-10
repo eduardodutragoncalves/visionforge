@@ -1229,7 +1229,7 @@ def _write_runner_scripts(package_dir: Path, model_filename: str, target_id: str
 
         import cv2
         from flask import Flask, jsonify, request, send_from_directory
-        from deployment_demo import register_job_routes
+        from deployment_demo import DemoRuntimes, register_job_routes
         from runtime_backend import create_runtime
 
 
@@ -1455,7 +1455,11 @@ def _write_runner_scripts(package_dir: Path, model_filename: str, target_id: str
             APP.run(host=args.host, port=args.port, debug=False)
 
 
-        register_job_routes(APP, UPLOAD_DIR, OUTPUT_DIR, get_runtime)
+        def make_demo_runtimes():
+            return DemoRuntimes(PACKAGE_DIR, MODEL_TASK, DEFAULT_BACKEND_ORDER, get_runtime, SELECTED_BACKEND)
+
+
+        register_job_routes(APP, UPLOAD_DIR, OUTPUT_DIR, make_demo_runtimes)
 
 
         if __name__ == "__main__":
