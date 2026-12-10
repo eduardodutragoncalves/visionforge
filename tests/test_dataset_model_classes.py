@@ -249,6 +249,29 @@ class DatasetModelClassesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(repeated["image"], reviewed["image"])
         self.assertEqual(repeated["boxes_accepted"], 0)
 
+    async def test_review_keeps_empty_image_pending_and_preserves_unmapped_suggestions(self):
+        self.seed([{"id": 5, "name": "goalkeeper"}])
+        baseline = dataset_service.get_dataset(self.project)["images"][0]
+        request = DetectionReviewRequest(engine="football", model_size="football")
+        skipped = await save_detection_review(self.project, "test-image", request)
+        self.assertFalse(skipped["image"]["detection_done"])
+        self.assertEqual(skipped["image"], baseline)
+
+        suggestion_path = paths.get_dataset_autolabel_manifest_path(self.project)
+        manifests.save_manifest(suggestion_path, {
+            "detection": {"by_model": {"football": {
+                "test-image": {"status": "pending", "updated_at": "v1", "boxes": [
+                    {"class_id": 2, "class_name": "player", "x": .4, "y": .1, "w": .1, "h": .2},
+                ]},
+            }}},
+        })
+        snapshot = manifests.load_manifest(suggestion_path)
+        skipped = await save_detection_review(self.project, "test-image", request)
+        self.assertEqual(skipped["boxes_accepted"], 0)
+        self.assertEqual(skipped["unmapped_boxes"], 1)
+        self.assertEqual(dataset_service.get_dataset(self.project)["images"][0], baseline)
+        self.assertEqual(manifests.load_manifest(suggestion_path), snapshot)
+
     async def test_reopen_reviewed_image_with_suggestions_and_retry_failed_save(self):
         self.seed([{"id": 5, "name": "player"}])
         baseline = dataset_service.update_image_detection_status(self.project, "test-image", True)

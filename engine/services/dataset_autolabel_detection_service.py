@@ -1061,7 +1061,7 @@ class DatasetAutoLabelDetectionService:
                         manifest["updated_at"] = now
                         documents.append((self._manifest_path(project_id), manifest, None))
 
-            save_image = bool(accepted or not image.get("detection_done"))
+            save_image = bool(boxes) and (accepted > 0 or not image.get("detection_done"))
             if save_image or documents:
                 # The reviewed image (relational rows) and the suggestion manifest it
                 # consumed (JSON document) commit together or not at all.

@@ -3665,15 +3665,33 @@ export const ProjectDataset = () => {
         setDetectionSidebarWidth(380);
     };
 
+    const hasDetectionReviewBoxes = (image: DatasetImage) =>
+        image.boxes.length > 0 || Boolean(detectionSuggestionsByImage[image.id]?.boxes.some((box) => box.has_dataset_class));
+
     const handleSaveDetectionDone = async () => {
         if (!projectId || !selectedImage || detectionReviewBusy || detectionReviewRequestRef.current || acceptingSingleBoxRef.current) return;
         const currentImageId = selectedImage.id;
         const currentIndex = detectionVisibleImages.findIndex((image) => image.id === currentImageId);
-        const nextImageId = currentIndex >= 0 && currentIndex < detectionVisibleImages.length - 1
-            ? detectionVisibleImages[currentIndex + 1].id
-            : currentIndex > 0
-                ? detectionVisibleImages[currentIndex - 1].id
-                : null;
+        const nextImageId = currentIndex >= 0 ? detectionVisibleImages[currentIndex + 1]?.id : undefined;
+        const advanceReview = (targetImageId: string | null) => {
+            setDetectionSelection((current) => {
+                if (!current.has(currentImageId)) return current;
+                const next = new Set(current);
+                next.delete(currentImageId);
+                return next;
+            });
+            setPreviewImageId((current) => current === currentImageId ? targetImageId : current);
+            setActiveImageId((current) => current === currentImageId ? targetImageId : current);
+        };
+
+        if (!hasDetectionReviewBoxes(selectedImage)) {
+            if (nextImageId) {
+                setDetectionError(null);
+                setDetectionNotice(null);
+                advanceReview(nextImageId);
+            }
+            return;
+        }
 
         const review = { imageId: currentImageId };
         detectionReviewRequestRef.current = review;
@@ -3700,12 +3718,11 @@ export const ProjectDataset = () => {
             const result: { image: DatasetImage; boxes_accepted: number; unmapped_boxes: number } = await response.json();
             if (detectionReviewRequestRef.current !== review) return;
             setImages((images) => images.map((image) => image.id === currentImageId ? result.image : image));
-            setDetectionSelection((current) => {
-                if (!current.has(currentImageId)) return current;
-                const next = new Set(current);
-                next.delete(currentImageId);
-                return next;
-            });
+            if (result.image.boxes.length === 0) {
+                if (nextImageId) advanceReview(nextImageId);
+                void fetchDetectionSuggestions(detectionModelKey, detectionEngine);
+                return;
+            }
             setDetectionSuggestionsByImage((current) => {
                 const next = { ...current };
                 delete next[currentImageId];
@@ -3717,8 +3734,8 @@ export const ProjectDataset = () => {
                     (result.unmapped_boxes > 0 ? ` ${result.unmapped_boxes} suggestions still need a dataset class.` : '')
                 );
             }
-            setPreviewImageId((current) => current === currentImageId ? nextImageId : current);
-            setActiveImageId((current) => current === currentImageId ? nextImageId : current);
+            const previousImageId = currentIndex > 0 ? detectionVisibleImages[currentIndex - 1].id : null;
+            advanceReview(nextImageId ?? previousImageId);
             void fetchDetectionSuggestions(detectionModelKey, detectionEngine);
         } catch (error) {
             if (detectionReviewRequestRef.current === review) {
@@ -3733,26 +3750,29 @@ export const ProjectDataset = () => {
         }
     };
 
-    const renderDetectionReviewActions = (image: DatasetImage) => (
-        <>
-            {(!image.detection_done || (detectionSuggestionsByImage[image.id]?.boxes.length ?? 0) > 0) && (
-                <Button size="sm" variant="primary" disabled={detectionReviewBusy} onClick={() => void handleSaveDetectionDone()}>
-                    {detectionReviewSaving ? 'Saving review…' : 'Save and next (S)'}
-                </Button>
-            )}
-            {image.detection_done && (
-                <Button
-                    size="sm"
-                    variant="secondary"
-                    className="border-accent-success/60 text-accent-success"
-                    disabled={detectionReviewBusy}
-                    onClick={() => void updateDetectionDone(image.id, false)}
-                >
-                    Mark pending
-                </Button>
-            )}
-        </>
-    );
+    const renderDetectionReviewActions = (image: DatasetImage) => {
+        const reviewLabel = hasDetectionReviewBoxes(image) ? 'Save and next (S)' : 'Skip (S)';
+        return (
+            <>
+                {(!image.detection_done || (detectionSuggestionsByImage[image.id]?.boxes.length ?? 0) > 0) && (
+                    <Button size="sm" variant="primary" disabled={detectionReviewBusy} onClick={() => void handleSaveDetectionDone()}>
+                        {detectionReviewSaving ? 'Saving review…' : reviewLabel}
+                    </Button>
+                )}
+                {image.detection_done && (
+                    <Button
+                        size="sm"
+                        variant="secondary"
+                        className="border-accent-success/60 text-accent-success"
+                        disabled={detectionReviewBusy}
+                        onClick={() => void updateDetectionDone(image.id, false)}
+                    >
+                        Mark pending
+                    </Button>
+                )}
+            </>
+        );
+    };
 
     const renderPendingDetectionBoxes = () => {
         const boxes = selectedDetectionSuggestion?.boxes;
@@ -3775,7 +3795,9 @@ export const ProjectDataset = () => {
                     ))}
                 </ul>
                 <p className="text-xs text-secondary">
-                    Save and next (S) saves suggestions that match a dataset class and marks the image as reviewed.
+                    {boxes.some((box) => box.has_dataset_class)
+                        ? 'Save and next (S) saves suggestions that match a dataset class and marks the image as reviewed.'
+                        : 'Choose a dataset class for a suggested box to save it.'}
                 </p>
             </div>
         );
