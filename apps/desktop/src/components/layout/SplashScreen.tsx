@@ -14,15 +14,10 @@ export const SplashScreen = () => {
     const splashReady = requiresDashboardData ? dashboardReady : true;
     const [shouldRender, setShouldRender] = useState(!splashReady);
     const [isExiting, setIsExiting] = useState(false);
-    const [visibleAt, setVisibleAt] = useState<number>(Date.now());
+    const [visibleAt] = useState(Date.now);
 
     useEffect(() => {
-        if (!splashReady) {
-            setShouldRender(true);
-            setIsExiting(false);
-            setVisibleAt(Date.now());
-            return;
-        }
+        if (!shouldRender || !splashReady) return;
 
         const elapsed = Date.now() - visibleAt;
         const remaining = Math.max(0, SPLASH_MIN_VISIBLE_MS - elapsed);
@@ -40,7 +35,7 @@ export const SplashScreen = () => {
                 window.clearTimeout(hideTimer);
             }
         };
-    }, [splashReady, visibleAt]);
+    }, [shouldRender, splashReady, visibleAt]);
 
     if (!shouldRender) return null;
 

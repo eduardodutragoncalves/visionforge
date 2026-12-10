@@ -9,6 +9,7 @@ import {
     Globe2,
     KeyRound,
     MessageCircleQuestion,
+    RefreshCcw,
     Save,
     Sparkles,
     Zap
@@ -257,8 +258,9 @@ export const Settings = () => {
                     </p>
                 </div>
                 <div className="flex items-center gap-2">
-                    <Button variant="secondary" onClick={loadSettings} disabled={loading || saving}>
-                        {loading ? 'Loading...' : 'Refresh'}
+                    <Button variant="secondary" onClick={loadSettings} disabled={loading || saving} aria-busy={loading}>
+                        <RefreshCcw size={14} className={loading ? 'motion-safe:animate-spin' : undefined} />
+                        Refresh
                     </Button>
                     <Button variant="primary" onClick={handleSave} disabled={!settings || saving || loading}>
                         <Save size={14} />
@@ -285,12 +287,14 @@ export const Settings = () => {
                 </Card>
             )}
 
-            {loading || !settings ? (
-                <Card>
-                    <div className="text-secondary">Loading LLM settings...</div>
-                </Card>
+            {!settings ? (
+                loading && (
+                    <Card>
+                        <div className="text-secondary">Loading LLM settings...</div>
+                    </Card>
+                )
             ) : (
-                <>
+                <fieldset disabled={loading} aria-busy={loading} className="min-w-0 space-y-6">
                     <Card className="space-y-4">
                         <div>
                             <h3 className="text-lg font-semibold">Active Provider</h3>
@@ -442,7 +446,7 @@ export const Settings = () => {
                             </div>
                         </Card>
                     </div>
-                </>
+                </fieldset>
             )}
         </div>
     );

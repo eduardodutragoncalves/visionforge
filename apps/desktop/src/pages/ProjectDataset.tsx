@@ -1358,8 +1358,13 @@ export const ProjectDataset = () => {
 
     const fetchDataset = async (signal?: AbortSignal) => {
         if (!projectId || signal?.aborted) return;
-        setLoading(true);
-        setDatasetError(null);
+        const initialLoad = dataset?.project_id !== projectId;
+        if (initialLoad) {
+            setLoading(true);
+            setDataset(null);
+            setImages([]);
+            setDatasetError(null);
+        }
         try {
             const res = await fetch(`${API_BASE_URL}/projects/${projectId}/dataset`, { signal });
             if (!res.ok) {
@@ -1367,6 +1372,7 @@ export const ProjectDataset = () => {
             }
             const data = await res.json();
             if (signal?.aborted) return;
+            setDatasetError(null);
             setDataset(data);
             const total = Array.isArray(data.images) ? data.images.length : 0;
             applyPagination(0, total);
@@ -1385,14 +1391,12 @@ export const ProjectDataset = () => {
             } else {
                 setSaveStatus('saved');
             }
-        } catch (error: any) {
+        } catch (error) {
             if (signal?.aborted) return;
-            setDataset(null);
-            setImages([]);
-            setDatasetError(error?.message || 'Failed to load project dataset.');
-            setSaveStatus('idle');
+            setDatasetError(error instanceof Error ? error.message : 'Failed to load project dataset.');
+            if (initialLoad) setSaveStatus('idle');
         } finally {
-            if (!signal?.aborted) setLoading(false);
+            if (initialLoad && !signal?.aborted) setLoading(false);
         }
     };
 
@@ -2177,7 +2181,9 @@ export const ProjectDataset = () => {
     }, [projectId]);
 
     useEffect(() => {
-        fetchDataset();
+        const request = new AbortController();
+        void fetchDataset(request.signal);
+        return () => request.abort();
     }, [projectId]);
 
     useEffect(() => {
@@ -4083,9 +4089,9 @@ export const ProjectDataset = () => {
                     <div className="text-secondary">Loading dataset...</div>
                 </Card>
             )}
-            {datasetError && (!dataset || !isLabeling) && (
+            {datasetError && (
                 <Card className="space-y-3">
-                    <div className="text-error text-sm">{datasetError}</div>
+                    <div className="text-error text-sm" role="alert">{datasetError}</div>
                     <div className="text-secondary text-xs">Check backend connectivity and try loading this project again.</div>
                     <div className="flex gap-2">
                         <Button variant="secondary" onClick={() => void fetchDataset()}>

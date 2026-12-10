@@ -1,7 +1,7 @@
 import { useMemo, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import clsx from 'clsx';
-import { Boxes, ListFilter, Shapes } from 'lucide-react';
+import { Boxes, ListFilter, RefreshCcw, Shapes } from 'lucide-react';
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
@@ -68,6 +68,7 @@ export const Projects = () => {
     const navigate = useNavigate();
     const [projects, setProjects] = useState<Project[]>([]);
     const [loading, setLoading] = useState(true);
+    const [hasLoaded, setHasLoaded] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
     const [form, setForm] = useState({ name: '', description: '', analysis_type: 'classification' });
@@ -92,7 +93,6 @@ export const Projects = () => {
 
     const loadProjects = async () => {
         setLoading(true);
-        setError(null);
         try {
             const res = await fetchWithTimeout(`${API_BASE_URL}/projects`);
             if (!res.ok) {
@@ -100,6 +100,8 @@ export const Projects = () => {
             }
             const data = await res.json();
             setProjects(Array.isArray(data) ? data : []);
+            setHasLoaded(true);
+            setError(null);
         } catch (err) {
             if (err instanceof DOMException && err.name === 'AbortError') {
                 setError('Projects request timed out. Check backend connectivity and try again.');
@@ -223,6 +225,7 @@ export const Projects = () => {
         }
     };
 
+    const initialLoading = loading && !hasLoaded;
     return (
         <div className="animate-fade-in space-y-8">
             <header className="space-y-6">
@@ -239,6 +242,7 @@ export const Projects = () => {
                             variant="primary"
                             size="lg"
                             className="min-w-[220px]"
+                            disabled={loading}
                             onClick={() => {
                                 setFormError(null);
                                 setIsCreateModalOpen(true);
@@ -246,8 +250,9 @@ export const Projects = () => {
                         >
                             New Project
                         </Button>
-                        <Button variant="secondary" onClick={loadProjects} disabled={loading}>
-                            {loading ? 'Refreshing...' : 'Refresh'}
+                        <Button variant="secondary" onClick={loadProjects} disabled={loading} aria-busy={loading}>
+                            <RefreshCcw size={14} className={loading ? 'motion-safe:animate-spin' : undefined} />
+                            Refresh
                         </Button>
                     </div>
                 </div>
@@ -284,32 +289,25 @@ export const Projects = () => {
                     </button>
                 </div>
                 <div className="grid gap-6 sm:grid-cols-2 2xl:grid-cols-3">
-                    {loading && (
+                    {initialLoading && (
                         <Card>
                             <div className="text-secondary">Loading projects...</div>
                         </Card>
                     )}
 
-                    {!loading && error && (
-                        <Card>
-                            <div className="text-error">{error}</div>
-                            <div className="text-secondary text-sm mt-2">Check if the engine is running.</div>
-                        </Card>
-                    )}
-
-                    {!loading && !error && projects.length === 0 && (
+                    {!initialLoading && !error && projects.length === 0 && (
                         <Card>
                             <div className="text-secondary">No projects yet. Create the first one with New Project.</div>
                         </Card>
                     )}
 
-                    {!loading && !error && projects.length > 0 && filteredProjects.length === 0 && (
+                    {projects.length > 0 && filteredProjects.length === 0 && (
                         <Card>
                             <div className="text-secondary">No projects match this filter.</div>
                         </Card>
                     )}
 
-                    {!loading && !error && filteredProjects.map((project, index) => {
+                    {filteredProjects.map((project, index) => {
                         const projectType = normalizeAnalysisType(project.analysis_type);
                         const isDetection = projectType === 'detection';
                         const cover = project.cover_image_id
@@ -336,9 +334,16 @@ export const Projects = () => {
                                 }
                                 onOpen={() => navigate(`/projects/${project.id}/dataset`)}
                                 onDelete={() => handleDelete(project)}
+                                deleteDisabled={loading}
                             />
                         );
                     })}
+                    {!initialLoading && error && (
+                        <Card className="col-span-full">
+                            <div className="text-error" role="alert">{error}</div>
+                            <div className="text-secondary text-sm mt-2">Check if the engine is running.</div>
+                        </Card>
+                    )}
                 </div>
             </div>
             {isCreateModalOpen && (

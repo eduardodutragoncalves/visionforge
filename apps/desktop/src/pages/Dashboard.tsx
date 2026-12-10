@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import clsx from 'clsx';
 import {
@@ -8,7 +8,6 @@ import {
     Cpu,
     FolderOpen,
     LayoutGrid,
-    Loader2,
     RefreshCcw
 } from 'lucide-react';
 import { Card } from '../components/ui/Card';
@@ -63,15 +62,9 @@ const DASHBOARD_BOOT_TIMEOUT_MS = 12000;
 const DASHBOARD_BOOT_RETRY_ATTEMPTS = 4;
 const DASHBOARD_BOOT_RETRY_BASE_MS = 900;
 
-const fetchWithTimeout = async (url: string, timeoutMs = DASHBOARD_BOOT_TIMEOUT_MS) => {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-    try {
-        return await fetch(url, { signal: controller.signal });
-    } finally {
-        window.clearTimeout(timer);
-    }
-};
+const fetchWithTimeout = (url: string, signal: AbortSignal) => fetch(url, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(DASHBOARD_BOOT_TIMEOUT_MS)])
+});
 
 const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
@@ -92,109 +85,68 @@ export const Dashboard = () => {
     const [refreshing, setRefreshing] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
-    const [projectsReady, setProjectsReady] = useState(false);
-    const [capabilitiesReady, setCapabilitiesReady] = useState(false);
+    const dashboardRequest = useRef<AbortController | null>(null);
 
-    const loadDashboard = useCallback(async (background = false) => {
-        setProjectsReady(false);
-        setCapabilitiesReady(false);
-        if (background) {
-            setRefreshing(true);
-        } else {
-            setLoading(true);
-        }
-        setError(null);
-
-        const attempts = background ? 1 : DASHBOARD_BOOT_RETRY_ATTEMPTS;
-        let finalError: string | null = null;
-        let synced = false;
+    const loadDashboard = useCallback(async (mode: 'initial' | 'manual' | 'background') => {
+        if (dashboardRequest.current) return;
+        const request = new AbortController();
+        dashboardRequest.current = request;
+        if (mode === 'manual') setRefreshing(true);
 
         try {
+            const attempts = mode === 'initial' ? DASHBOARD_BOOT_RETRY_ATTEMPTS : 1;
             for (let attempt = 1; attempt <= attempts; attempt += 1) {
-                let requestError: string | null = null;
-                const projectsPromise = (async () => {
-                    try {
-                        const projectsRes = await fetchWithTimeout(`${ENGINE_HTTP_URL}/projects`);
-                        if (!projectsRes.ok) {
-                            throw new Error('Failed to load project overview.');
-                        }
-                        const projectsData = await projectsRes.json();
-                        setProjects(Array.isArray(projectsData) ? projectsData : []);
-                    } catch (err) {
-                        if (err instanceof DOMException && err.name === 'AbortError') {
-                            requestError = 'Dashboard request timed out. Check backend connectivity and try refresh.';
-                        } else {
-                            requestError = err instanceof Error ? err.message : 'Failed to load dashboard information.';
-                        }
-                    } finally {
-                        setProjectsReady(true);
-                    }
-                })();
-
-                const capabilitiesPromise = (async () => {
-                    try {
-                        const capabilitiesRes = await fetchWithTimeout(`${ENGINE_HTTP_URL}/capabilities`);
-                        if (capabilitiesRes.ok) {
-                            const capabilitiesData = await capabilitiesRes.json();
-                            setCapabilities(capabilitiesData);
-                        } else {
-                            setCapabilities(null);
-                        }
-                    } catch {
-                        setCapabilities(null);
-                    } finally {
-                        setCapabilitiesReady(true);
-                    }
-                })();
-
-                await Promise.all([projectsPromise, capabilitiesPromise]);
-
-                if (!requestError) {
+                if (request.signal.aborted) return;
+                const [projectsResult, capabilitiesResult] = await Promise.allSettled([
+                    fetchWithTimeout(`${ENGINE_HTTP_URL}/projects`, request.signal).then(async (response) => {
+                        if (!response.ok) throw new Error('Failed to load project overview.');
+                        const data = await response.json();
+                        if (!Array.isArray(data)) throw new Error('Invalid project overview.');
+                        return data as ProjectSummary[];
+                    }),
+                    fetchWithTimeout(`${ENGINE_HTTP_URL}/capabilities`, request.signal).then(async (response) => {
+                        if (!response.ok) throw new Error('Failed to load engine capabilities.');
+                        return await response.json() as CapabilitiesResponse;
+                    }),
+                ]);
+                if (request.signal.aborted) return;
+                if (capabilitiesResult.status === 'fulfilled') setCapabilities(capabilitiesResult.value);
+                if (projectsResult.status === 'fulfilled') {
+                    setProjects(projectsResult.value);
                     setLastSyncAt(new Date().toISOString());
-                    synced = true;
-                    finalError = null;
-                    break;
+                    setError(null);
+                    return;
                 }
-
-                finalError = requestError;
-                if (!background && attempt < attempts) {
-                    setProjectsReady(false);
-                    setCapabilitiesReady(false);
+                if (attempt < attempts) {
                     await sleep(DASHBOARD_BOOT_RETRY_BASE_MS * attempt);
+                    continue;
                 }
+                const reason: unknown = projectsResult.reason;
+                setError(reason instanceof DOMException && reason.name === 'TimeoutError'
+                    ? 'Dashboard request timed out. Try refreshing.'
+                    : reason instanceof Error ? reason.message : 'Failed to load dashboard information.');
             }
-
-            if (!synced && finalError) {
-                setError(finalError);
-                if (!background && projects.length === 0) {
-                    setProjects([]);
-                    setCapabilities(null);
-                }
-            } else if (!synced && !finalError) {
-                setError('Failed to load dashboard information.');
-            } else {
-                setError(null);
-            }
-        } catch {
-            setError('Failed to load dashboard information.');
         } finally {
-            if (!background) {
-                setLoading(false);
-                // First dashboard load finished (success or error), release splash.
-                setDashboardReady(true);
+            if (dashboardRequest.current === request) {
+                dashboardRequest.current = null;
+                if (mode === 'initial') {
+                    setLoading(false);
+                    setDashboardReady(true);
+                }
+                if (mode === 'manual') setRefreshing(false);
             }
-            setRefreshing(false);
         }
     }, [setDashboardReady]);
 
     useEffect(() => {
-        setDashboardReady(false);
-        loadDashboard(false);
-        const timer = window.setInterval(() => {
-            loadDashboard(true);
-        }, 30000);
-        return () => window.clearInterval(timer);
-    }, [loadDashboard, setDashboardReady]);
+        void loadDashboard('initial');
+        const timer = window.setInterval(() => void loadDashboard('background'), 30000);
+        return () => {
+            window.clearInterval(timer);
+            dashboardRequest.current?.abort();
+            dashboardRequest.current = null;
+        };
+    }, [loadDashboard]);
 
     const primaryGpu = gpus[0] ?? gpu;
     const gpuName = primaryGpu?.name && primaryGpu.name !== 'N/A'
@@ -257,19 +209,8 @@ export const Dashboard = () => {
         [projects]
     );
 
-    const pendingSections = Number(!projectsReady) + Number(!capabilitiesReady);
-    const waitingForData = loading || refreshing || !projectsReady || !capabilitiesReady;
-    const waitingForProjects = (loading && projects.length === 0) || (!projectsReady && projects.length === 0);
-    const loadingLabel = pendingSections >= 2
-        ? 'Loading project overview and engine capabilities...'
-        : !projectsReady
-            ? 'Loading project overview...'
-            : 'Loading engine capabilities...';
-    const statusLabel = error
-        ? error
-        : waitingForData
-            ? loadingLabel
-            : 'Dashboard synced with engine endpoints.';
+    const waitingForProjects = loading && projects.length === 0;
+    const statusLabel = error ?? (loading ? 'Loading dashboard data...' : 'Dashboard synced with engine endpoints.');
 
     return (
         <div className="animate-fade-in space-y-6">
@@ -285,11 +226,12 @@ export const Dashboard = () => {
                     <div className="flex flex-wrap gap-2">
                         <Button
                             variant="secondary"
-                            onClick={() => loadDashboard(true)}
+                            onClick={() => void loadDashboard('manual')}
                             disabled={loading || refreshing}
+                            aria-busy={refreshing}
                         >
-                            <RefreshCcw size={14} />
-                            {refreshing ? 'Refreshing...' : 'Refresh Data'}
+                            <RefreshCcw size={14} className={refreshing ? 'motion-safe:animate-spin' : undefined} />
+                            Refresh Data
                         </Button>
                         <Button variant="secondary" onClick={() => navigate('/projects')}>
                             <FolderOpen size={14} />
@@ -301,12 +243,6 @@ export const Dashboard = () => {
                     <span>{statusLabel}</span>
                     <span>Last update: {toLocaleDate(lastSyncAt)}</span>
                 </div>
-                {waitingForData && (
-                    <div className="inline-flex items-center gap-2 rounded-xl border border-graphite-700/70 bg-graphite-900/70 px-3 py-2 text-[11px] uppercase tracking-[0.25em] text-secondary">
-                        <Loader2 size={12} className="animate-spin" />
-                        <span>{loadingLabel}</span>
-                    </div>
-                )}
                 <div className="relative h-[2px] bg-graphite-700">
                     <span className="absolute left-0 -top-[3px] h-[6px] w-24 bg-accent-primary" />
                 </div>

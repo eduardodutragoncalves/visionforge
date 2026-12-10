@@ -79,11 +79,12 @@ export interface ProjectCardProps {
     index?: number;
     onOpen: () => void;
     onDelete?: () => void;
+    deleteDisabled?: boolean;
 }
 
 /** Project card with a cover image, 3D tilt and generative lines on hover. */
 export const ProjectCard = ({
-    title, subtitle, description, type, image, stats = [], footnote, index = 0, onOpen, onDelete,
+    title, subtitle, description, type, image, stats = [], footnote, index = 0, onOpen, onDelete, deleteDisabled,
 }: ProjectCardProps) => {
     const reducedMotion = useReducedMotion();
     const [hovered, setHovered] = React.useState(false);
@@ -163,6 +164,7 @@ export const ProjectCard = ({
                         <button
                             type="button"
                             onClick={onDelete}
+                            disabled={deleteDisabled}
                             aria-label={`Delete project ${title}`}
                             title="Delete project"
                             className="plain-button rounded-full border border-graphite-700/70 bg-graphite-950/70 p-1.5 text-secondary opacity-0 backdrop-blur-sm transition hover:border-accent-error/70 hover:text-accent-error focus:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-error group-hover:opacity-100"

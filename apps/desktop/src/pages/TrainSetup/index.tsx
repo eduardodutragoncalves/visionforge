@@ -250,6 +250,8 @@ export const TrainSetup = () => {
     const [runOnnxMap, setRunOnnxMap] = useState<Record<string, boolean>>({});
     const [runValidationMap, setRunValidationMap] = useState<Record<string, ValidationSummary>>({});
     const [historyLoading, setHistoryLoading] = useState(false);
+    const [historyLoaded, setHistoryLoaded] = useState(false);
+    const [historyError, setHistoryError] = useState<string | null>(null);
     const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
     const [historyQuery, setHistoryQuery] = useState('');
     const [historyStatusFilter, setHistoryStatusFilter] = useState<HistoryStatusFilter>('all');
@@ -396,17 +398,19 @@ export const TrainSetup = () => {
     const splitTotal = splitTrainPct + splitValPct + splitTestPct;
     const splitValid = splitTotal === 100;
 
-    const loadHistory = useCallback(async () => {
+    const loadHistory = useCallback(async (signal?: AbortSignal) => {
         if (!projectId) return;
         setHistoryLoading(true);
         try {
             const [runsRes, variantsRes] = await Promise.all([
-                fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/runs`),
-                fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/variants`)
+                fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/runs`, { signal }),
+                fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/variants`, { signal })
             ]);
 
-            const runsData = runsRes.ok ? await runsRes.json() : [];
+            if (!runsRes.ok) throw new Error('Failed to load training history.');
+            const runsData = await runsRes.json();
             const variantsData: VariantSummary[] = variantsRes.ok ? await variantsRes.json() : [];
+            if (signal?.aborted) return;
             const onnxByRun: Record<string, boolean> = {};
             const validationByRun: Record<string, ValidationSummary> = {};
 
@@ -431,20 +435,29 @@ export const TrainSetup = () => {
                 }
             });
 
-            setRunOnnxMap(onnxByRun);
-            setRunValidationMap(validationByRun);
+            if (variantsRes.ok) {
+                setRunOnnxMap(onnxByRun);
+                setRunValidationMap(validationByRun);
+            }
             setRunHistory(Array.isArray(runsData) ? runsData : []);
+            setHistoryLoaded(true);
+            setHistoryError(null);
         } catch {
-            setRunOnnxMap({});
-            setRunValidationMap({});
-            setRunHistory([]);
+            if (!signal?.aborted) setHistoryError('Failed to load training history.');
         } finally {
-            setHistoryLoading(false);
+            if (!signal?.aborted) setHistoryLoading(false);
         }
     }, [projectId]);
 
     useEffect(() => {
-        loadHistory();
+        const request = new AbortController();
+        setRunHistory([]);
+        setRunOnnxMap({});
+        setRunValidationMap({});
+        setHistoryLoaded(false);
+        setHistoryError(null);
+        void loadHistory(request.signal);
+        return () => request.abort();
     }, [loadHistory]);
 
     const activeRunItems = useMemo(() => {
@@ -1287,13 +1300,18 @@ export const TrainSetup = () => {
                             <p className="text-secondary text-sm">{historyDescription}</p>
                         </div>
                     </div>
-                    <Button variant="ghost" onClick={loadHistory} disabled={historyLoading}>
-                        <RefreshCcw size={14} className="mr-2" />
-                        {historyLoading ? 'Refreshing...' : 'Refresh'}
+                    <Button
+                        variant="ghost"
+                        onClick={() => void loadHistory()}
+                        disabled={historyLoading || Boolean(deletingRunId)}
+                        aria-busy={historyLoading}
+                    >
+                        <RefreshCcw size={14} className={historyLoading ? 'mr-2 motion-safe:animate-spin' : 'mr-2'} />
+                        Refresh
                     </Button>
                 </div>
 
-                {!historyLoading && runHistory.length > 0 && (
+                {runHistory.length > 0 && (
                     <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-5">
                         <Input
                             label="Search"
@@ -1349,13 +1367,13 @@ export const TrainSetup = () => {
                     </div>
                 )}
 
-                {historyLoading ? (
+                {historyLoading && !historyLoaded ? (
                     <div className="mt-4 text-secondary text-sm flex items-center gap-2">
                         <Activity size={14} className="animate-pulse" />
                         Loading history...
                     </div>
                 ) : runHistory.length === 0 ? (
-                    <div className="mt-4 text-secondary text-sm">No runs yet.</div>
+                    !historyError && <div className="mt-4 text-secondary text-sm">No runs yet.</div>
                 ) : filteredRunHistory.length === 0 ? (
                     <div className="mt-4 rounded-lg border border-graphite-700/70 bg-graphite-900/50 px-3 py-3 text-sm text-secondary">
                         No runs match the current filters.
@@ -1525,7 +1543,7 @@ export const TrainSetup = () => {
                                                 variant="ghost"
                                                 className="text-error hover:text-error"
                                                 onClick={() => handleDeleteRun(run)}
-                                                disabled={isInProgress || isDeleting}
+                                                disabled={isInProgress || isDeleting || historyLoading}
                                                 title={isInProgress ? 'A training run in progress cannot be deleted.' : 'Delete training run and artifacts'}
                                             >
                                                 <Trash2 size={13} className="mr-1" />
@@ -1538,6 +1556,7 @@ export const TrainSetup = () => {
                         </div>
                     </>
                 )}
+                {historyError && <p className="mt-4 text-sm text-error" role="alert">{historyError}</p>}
             </Card>
         </div>
     );
