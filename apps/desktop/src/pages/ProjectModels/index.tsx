@@ -14,6 +14,7 @@ import {
     LayoutGrid,
     Loader2,
     Monitor,
+    Play,
     Rocket,
     Server,
     Target,
@@ -26,6 +27,7 @@ import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { StatusPill } from '../../components/ui/StatusPill';
 import { ModelCatalogImport, type ImportedModel } from '../../components/models/ModelCatalogImport';
+import { useLocalDeployments } from '../../hooks/useLocalDeployments';
 import { ENGINE_HTTP_URL } from '../../lib/engine';
 
 type DeploymentTarget = {
@@ -467,6 +469,57 @@ export const ProjectModels = () => {
     const [deletingDeploymentKey, setDeletingDeploymentKey] = useState<string | null>(null);
     const [datasetTask, setDatasetTask] = useState<DatasetTask | null>(null);
     const [projectLabels, setProjectLabels] = useState<string[]>([]);
+    const localDeployments = useLocalDeployments(projectId, setDeployNotice);
+
+    const renderLocalDeploymentActions = (variant: Variant, deployment: DeploymentInfo) => {
+        const deploymentId = deployment.id;
+        if (!deploymentId || !localDeployments.targetId || deployment.target_id !== localDeployments.targetId ||
+            (deployment.status && deployment.status !== 'completed')) return null;
+
+        const session = localDeployments.getSession(variant.id, deploymentId);
+        const key = `${variant.id}::${deploymentId}::${deployment.package_dir || ''}`;
+        const busy = localDeployments.isBusy(variant.id, deploymentId);
+        const disabled = busy || deletingDeploymentKey === key || session?.status === 'stopping';
+
+        if (session?.status === 'starting' || session?.status === 'running' || session?.status === 'stopping') {
+            const { api_url: apiUrl, demo_url: demoUrl } = session;
+            return (
+                <div className="flex flex-wrap items-center gap-2">
+                    {demoUrl && session.status === 'running' ? (
+                        <Button size="sm" variant="primary" onClick={() => void localDeployments.openDemo(demoUrl)} disabled={disabled}>
+                            <ExternalLink size={14} className="mr-1" />
+                            Open Test Demo
+                        </Button>
+                    ) : (
+                        <span className="inline-flex items-center gap-1.5 text-xs text-secondary" role="status">
+                            <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+                            {session.status === 'stopping' ? 'Stopping…' : session.message}
+                        </span>
+                    )}
+                    {apiUrl && session.status === 'running' && (
+                        <a href={apiUrl} target="_blank" rel="noreferrer" className="text-xs text-accent-primary underline">
+                            Local API
+                        </a>
+                    )}
+                    <Button size="sm" variant="ghost" onClick={() => void localDeployments.stop(variant.id, deploymentId)} disabled={disabled}>
+                        Stop Local Deploy
+                    </Button>
+                </div>
+            );
+        }
+
+        return (
+            <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="primary" onClick={() => void localDeployments.start(variant.id, deploymentId)} disabled={disabled}>
+                    {busy ? <Loader2 size={14} className="mr-1 animate-spin" /> : <Play size={14} className="mr-1" />}
+                    {busy ? 'Starting…' : 'Run Locally'}
+                </Button>
+                {session?.status === 'failed' && (
+                    <span className="max-w-sm break-words text-xs text-error" role="status">{session.message}</span>
+                )}
+            </div>
+        );
+    };
 
     const fetchVariants = useCallback(async () => {
         if (!projectId) return;
@@ -1146,6 +1199,7 @@ export const ProjectModels = () => {
                                             </div>
                                         </div>
                                         <div className="flex flex-wrap gap-2">
+                                            {renderLocalDeploymentActions(variant, deployment)}
                                             <Button size="sm" variant="secondary" onClick={() => setDeployInspect({ variant, deployment })}>
                                                 Inspect
                                             </Button>
@@ -1630,6 +1684,7 @@ export const ProjectModels = () => {
                         </div>
 
                         <div className="mt-5 flex flex-wrap justify-end gap-2">
+                            {renderLocalDeploymentActions(deployInspect.variant, deployInspect.deployment)}
                             <Button
                                 variant="secondary"
                                 onClick={() => openReadmePreview(deployInspect.variant, deployInspect.deployment)}

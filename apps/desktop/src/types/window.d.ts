@@ -3,6 +3,7 @@ import type { CatalogProvider, CatalogRequest, CatalogResponse, CatalogTokenStat
 declare global {
     interface Window {
         ipcRenderer?: {
+            platform: string;
             /** Subscribes to window maximize/unmaximize; returns the unsubscribe function. */
             onMaximizeChanged: (callback: (isMaximized: boolean) => void) => () => void;
             openDirectory: () => Promise<string | null>;
@@ -14,6 +15,7 @@ declare global {
             requestDatasetCatalog: (request: CatalogRequest) => Promise<CatalogResponse>;
             openVideos: () => Promise<string[]>;
             openPath: (targetPath: string) => Promise<{ ok: boolean; message?: string }>;
+            openDeploymentDemo: (url: string) => Promise<void>;
             revealPath: (targetPath: string) => Promise<{ ok: boolean; message?: string }>;
             readTextFile: (targetPath: string) => Promise<{ ok: boolean; content?: string; message?: string }>;
             minimize: () => Promise<void>;

@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from engine.api import endpoints, websocket, runs, run_actions, projects, datasets, variants, inference, settings, model_catalog
 from engine.db import bootstrap_database
 from engine.services.heartbeat import start_heartbeat_service
+from engine.services.local_deployments import local_deployments
 from engine.orchestrator import orchestrator
 from engine.io import paths
 
@@ -89,6 +90,7 @@ async def lifespan(app: FastAPI):
     
     # Shutdown: Cancel tasks
     logger.info("VisionForge Engine Shutting Down...")
+    await local_deployments.shutdown()
     await orchestrator.stop()
     heartbeat_task.cancel()
     try:

@@ -1,14 +1,16 @@
 from datetime import datetime
+from ipaddress import ip_address
 from pathlib import Path
 import shutil
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from engine.io import paths, manifests
 from engine.orchestrator.core import orchestrator
 from engine.services.inference_history import inference_history_service
+from engine.services.local_deployments import LOCAL_TARGET, REQUIRED_SCRIPTS, local_deployments
 from engine.services.sqlite_cache_service import sqlite_cache_service
 
 router = APIRouter()
@@ -28,6 +30,35 @@ class DeployRequest(BaseModel):
     format: Optional[str] = None
     runtime: Optional[str] = "local"
     runtime_config: Optional[Dict[str, Any]] = None
+
+
+class LocalDeploymentRequest(BaseModel):
+    target_id: str
+
+
+def _read_deployments(target_dir: Path):
+    if not target_dir.is_dir():
+        return
+    for package_dir in target_dir.iterdir():
+        if not package_dir.is_dir():
+            continue
+        manifest_path = package_dir / "manifest.json"
+        if manifests.manifest_exists(manifest_path):
+            try:
+                deployment = manifests.load_manifest(manifest_path)
+            except Exception:
+                continue
+            yield package_dir, deployment
+
+
+async def _require_local_client(request: Request):
+    try:
+        local_client = request.client is not None and ip_address(request.client.host).is_loopback
+    except ValueError:
+        local_client = False
+    if not local_client or request.url.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise HTTPException(status_code=403, detail="Local deployments require an engine on this machine.")
+
 
 @router.get("/projects/{project_id}/variants")
 async def list_variants(project_id: str):
@@ -57,19 +88,7 @@ async def list_variants(project_id: str):
                     deploy_root = var_dir / "deploy"
                     if deploy_root.exists():
                         for target_dir in deploy_root.iterdir():
-                            if not target_dir.is_dir():
-                                continue
-                            for package_dir in target_dir.iterdir():
-                                if not package_dir.is_dir():
-                                    continue
-                                deployment_manifest = package_dir / "manifest.json"
-                                if not manifests.manifest_exists(deployment_manifest):
-                                    continue
-                                try:
-                                    deployment = manifests.load_manifest(deployment_manifest)
-                                    deployments.append(deployment)
-                                except Exception:
-                                    continue
+                            deployments.extend(deployment for _, deployment in _read_deployments(target_dir))
                     deployments.sort(key=lambda item: item.get("created_at", ""), reverse=True)
                     data["deployments"] = deployments
 
@@ -175,6 +194,45 @@ async def cancel_deployment(project_id: str, job_id: str):
     return result
 
 
+@router.get("/projects/{project_id}/local-deployments", dependencies=[Depends(_require_local_client)])
+async def list_local_deployments(project_id: str):
+    return {"target_id": LOCAL_TARGET, "sessions": local_deployments.list(project_id)}
+
+
+LOCAL_DEPLOYMENT_ROUTE = "/projects/{project_id}/variants/{variant_id}/deployments/{deployment_id}/local"
+
+
+@router.post(LOCAL_DEPLOYMENT_ROUTE, dependencies=[Depends(_require_local_client)])
+async def start_local_deployment(
+    project_id: str, variant_id: str, deployment_id: str, request: LocalDeploymentRequest,
+):
+    if request.target_id != LOCAL_TARGET:
+        raise HTTPException(status_code=409, detail="This deployment targets a different operating system.")
+
+    deploy_root = paths.get_variant_dir(project_id, variant_id) / "deploy"
+    target_dir = deploy_root / request.target_id
+    if target_dir.resolve() != target_dir or not target_dir.is_relative_to(paths.get_projects_root()):
+        raise HTTPException(status_code=400, detail="Invalid local deployment path.")
+    for package_dir, deployment in _read_deployments(target_dir):
+        if str(deployment.get("id") or "") != deployment_id:
+            continue
+        if deployment.get("target_id") != request.target_id or deployment.get("status", "completed") != "completed":
+            raise HTTPException(status_code=409, detail="This deployment is not ready to run.")
+        if package_dir.resolve() != package_dir or not all(
+            (package_dir / script).is_file() and (package_dir / script).resolve().parent == package_dir
+            for script in REQUIRED_SCRIPTS
+        ):
+            raise HTTPException(status_code=409, detail="The deployment package is missing its runtime scripts.")
+        return local_deployments.start((project_id, variant_id, deployment_id), package_dir)
+    raise HTTPException(status_code=404, detail="Deployment not found.")
+
+
+@router.delete(LOCAL_DEPLOYMENT_ROUTE, dependencies=[Depends(_require_local_client)])
+async def stop_local_deployment(project_id: str, variant_id: str, deployment_id: str):
+    await local_deployments.stop((project_id, variant_id, deployment_id))
+    return {"status": "stopped"}
+
+
 @router.delete("/projects/{project_id}/variants/{variant_id}/deployments/{deployment_id}")
 async def delete_deployment(project_id: str, variant_id: str, deployment_id: str):
     variant_dir = paths.get_variant_dir(project_id, variant_id)
@@ -189,18 +247,7 @@ async def delete_deployment(project_id: str, variant_id: str, deployment_id: str
     matched = None
 
     for target_dir in deploy_root.iterdir():
-        if not target_dir.is_dir():
-            continue
-        for package_dir in target_dir.iterdir():
-            if not package_dir.is_dir():
-                continue
-            manifest_path = package_dir / "manifest.json"
-            if not manifests.manifest_exists(manifest_path):
-                continue
-            try:
-                deployment = manifests.load_manifest(manifest_path)
-            except Exception:
-                continue
+        for package_dir, deployment in _read_deployments(target_dir):
             if str(deployment.get("id") or "") != deployment_id:
                 continue
             matched = {
@@ -217,6 +264,9 @@ async def delete_deployment(project_id: str, variant_id: str, deployment_id: str
 
     package_dir = matched["package_dir"]
     deployment = matched["deployment"]
+
+    if matched["target_dir"].name == LOCAL_TARGET:
+        await local_deployments.stop((project_id, variant_id, deployment_id))
 
     declared_package_dir = deployment.get("package_dir")
     if declared_package_dir:

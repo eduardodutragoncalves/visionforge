@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>VisionForge Deployment Demo</title>
+    <style>
+        :root {
+            color-scheme: light;
+            font-family: "Segoe UI", system-ui, sans-serif;
+            color: #15233b;
+            background: #f2f5fa;
+            --accent: #194bb9;
+            --muted: #52637c;
+            --border: #d5ddea;
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; }
+        main { width: min(100% - 32px, 1000px); margin: 0 auto; padding: 36px 0 56px; }
+        header { display: flex; align-items: center; gap: 14px; margin-bottom: 26px; }
+        header img { width: 44px; height: 44px; object-fit: contain; border-radius: 10px; background: white; }
+        h1, h2, p { margin: 0; }
+        h1 { font-size: clamp(1.35rem, 4vw, 1.85rem); line-height: 1.2; }
+        header a { display: inline-block; margin-top: 3px; font-size: .85rem; }
+        a { color: var(--accent); text-underline-offset: 3px; }
+        button { font: inherit; font-size: .9rem; font-weight: 650; cursor: pointer; }
+        button:disabled { opacity: .5; cursor: default; }
+        button:focus-visible, a:focus-visible { outline: 3px solid #6390ef; outline-offset: 3px; }
+        .panel { background: white; border: 1px solid var(--border); border-radius: 16px; }
+        .activity { position: sticky; top: 12px; z-index: 1; margin-bottom: 16px; padding: 17px 20px; border-color: #b5c7e8; box-shadow: 0 3px 12px #1227500d; }
+        .activity-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 16px; align-items: baseline; }
+        .activity h2 { font-size: 1.12rem; }
+        .activity .connection { color: var(--muted); font-size: .8rem; }
+        .activity-name { margin-top: 3px; font-size: .9rem; overflow-wrap: anywhere; }
+        .activity-name:empty { display: none; }
+        .activity-info { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 5px 14px; margin-top: 10px; color: var(--muted); font-size: .86rem; }
+        .activity-info strong { color: #15233b; }
+        .activity progress { height: 13px; margin-top: 8px; }
+        .activity[data-state="completed"] h2 { color: #1a6a49; }
+        .activity[data-state="failed"] h2 { color: #9f251f; }
+        .uploads { padding: clamp(14px, 3vw, 24px); }
+        .dropzone { border: 2px dashed #9eb8ec; background: #f8fbff; border-radius: 12px; padding: 30px 16px; text-align: center; }
+        .dropzone.dragging { border-color: var(--accent); background: #e7efff; }
+        .dropzone h2 { font-size: 1.18rem; }
+        .dropzone p { color: var(--muted); margin: 7px 0 18px; font-size: .9rem; }
+        .button { border: 1px solid transparent; border-radius: 9px; padding: 9px 14px; }
+        .primary { background: var(--accent); color: white; }
+        .primary:hover:enabled { background: #153b8f; }
+        .secondary { background: white; border-color: #b5c7e8; color: var(--accent); }
+        .secondary:hover { background: #eff5ff; }
+        .toolbar { display: flex; gap: 12px; justify-content: space-between; align-items: center; margin-top: 17px; }
+        .summary { color: var(--muted); font-size: .9rem; }
+        .feedback { margin-top: 12px; color: #9f251f; font-size: .9rem; }
+        #queue { margin-top: 18px; display: grid; gap: 11px; }
+        .file { padding: 15px 17px; scroll-margin-top: 180px; }
+        [data-monitor] .file:not([data-state="completed"]) { display: none; }
+        .file-heading { display: flex; gap: 12px; justify-content: space-between; align-items: flex-start; }
+        .file-name { font-size: .98rem; font-weight: 680; overflow-wrap: anywhere; }
+        .file-meta { color: var(--muted); margin-top: 3px; font-size: .8rem; }
+        .remove { background: none; border: 0; padding: 2px 0 2px 8px; color: var(--accent); }
+        .file-status { display: flex; justify-content: space-between; gap: 8px; margin: 11px 0 5px; font-size: .86rem; }
+        .phase { font-weight: 650; }
+        .details { color: var(--muted); text-align: right; overflow-wrap: anywhere; }
+        .file[data-state="failed"] .phase, .file[data-state="failed"] .details { color: #9f251f; }
+        .file[data-state="completed"] .phase { color: #1a6a49; }
+        progress { display: block; width: 100%; height: 10px; accent-color: var(--accent); }
+        progress[value] { appearance: none; border: 0; border-radius: 999px; background: #e4ebf6; overflow: hidden; }
+        progress[value]::-webkit-progress-bar { background: #e4ebf6; }
+        progress[value]::-webkit-progress-value { background: var(--accent); }
+        progress[value]::-moz-progress-bar { background: var(--accent); }
+        progress[hidden], [hidden] { display: none; }
+        .result { margin-top: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+        .result img, .result video { display: block; max-width: 100%; max-height: 480px; border-radius: 8px; background: #111b2b; }
+        .result a { font-weight: 650; font-size: .88rem; }
+        @media (max-width: 480px) {
+            main { padding-top: 22px; }
+            .activity { position: static; }
+            .toolbar { align-items: stretch; flex-direction: column; }
+            .file-status { align-items: flex-start; flex-direction: column; }
+            .details { text-align: left; }
+        }
+    </style>
+</head>
+<body{% if monitor_only %} data-monitor{% endif %}>
+<main>
+    <header>
+        {% if logo %}<img src="{{ url_for('asset_file', filename=logo) }}" alt="">{% endif %}
+        <div>
+            <h1>VisionForge Deployment Demo</h1>
+            {% if api_url %}<a href="{{ api_url }}/health" target="_blank" rel="noopener">Local inference API</a>{% endif %}
+        </div>
+    </header>
+
+    <section class="panel activity" id="activity" aria-labelledby="activity-title" hidden>
+        <div class="activity-heading">
+            <h2 id="activity-title" aria-live="polite" aria-atomic="true"></h2>
+            <span class="connection" id="activity-connection"></span>
+        </div>
+        <p class="activity-name" id="activity-name"></p>
+        <div class="activity-info">
+            <strong id="activity-detail"></strong>
+            <span id="activity-time"></span>
+            {% if not monitor_only %}<a id="activity-link" target="_blank" rel="noopener" hidden>Open progress view</a>{% endif %}
+            <a id="activity-result" hidden>View result</a>
+        </div>
+        <progress max="100" aria-label="Current inference progress" id="activity-progress" hidden></progress>
+    </section>
+
+    <section class="panel uploads" aria-labelledby="upload-heading" {% if monitor_only %}hidden{% endif %}>
+        <div class="dropzone" id="dropzone">
+            <h2 id="upload-heading">Drop images and videos here</h2>
+            <p>Add one or more files. You can mix images and videos.</p>
+            <button type="button" class="button secondary" id="choose">Choose files</button>
+            <input type="file" id="files" accept="{{ (image_extensions + video_extensions) | join(',') }}" multiple hidden>
+        </div>
+        <div class="toolbar">
+            <p class="summary" id="summary" role="status">No files selected</p>
+            <button type="button" class="button primary" id="run" disabled>Run inference</button>
+        </div>
+        <p class="feedback" id="feedback" role="alert" hidden></p>
+    </section>
+
+    <section id="queue" aria-label="Inference queue"></section>
+</main>
+
+<template id="file-template">
+    <article class="panel file">
+        <div class="file-heading">
+            <div>
+                <p class="file-name"></p>
+                <p class="file-meta"></p>
+            </div>
+            <button type="button" class="remove">Remove</button>
+        </div>
+        <div class="file-status">
+            <span class="phase"></span>
+            <span class="details"></span>
+        </div>
+        <progress max="100" aria-label="File progress" hidden></progress>
+        <div class="result" hidden></div>
+    </article>
+</template>
+
+<script>
+    const images = new Set({{ image_extensions | tojson }});
+    const videos = new Set({{ video_extensions | tojson }});
+    const entries = new Set();
+    const input = document.querySelector('#files');
+    const dropzone = document.querySelector('#dropzone');
+    const runButton = document.querySelector('#run');
+    const queue = document.querySelector('#queue');
+    const summary = document.querySelector('#summary');
+    const feedback = document.querySelector('#feedback');
+    const template = document.querySelector('#file-template');
+    const activity = document.querySelector('#activity');
+    const activityTitle = document.querySelector('#activity-title');
+    const activityName = document.querySelector('#activity-name');
+    const activityDetail = document.querySelector('#activity-detail');
+    const activityTime = document.querySelector('#activity-time');
+    const activityConnection = document.querySelector('#activity-connection');
+    const activityProgress = document.querySelector('#activity-progress');
+    const activityLink = document.querySelector('#activity-link');
+    const activityResult = document.querySelector('#activity-result');
+    const statusesToPoll = ['restoring', 'queued', 'processing'];
+    const storageKey = 'visionforge-demo-jobs';
+    let uploading = false;
+    let polling = false;
+    let lastUpdate;
+    let connectionLost = false;
+    let activityRefresh;
+
+    function formatSize(bytes) {
+        if (bytes < 1024) return `${bytes} B`;
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+        return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    function formatElapsed(seconds) {
+        const mins = Math.floor(seconds / 60);
+        const secs = seconds % 60;
+        return mins ? `${mins}m ${secs}s` : `${secs}s`;
+    }
+
+    function refreshActivity() {
+        cancelAnimationFrame(activityRefresh);
+        activityRefresh = requestAnimationFrame(() => {
+            const order = ['processing', 'uploading', 'saving', 'queued', 'restoring'];
+            const all = Array.from(entries).reverse();
+            const current = order.map(status => all.find(item => item.status === status)).find(Boolean)
+                || all.find(item => ['completed', 'failed'].includes(item.status));
+            activity.hidden = !current;
+            if (!current) return;
+            const { status, kind, name, percent, job } = current;
+            const title = status === 'processing'
+                ? (job?.frames === job?.total_frames && job?.frames > 0 ? 'Finalizing video' : `Processing ${kind}`)
+                : current.phase.textContent;
+            if (activityTitle.textContent !== title) activityTitle.textContent = title;
+            activity.dataset.state = status;
+            activityName.textContent = job && !job.filename && !current.file ? (current.size ? formatSize(current.size) : '') : name;
+            activityDetail.textContent = current.detail.textContent;
+            activityTime.textContent = job?.started_at
+                ? formatElapsed(Math.max(0, Math.floor((job.finished_at || Date.now() / 1000) - job.started_at))) + ' elapsed'
+                : '';
+            activityConnection.textContent = connectionLost ? 'Reconnecting to the demo…'
+                : lastUpdate && statusesToPoll.includes(status) ? `Updated ${lastUpdate.toLocaleTimeString()}` : '';
+            activityProgress.hidden = !['uploading', 'saving', 'processing'].includes(status);
+            if (percent === undefined) activityProgress.removeAttribute('value');
+            else activityProgress.value = percent;
+            if (activityLink) {
+                activityLink.hidden = !current.jobId || !statusesToPoll.includes(status);
+                if (!activityLink.hidden) activityLink.href = `?job=${current.jobId}`;
+            }
+            activityResult.hidden = status !== 'completed';
+            if (!activityResult.hidden) activityResult.href = `#job-${current.jobId}`;
+        });
+    }
+
+    function refreshSummary() {
+        const all = Array.from(entries);
+        const ready = all.filter(item => item.status === 'ready').length;
+        const completed = all.filter(item => item.status === 'completed').length;
+        const failed = all.filter(item => item.status === 'failed').length;
+        const queued = all.filter(item => item.status === 'queued').length;
+        const processing = all.filter(item => item.status === 'processing').length;
+        const detail = [`${completed + failed} of ${all.length} processed`];
+        if (uploading) detail.push('Uploading');
+        if (processing) detail.push(`${processing} processing`);
+        if (queued) detail.push(`${queued} queued`);
+        if (ready) detail.push(`${ready} ready`);
+        if (failed) detail.push(`${failed} failed`);
+        const text = all.length ? detail.join(' · ') : 'No files selected';
+        if (summary.textContent !== text) summary.textContent = text;
+        runButton.disabled = !ready || uploading;
+    }
+
+    function display(item, status, phase, detail = '', percent) {
+        const statusChanged = item.status !== status;
+        item.status = status;
+        item.percent = percent;
+        item.row.dataset.state = status;
+        item.phase.textContent = phase;
+        item.detail.textContent = detail;
+        item.remove.hidden = status !== 'ready';
+        item.progress.hidden = !['uploading', 'saving', 'processing'].includes(status);
+        if (percent === undefined) item.progress.removeAttribute('value');
+        else item.progress.value = percent;
+        if (statusChanged) refreshSummary();
+        refreshActivity();
+    }
+
+    function updateFileDetails(item, name, size, kind) {
+        Object.assign(item, { name, size, kind });
+        item.row.querySelector('.file-name').textContent = name;
+        const type = kind === 'video' ? 'Video' : kind === 'image' ? 'Image' : '';
+        item.row.querySelector('.file-meta').textContent = size ? `${type} · ${formatSize(size)}` : type;
+        item.progress.setAttribute('aria-label', `Progress for ${name}`);
+        item.remove.setAttribute('aria-label', `Remove ${name}`);
+    }
+
+    function createEntry({ file, name, size, kind, jobId }) {
+        const row = template.content.firstElementChild.cloneNode(true);
+        const item = {
+            row, file, jobId, phase: row.querySelector('.phase'), detail: row.querySelector('.details'),
+            progress: row.querySelector('progress'), remove: row.querySelector('.remove'),
+        };
+        if (jobId) row.id = `job-${jobId}`;
+        updateFileDetails(item, name, size, kind);
+        item.remove.addEventListener('click', () => {
+            entries.delete(item);
+            row.remove();
+            refreshSummary();
+            refreshActivity();
+        });
+        entries.add(item);
+        queue.append(row);
+        return item;
+    }
+
+    function addFiles(files) {
+        const rejected = [];
+        for (const file of files) {
+            const suffix = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
+            const kind = videos.has(suffix) ? 'video' : images.has(suffix) ? 'image' : null;
+            if (!kind || !file.size) {
+                rejected.push(file.name);
+                continue;
+            }
+
+            const item = createEntry({ file, name: file.name, size: file.size, kind });
+            display(item, 'ready', 'Ready to upload');
+        }
+        feedback.hidden = !rejected.length;
+        feedback.textContent = rejected.length ? `Unsupported or empty files: ${rejected.join(', ')}` : '';
+    }
+
+    function showResult(item, url) {
+        const result = item.row.querySelector('.result');
+        const suffix = url.slice(url.lastIndexOf('.'));
+        const download = document.createElement('a');
+        download.href = url;
+        download.download = item.name.replace(/\.[^.]+$/, '') + '-annotated' + suffix;
+        download.textContent = 'Download annotated ' + item.kind;
+        result.append(download);
+
+        if (item.kind === 'image' || suffix !== '.avi') {
+            const preview = document.createElement(item.kind === 'image' ? 'img' : 'video');
+            preview.src = url;
+            if (item.kind === 'image') {
+                preview.alt = `Annotated result for ${item.name}`;
+                preview.loading = 'lazy';
+            } else {
+                preview.controls = true;
+                preview.preload = 'metadata';
+                preview.addEventListener('error', () => {
+                    item.detail.textContent = 'Preview unavailable. The annotated file is ready to download.';
+                });
+            }
+            result.append(preview);
+        }
+        result.hidden = false;
+    }
+
+    function applyJob(item, job) {
+        item.job = job;
+        if (!item.kind) updateFileDetails(item, job.filename || (job.kind === 'video' ? 'Video inference' : 'Image inference'), job.size, job.kind);
+        if (job.status === 'completed') {
+            const frames = job.frames ? `${job.frames.toLocaleString()} frames processed` : '';
+            display(item, 'completed', 'Completed', frames);
+            showResult(item, job.output_url);
+        } else if (job.status === 'failed') {
+            display(item, 'failed', 'Inference failed', job.message);
+        } else if (job.status === 'processing') {
+            const count = job.frames.toLocaleString();
+            const knownTotal = job.total_frames && job.total_frames >= job.frames;
+            const percent = knownTotal ? Math.floor(job.frames / job.total_frames * 100) : undefined;
+            const detail = knownTotal ? `${count} / ${job.total_frames.toLocaleString()} frames · ${percent}%`
+                : job.frames ? `${count} frames processed` : job.message;
+            display(item, 'processing', 'Processing', detail, percent);
+        } else {
+            display(item, 'queued', 'Queued', 'Upload complete. Waiting for inference.');
+        }
+    }
+
+    function savedJobIds() {
+        try {
+            const ids = JSON.parse(localStorage.getItem(storageKey));
+            return Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id)) : [];
+        } catch {
+            return [];
+        }
+    }
+
+    function saveJobIds(ids) {
+        try {
+            localStorage.setItem(storageKey, JSON.stringify(ids));
+        } catch {
+            // The demo can still show live status when browser storage is unavailable.
+        }
+    }
+
+    function startPolling() {
+        if (!polling) {
+            polling = true;
+            void poll();
+        }
+    }
+
+    async function poll() {
+        const active = Array.from(entries).filter(item => item.jobId && statusesToPoll.includes(item.status));
+        if (!active.length) {
+            polling = false;
+            return;
+        }
+        try {
+            const response = await fetch('/api/jobs/status', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(active.map(item => item.jobId)),
+            });
+            if (!response.ok) throw new Error('Could not get job status.');
+            const jobs = await response.json();
+            lastUpdate = new Date();
+            connectionLost = false;
+            for (const item of active) {
+                if (jobs[item.jobId]) applyJob(item, jobs[item.jobId]);
+                else {
+                    saveJobIds(savedJobIds().filter(id => id !== item.jobId));
+                    display(item, 'failed', 'Job unavailable', 'This demo session ended. Add the file again to restart inference.');
+                }
+            }
+        } catch {
+            connectionLost = true;
+            refreshActivity();
+        }
+        window.setTimeout(poll, 750);
+    }
+
+    function upload(item) {
+        return new Promise(resolve => {
+            const request = new XMLHttpRequest();
+            display(item, 'uploading', 'Uploading', `0 B / ${formatSize(item.size)} · 0%`, 0);
+            request.upload.addEventListener('progress', event => {
+                if (!event.lengthComputable) return;
+                const percent = Math.min(100, Math.floor(event.loaded / event.total * 100));
+                display(item, 'uploading', 'Uploading', `${formatSize(event.loaded)} / ${formatSize(event.total)} · ${percent}%`, percent);
+            });
+            request.upload.addEventListener('load', () => display(item, 'saving', 'Upload sent', 'Saving file…'));
+            request.addEventListener('load', () => {
+                const job = request.response;
+                if (request.status === 202 && job?.id) {
+                    item.jobId = job.id;
+                    item.row.id = `job-${job.id}`;
+                    saveJobIds([...new Set([...savedJobIds(), job.id])]);
+                    applyJob(item, job);
+                    if (statusesToPoll.includes(item.status)) startPolling();
+                } else {
+                    display(item, 'failed', 'Upload failed', job?.error || `The demo returned HTTP ${request.status}.`);
+                }
+                resolve();
+            });
+            request.addEventListener('error', () => {
+                display(item, 'failed', 'Upload failed', 'Could not connect to the deployment demo.');
+                resolve();
+            });
+            request.open('POST', '/api/jobs?filename=' + encodeURIComponent(item.file.name));
+            request.setRequestHeader('Content-Type', 'application/octet-stream');
+            request.responseType = 'json';
+            request.send(item.file);
+        });
+    }
+
+    document.querySelector('#choose').addEventListener('click', () => input.click());
+    input.addEventListener('change', () => {
+        addFiles(input.files);
+        input.value = '';
+    });
+    dropzone.addEventListener('dragover', event => {
+        if (!event.dataTransfer.types.includes('Files')) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'copy';
+        dropzone.classList.add('dragging');
+    });
+    dropzone.addEventListener('dragleave', event => {
+        if (!dropzone.contains(event.relatedTarget)) dropzone.classList.remove('dragging');
+    });
+    dropzone.addEventListener('drop', event => {
+        event.preventDefault();
+        dropzone.classList.remove('dragging');
+        addFiles(event.dataTransfer.files);
+    });
+    runButton.addEventListener('click', async () => {
+        const batch = Array.from(entries).filter(item => item.status === 'ready');
+        uploading = true;
+        batch.forEach(item => display(item, 'pending', 'Waiting to upload'));
+        for (const item of batch) await upload(item);
+        uploading = false;
+        refreshSummary();
+    });
+
+    const linkedJob = new URLSearchParams(window.location.search).get('job');
+    const restoredJobs = new Set(linkedJob && /^[a-f0-9]{32}$/.test(linkedJob) ? [linkedJob] : savedJobIds());
+    for (const jobId of restoredJobs) {
+        const item = createEntry({ jobId, name: 'Inference job' });
+        display(item, 'restoring', 'Checking inference status');
+    }
+    if (restoredJobs.size) startPolling();
+</script>
+</body>
+</html>

@@ -11,6 +11,7 @@ from engine.io import paths, manifests
 from engine.core.events import manager
 from engine.core.tasks import spawn
 from engine.orchestrator.core import orchestrator
+from engine.services.local_deployments import local_deployments
 from engine.services.sqlite_cache_service import sqlite_cache_service
 
 logger = logging.getLogger("VisionForge.Projects")
@@ -215,6 +216,7 @@ async def delete_project(project_id: str):
         raise HTTPException(status_code=403, detail="Invalid project path")
 
     async def _delete_with_progress():
+        await local_deployments.stop_project(project_id)
         paths_list = sorted(project_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True)
         total = len(paths_list) + 1
         deleted = 0

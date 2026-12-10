@@ -353,11 +353,11 @@ function createWindow() {
     }
 }
 
-function assertCatalogSender(event: IpcMainInvokeEvent) {
+function assertDesktopSender(event: IpcMainInvokeEvent) {
     const frame = event.senderFrame
     const page = isDev ? DEFAULT_DEV_SERVER_URL : pathToFileURL(path.join(DIST, 'index.html')).href
     if (event.sender !== win?.webContents || !frame || frame.parent || frame.url.split('#')[0] !== page) {
-        throw new Error('This window cannot access dataset catalog settings.')
+        throw new Error('This action is only available in the VisionForge window.')
     }
 }
 
@@ -369,18 +369,27 @@ app.whenReady().then(() => {
     ipcMain.handle('dialog:openModelWeights', handleOpenModelWeights)
     ipcMain.handle('dialog:openVideos', handleOpenVideos)
     ipcMain.handle('dataset-catalog:status', (event) => {
-        assertCatalogSender(event)
+        assertDesktopSender(event)
         return catalogTokenStatus()
     })
     ipcMain.handle('dataset-catalog:save-token', (event, provider, token) => {
-        assertCatalogSender(event)
+        assertDesktopSender(event)
         return saveCatalogToken(ENGINE_PORT, provider, token)
     })
     ipcMain.handle('dataset-catalog:request', (event, request) => {
-        assertCatalogSender(event)
+        assertDesktopSender(event)
         return requestDatasetCatalog(ENGINE_PORT, request)
     })
     ipcMain.handle('shell:openPath', (_event, targetPath: string) => handleOpenPath(targetPath))
+    ipcMain.handle('deployment:open-demo', async (event, value: string) => {
+        assertDesktopSender(event)
+        const url = new URL(value)
+        if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port ||
+            url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+            throw new Error('Invalid local deployment URL.')
+        }
+        await shell.openExternal(url.href)
+    })
     ipcMain.handle('shell:revealPath', (_event, targetPath: string) => handleRevealPath(targetPath))
     ipcMain.handle('fs:readTextFile', (_event, targetPath: string) => handleReadTextFile(targetPath))
     ipcMain.handle('window:minimize', () => win?.minimize())

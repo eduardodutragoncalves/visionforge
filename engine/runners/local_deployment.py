@@ -1,0 +1,40 @@
+"""Serve the generated inference API and demo for one deployment package."""
+
+import os
+import sys
+from pathlib import Path
+from threading import Thread
+
+
+def exit_when_engine_closes():
+    # The engine owns the other end of stdin, even if it is killed or reloaded.
+    sys.stdin.buffer.read(1)
+    os._exit(0)
+
+
+def main():
+    Thread(target=exit_when_engine_closes, daemon=True).start()
+    package_dir, dependency_dir = sys.argv[1:]
+    if dependency_dir:
+        sys.path.insert(0, dependency_dir)
+
+    from werkzeug.serving import make_server
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from deployment_demo import create_demo_app
+
+    sys.path.insert(0, package_dir)
+    import inference_server
+
+    inference_server.get_runtime()
+    api = make_server("127.0.0.1", 0, inference_server.APP, threaded=True)
+    api_url = f"http://127.0.0.1:{api.server_port}"
+    demo_app = create_demo_app(Path(package_dir), inference_server.get_runtime, api_url=api_url)
+    demo = make_server("127.0.0.1", 0, demo_app, threaded=True)
+    Thread(target=api.serve_forever, daemon=True).start()
+    print(f"VF_LOCAL_READY {api.server_port} {demo.server_port}", flush=True)
+    demo.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -6,6 +6,7 @@ import type { CatalogProvider, CatalogRequest } from '../src/types/datasetCatalo
 // on/off/send/invoke let the renderer reach any IPC channel, and `off` could never
 // remove a listener because `on` registered a wrapper instead of the original.
 contextBridge.exposeInMainWorld('ipcRenderer', {
+    platform: process.platform,
     onMaximizeChanged: (callback: (isMaximized: boolean) => void) => {
         const handler = (_event: Electron.IpcRendererEvent, value: boolean) => callback(Boolean(value))
         ipcRenderer.on('window:maximize-changed', handler)
@@ -22,6 +23,7 @@ contextBridge.exposeInMainWorld('ipcRenderer', {
     requestDatasetCatalog: (request: CatalogRequest) => ipcRenderer.invoke('dataset-catalog:request', request),
     openVideos: () => ipcRenderer.invoke('dialog:openVideos'),
     openPath: (targetPath: string) => ipcRenderer.invoke('shell:openPath', targetPath),
+    openDeploymentDemo: (url: string) => ipcRenderer.invoke('deployment:open-demo', url),
     revealPath: (targetPath: string) => ipcRenderer.invoke('shell:revealPath', targetPath),
     readTextFile: (targetPath: string) => ipcRenderer.invoke('fs:readTextFile', targetPath),
     minimize: () => ipcRenderer.invoke('window:minimize'),

@@ -390,11 +390,11 @@ function createWindow() {
     });
   }
 }
-function assertCatalogSender(event) {
+function assertDesktopSender(event) {
   const frame = event.senderFrame;
   const page = isDev ? DEFAULT_DEV_SERVER_URL : node_url.pathToFileURL(path.join(DIST, "index.html")).href;
   if (event.sender !== win?.webContents || !frame || frame.parent || frame.url.split("#")[0] !== page) {
-    throw new Error("This window cannot access dataset catalog settings.");
+    throw new Error("This action is only available in the VisionForge window.");
   }
 }
 electron.app.whenReady().then(() => {
@@ -405,18 +405,26 @@ electron.app.whenReady().then(() => {
   electron.ipcMain.handle("dialog:openModelWeights", handleOpenModelWeights);
   electron.ipcMain.handle("dialog:openVideos", handleOpenVideos);
   electron.ipcMain.handle("dataset-catalog:status", (event) => {
-    assertCatalogSender(event);
+    assertDesktopSender(event);
     return catalogTokenStatus();
   });
   electron.ipcMain.handle("dataset-catalog:save-token", (event, provider, token) => {
-    assertCatalogSender(event);
+    assertDesktopSender(event);
     return saveCatalogToken(ENGINE_PORT, provider, token);
   });
   electron.ipcMain.handle("dataset-catalog:request", (event, request) => {
-    assertCatalogSender(event);
+    assertDesktopSender(event);
     return requestDatasetCatalog(ENGINE_PORT, request);
   });
   electron.ipcMain.handle("shell:openPath", (_event, targetPath) => handleOpenPath(targetPath));
+  electron.ipcMain.handle("deployment:open-demo", async (event, value) => {
+    assertDesktopSender(event);
+    const url = new URL(value);
+    if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.port || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+      throw new Error("Invalid local deployment URL.");
+    }
+    await electron.shell.openExternal(url.href);
+  });
   electron.ipcMain.handle("shell:revealPath", (_event, targetPath) => handleRevealPath(targetPath));
   electron.ipcMain.handle("fs:readTextFile", (_event, targetPath) => handleReadTextFile(targetPath));
   electron.ipcMain.handle("window:minimize", () => win?.minimize());

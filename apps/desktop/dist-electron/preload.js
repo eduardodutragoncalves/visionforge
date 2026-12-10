@@ -1,6 +1,7 @@
 "use strict";
 const electron = require("electron");
 electron.contextBridge.exposeInMainWorld("ipcRenderer", {
+  platform: process.platform,
   onMaximizeChanged: (callback) => {
     const handler = (_event, value) => callback(Boolean(value));
     electron.ipcRenderer.on("window:maximize-changed", handler);
@@ -17,6 +18,7 @@ electron.contextBridge.exposeInMainWorld("ipcRenderer", {
   requestDatasetCatalog: (request) => electron.ipcRenderer.invoke("dataset-catalog:request", request),
   openVideos: () => electron.ipcRenderer.invoke("dialog:openVideos"),
   openPath: (targetPath) => electron.ipcRenderer.invoke("shell:openPath", targetPath),
+  openDeploymentDemo: (url) => electron.ipcRenderer.invoke("deployment:open-demo", url),
   revealPath: (targetPath) => electron.ipcRenderer.invoke("shell:revealPath", targetPath),
   readTextFile: (targetPath) => electron.ipcRenderer.invoke("fs:readTextFile", targetPath),
   minimize: () => electron.ipcRenderer.invoke("window:minimize"),

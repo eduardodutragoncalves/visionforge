@@ -11,3 +11,4 @@ opencv-python>=4.9.0
 # Needed only by the football-detector .onnx alternative
 # (engine "football-onnx"); the default football .pt uses Ultralytics.
 onnxruntime>=1.17.0
+flask>=3.0,<4
