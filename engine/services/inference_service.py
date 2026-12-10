@@ -199,6 +199,7 @@ class InferenceService:
             return {
                 "task": task,
                 "predictions": predictions,
+                "image_size": image.size,
                 "latency_ms": latency_ms,
                 "fps_est": 1000 / latency_ms if latency_ms > 0 else 0,
                 "model_path": str(variant_path)

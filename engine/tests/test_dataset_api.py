@@ -53,6 +53,73 @@ def test_update_dataset_config_changes_task(client, project):
     assert updated["task"] == "detection"
 
 
+def test_trained_detection_model_can_preannotate_its_project(client, sample_images, monkeypatch):
+    from engine.io import manifests, paths
+    from engine.services.inference_service import inference_service
+
+    project_id = client.post("/projects", json={"name": "Pitch", "analysis_type": "detection"}).json()["id"]
+    other_id = client.post("/projects", json={"name": "Other", "analysis_type": "detection"}).json()["id"]
+    dataset = f"/projects/{project_id}/dataset"
+    assert client.post(f"{dataset}/ingest/files", json={"paths": sample_images[:1]}).status_code == 200
+    assert client.put(f"{dataset}/classes", json={"classes": [{"id": 42, "name": "goalkeeper"}]}).status_code == 200
+    image_id = _images(client, project_id)[0]["id"]
+
+    def save_variant(owner, variant_id, task):
+        variant = paths.get_variant_dir(owner, variant_id)
+        variant.mkdir(parents=True)
+        (variant / "model.pt").touch()
+        manifests.save_manifest(variant / "variant.json", {
+            "id": variant_id, "project_id": owner, "name": variant_id,
+            "run_id": f"run_{variant_id}", "hyperparameters": {"task": task},
+        })
+        run = paths.get_run_dir(owner, f"run_{variant_id}")
+        run.mkdir(parents=True)
+        (run / "data.yaml").write_text("names: [goalkeeper, ball]\n", encoding="utf-8")
+        return variant
+
+    selected_variant = save_variant(project_id, "trained", "detection")
+    save_variant(project_id, "classifier", "classification")
+    save_variant(other_id, "foreign", "detection")
+
+    api = f"{dataset}/autolabel/detection"
+    response = client.get(f"{api}/models")
+    assert response.status_code == 200, response.text
+    assert {model["engine"] for model in response.json()["models"]} == {"project", "yolo", "football"}
+    [model] = [model for model in response.json()["models"] if model["engine"] == "project"]
+    assert model["id"] == "trained"
+    assert model["classes"] == ["goalkeeper", "ball"]
+    assert model["downloaded"]
+
+    def run_inference(variant, image_bytes, **thresholds):
+        assert variant == selected_variant
+        assert image_bytes
+        assert thresholds["conf_threshold"] == 0.7
+        return {"task": "detect", "image_size": (100, 200), "predictions": [
+            {"class_id": 0, "class_name": "goalkeeper", "confidence": .9, "box": [10, 20, 50, 100]},
+            {"class_id": 1, "class_name": "ball", "confidence": .9, "box": [55, 100, 65, 150]},
+        ]}
+
+    monkeypatch.setattr(inference_service, "run_inference", run_inference)
+    request = {"engine": "project", "model_size": "trained", "image_ids": [image_id], "class_names": ["goalkeeper"]}
+    assert client.post(f"{api}/run", json={**request, "model_size": "foreign"}).status_code == 400
+    response = client.post(f"{api}/run", json=request)
+    assert response.status_code == 200, response.text
+    assert response.json()["model_size"] == "trained"
+    assert response.json()["boxes"] == 1
+    response = client.get(f"{api}/suggestions", params={"engine": "project", "model_size": "trained"})
+    [suggestion] = response.json()["suggestions"][image_id]["boxes"]
+    assert suggestion["dataset_class_id"] == 42
+    assert not _images(client, project_id)[0]["boxes"]
+    assert client.get(f"{api}/suggestions").json()["count"] == 0
+    assert client.post(f"{api}/apply", json=request).status_code == 200
+    assert _images(client, project_id)[0]["boxes"] == [{"class_id": 42, "x": .1, "y": .1, "w": .4, "h": .4}]
+    response = client.post(f"{dataset}/classes/use-model", json={
+        "engine": "project", "model_size": "trained", "expected_classes": [{"id": 42, "name": "goalkeeper"}],
+    })
+    assert response.status_code == 200, response.text
+    assert [entry["name"] for entry in response.json()["classes"]] == ["goalkeeper", "ball"]
+
+
 # --- ingestion --------------------------------------------------------------
 
 def test_ingest_files_copies_images_into_workspace(client, project, sample_images, isolated_workspace):

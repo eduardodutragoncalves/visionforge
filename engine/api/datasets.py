@@ -75,7 +75,7 @@ class RenameDatasetClassRequest(BaseModel):
     expected_classes: list[ExistingClassReference]
 
 class ReplaceWithModelClassesRequest(BaseModel):
-    engine: Literal["yolo", "football"]
+    engine: Literal["yolo", "football", "project"]
     model_size: str
     expected_classes: List[ExistingClassReference]
     class_names: Optional[List[str]] = None
@@ -332,7 +332,7 @@ async def get_dataset_training_compatibility(project_id: str):
 async def use_detection_model_classes(project_id: str, request: ReplaceWithModelClassesRequest):
     try:
         model = next((
-            entry for entry in dataset_autolabel_detection_service.list_models()
+            entry for entry in dataset_autolabel_detection_service.list_models(project_id)
             if entry["engine"] == request.engine and entry["id"] == request.model_size
         ), None)
         if not model or not model.get("classes"):
@@ -567,7 +567,7 @@ async def apply_autolabel_classification(project_id: str, request: AutoLabelAppl
 @router.get("/projects/{project_id}/dataset/autolabel/detection/models")
 async def list_autolabel_detection_models(project_id: str):
     try:
-        models = dataset_autolabel_detection_service.list_models()
+        models = await asyncio.to_thread(dataset_autolabel_detection_service.list_models, project_id)
         device = dataset_autolabel_detection_service.get_device_info()
         return {"models": models, "device": device}
     except Exception as e:

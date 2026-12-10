@@ -126,15 +126,18 @@ interface AutoLabelSuggestion {
     updated_at?: string;
 }
 
+type DetectionEngine = 'yolo' | 'football' | 'project';
+
 interface DetectionAutoLabelModelOption {
     id: string;
-    engine?: string;
+    engine?: DetectionEngine;
+    project_id?: string;
     label: string;
     file: string;
-    download_size_mb: number;
+    download_size_mb?: number;
     description?: string;
     downloaded: boolean;
-    loaded: boolean;
+    loaded?: boolean;
     classes?: string[];
     source?: string;
     license?: string;
@@ -261,6 +264,19 @@ const isEditableTarget = (target: EventTarget | null) => {
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' ||
         target.isContentEditable || Boolean(target.closest('dialog[open]'));
 };
+
+const isLabeledDetectionImage = (image: DatasetImage) => Boolean(image.detection_done && image.boxes.length > 0);
+
+const detectionReviewStatus = (image: DatasetImage) => {
+    if (isLabeledDetectionImage(image)) return 'Done';
+    return image.detection_done ? 'Reviewed · no boxes' : 'Pending';
+};
+
+const withDetectionBoxes = (image: DatasetImage, boxes: BoundingBox[]): DatasetImage => ({
+    ...image,
+    boxes,
+    detection_done: Boolean(image.detection_done) && (image.boxes.length > 0) === (boxes.length > 0)
+});
 
 const getShortcutDigit = (event: KeyboardEvent): number | null => {
     const code = String(event.code || '');
@@ -467,7 +483,8 @@ export const ProjectDataset = () => {
     });
     const [detectionModels, setDetectionModels] = useState<DetectionAutoLabelModelOption[]>([]);
     const [detectionModelSize, setDetectionModelSize] = useState('nano');
-    const [detectionEngine, setDetectionEngine] = useState<'yolo' | 'football'>('yolo');
+    const [projectDetectionModelId, setProjectDetectionModelId] = useState('');
+    const [detectionEngine, setDetectionEngine] = useState<DetectionEngine>('yolo');
     const [footballModel, setFootballModel] = useState<DetectionAutoLabelModelOption | null>(null);
     const [detectionReplacingClasses, setDetectionReplacingClasses] = useState(false);
     const [detectionAddingClasses, setDetectionAddingClasses] = useState(false);
@@ -756,21 +773,23 @@ export const ProjectDataset = () => {
         () => autoLabelModels.map((model) => ({ value: model.id, label: model.name || model.id })),
         [autoLabelModels]
     );
-    const detectionModelOptions = useMemo(
-        () => detectionModels.map((model) => ({
+    const projectDetectionModels = detectionModels.filter((model) => model.engine === 'project' && model.project_id === projectId);
+    const projectDetectionModel = projectDetectionModels.find((model) => model.id === projectDetectionModelId)
+        ?? projectDetectionModels[0];
+    const detectionModelOptions = detectionEngine === 'project'
+        ? projectDetectionModels.map((model) => ({ value: model.id, label: model.label }))
+        : detectionModels.filter((model) => (model.engine || 'yolo') === 'yolo').map((model) => ({
             value: model.id,
             label: `${model.label} · ${model.download_size_mb} MB${model.downloaded ? ' · downloaded' : ''}`
-        })),
-        [detectionModels]
-    );
-    // Manifest key for the current engine: the YOLO size, or "football".
-    const detectionModelKey = useMemo(
-        () => (detectionEngine === 'football' ? 'football' : detectionModelSize),
-        [detectionEngine, detectionModelSize]
-    );
+        }));
+    const detectionModelKey = detectionEngine === 'project'
+        ? (projectDetectionModel?.id || '')
+        : detectionEngine === 'football' ? 'football' : detectionModelSize;
     const detectionModelMetadata = detectionEngine === 'football'
         ? footballModel
-        : detectionModels.find((model) => model.id === detectionModelKey);
+        : detectionEngine === 'project'
+            ? projectDetectionModel
+            : detectionModels.find((model) => (model.engine || 'yolo') === 'yolo' && model.id === detectionModelKey);
     const detectionModelClasses = detectionModelMetadata?.classes ?? EMPTY_MODEL_CLASS_NAMES;
     const detectionClassSelectionKey = `vf:preannotation-model-classes:v1:${projectId}:${detectionEngine}:${detectionModelKey}`;
     const storedModelClassSelection = useMemo(
@@ -862,18 +881,18 @@ export const ProjectDataset = () => {
         [images, selectedIds, matchesAugmentationScope]
     );
     const detectionLabeledImages = useMemo(
-        () => images.filter((image) => Boolean(image.detection_done)),
+        () => images.filter(isLabeledDetectionImage),
         [images]
     );
     const detectionUnlabeledImages = useMemo(
-        () => images.filter((image) => !image.detection_done),
+        () => images.filter((image) => !isLabeledDetectionImage(image)),
         [images]
     );
     const isClassification = dataset?.task === 'classification';
     const preAnnotationScope = useMemo(() => {
         const eligible = isClassification
             ? pageUnlabeledImages
-            : detectionUnlabeledImages.filter((image) => image.boxes.length === 0);
+            : detectionUnlabeledImages.filter((image) => !image.detection_done && image.boxes.length === 0);
         const selection = isClassification ? selectedIds : detectionSelection;
         const selected = eligible.filter((image) => selection.has(image.id));
         const usesSelection = isClassification ? selected.length > 0 : selection.size > 0;
@@ -1179,7 +1198,7 @@ export const ProjectDataset = () => {
             if (item.type === 'labels') {
                 byId.set(item.imageId, { ...image, labels: item.labels });
             } else if (item.type === 'boxes') {
-                byId.set(item.imageId, { ...image, boxes: item.boxes });
+                byId.set(item.imageId, withDetectionBoxes(image, item.boxes));
             } else {
                 byId.set(item.imageId, { ...image, detection_done: item.detection_done });
             }
@@ -1599,7 +1618,7 @@ export const ProjectDataset = () => {
             }
             const payload = await res.json();
             const models: DetectionAutoLabelModelOption[] = Array.isArray(payload?.models) ? payload.models : [];
-            setDetectionModels(models.filter((model) => (model.engine || 'yolo') === 'yolo'));
+            setDetectionModels(models.filter((model) => model.engine !== 'football'));
             setFootballModel(models.find((model) => (model.engine || '') === 'football') || null);
             setDetectionDevice(typeof payload?.device?.device === 'string' ? payload.device.device : '');
             setDetectionModelSize((current) => {
@@ -1619,8 +1638,9 @@ export const ProjectDataset = () => {
         }
     }, [projectId]);
 
-    const ensureDetectionModelDownloaded = useCallback(async (modelSize: string, engine: 'yolo' | 'football' = detectionEngine) => {
+    const ensureDetectionModelDownloaded = useCallback(async (modelSize: string, engine: DetectionEngine = detectionEngine) => {
         if (!projectId) return false;
+        if (engine === 'project') return true;
         if (engine === 'football') {
             if (footballModel?.downloaded) return true;
             setDetectionDownloading(true);
@@ -1644,7 +1664,7 @@ export const ProjectDataset = () => {
                 setDetectionDownloading(false);
             }
         }
-        const model = detectionModels.find((item) => item.id === modelSize);
+        const model = detectionModels.find((item) => (item.engine || 'yolo') === 'yolo' && item.id === modelSize);
         if (model?.downloaded) return true;
         setDetectionDownloading(true);
         setDetectionError(null);
@@ -1669,14 +1689,19 @@ export const ProjectDataset = () => {
     }, [detectionEngine, detectionModels, fetchDetectionModels, footballModel, projectId]);
 
     const handleDetectionModelChange = useCallback(async (modelSize: string) => {
-        setDetectionModelSize(modelSize);
+        if (detectionEngine === 'project') {
+            setProjectDetectionModelId(modelSize);
+        } else {
+            setDetectionModelSize(modelSize);
+        }
         setDetectionClassSearch('');
         setDetectionSuggestionsByImage({});
         setDetectionNotice(null);
-        await ensureDetectionModelDownloaded(modelSize, 'yolo');
-    }, [ensureDetectionModelDownloaded]);
+        setDetectionError(null);
+        if (detectionEngine === 'yolo') await ensureDetectionModelDownloaded(modelSize, 'yolo');
+    }, [detectionEngine, ensureDetectionModelDownloaded]);
 
-    const handleDetectionEngineChange = useCallback(async (engine: 'yolo' | 'football') => {
+    const handleDetectionEngineChange = useCallback(async (engine: DetectionEngine) => {
         setDetectionEngine(engine);
         setDetectionClassSearch('');
         setDetectionSuggestionsByImage({});
@@ -1687,7 +1712,7 @@ export const ProjectDataset = () => {
         }
     }, [footballModel]);
 
-    const fetchDetectionSuggestions = useCallback(async (modelSize?: string, engine: 'yolo' | 'football' = detectionEngine) => {
+    const fetchDetectionSuggestions = useCallback(async (modelSize?: string, engine: DetectionEngine = detectionEngine) => {
         if (!projectId || detectionSuggestionsScopeRef.current !== detectionSuggestionsScope) return;
         const requestId = ++detectionSuggestionsRequestRef.current;
         const isCurrentRequest = () =>
@@ -3038,9 +3063,17 @@ export const ProjectDataset = () => {
             return;
         }
         setImages((prev) =>
-            prev.map((image) => (image.id === imageId ? { ...image, boxes } : image))
+            prev.map((image) => (image.id === imageId ? withDetectionBoxes(image, boxes) : image))
         );
-        enqueuePending({ type: 'boxes', imageId, boxes, updatedAt: Date.now() });
+        const update: PendingSave = { type: 'boxes', imageId, boxes, updatedAt: Date.now() };
+        if (boxes.length === 0 && images.some((image) => image.id === imageId && isLabeledDetectionImage(image))) {
+            // A later box edit may replace this queued box list. Keep the review reset.
+            enqueuePendingBatch([update, {
+                type: 'detection_done', imageId, detection_done: false, updatedAt: update.updatedAt,
+            }]);
+        } else {
+            enqueuePending(update);
+        }
     };
 
     const updateDetectionDone = async (imageId: string, detectionDone: boolean) => {
@@ -3754,7 +3787,7 @@ export const ProjectDataset = () => {
         const reviewLabel = hasDetectionReviewBoxes(image) ? 'Save and next (S)' : 'Skip (S)';
         return (
             <>
-                {(!image.detection_done || (detectionSuggestionsByImage[image.id]?.boxes.length ?? 0) > 0) && (
+                {(!isLabeledDetectionImage(image) || (detectionSuggestionsByImage[image.id]?.boxes.length ?? 0) > 0) && (
                     <Button size="sm" variant="primary" disabled={detectionReviewBusy} onClick={() => void handleSaveDetectionDone()}>
                         {detectionReviewSaving ? 'Saving review…' : reviewLabel}
                     </Button>
@@ -4331,22 +4364,25 @@ export const ProjectDataset = () => {
                                                 aria-label="Pre-annotation engine"
                                                 options={[
                                                     { value: 'yolo', label: 'YOLO (COCO classes)' },
-                                                    { value: 'football', label: 'Football detector' }
+                                                    { value: 'football', label: 'Football detector' },
+                                                    ...(projectDetectionModels.length || detectionEngine === 'project'
+                                                        ? [{ value: 'project', label: 'Project models' }]
+                                                        : [])
                                                 ]}
                                                 value={detectionEngine}
-                                                onChange={(e) => void handleDetectionEngineChange(e.target.value as 'yolo' | 'football')}
+                                                onChange={(e) => void handleDetectionEngineChange(e.target.value as DetectionEngine)}
                                                 disabled={detectionModelControlsBusy}
                                             />
-                                            {detectionEngine === 'yolo' ? (
+                                            {detectionEngine !== 'football' ? (
                                                 <Select
                                                     label="Pre-annotation model"
                                                     aria-label="Pre-annotation model"
                                                     options={detectionModelOptions.length > 0
                                                         ? detectionModelOptions
-                                                        : [{ value: '', label: detectionLoadingModels ? 'Loading models...' : 'No YOLO model available' }]}
-                                                    value={detectionModelSize}
+                                                        : [{ value: '', label: detectionLoadingModels ? 'Loading models...' : 'No models available' }]}
+                                                    value={detectionModelKey}
                                                     onChange={(e) => void handleDetectionModelChange(e.target.value)}
-                                                    disabled={detectionModelControlsBusy}
+                                                    disabled={detectionModelControlsBusy || !detectionModelOptions.length}
                                                 />
                                             ) : (
                                                 <div>
@@ -4410,7 +4446,13 @@ export const ProjectDataset = () => {
                                         </div>
                                     )}
 
-                                    {detectionEngine === 'yolo' ? (
+                                    {detectionEngine === 'project' ? (
+                                        <p className="mt-2 text-[11px] text-secondary">
+                                            {projectDetectionModel
+                                                ? 'Uses the classes learned by the selected model. Review the suggested boxes before saving.'
+                                                : 'Train a detection model in this project to use it for pre-annotation.'}
+                                        </p>
+                                    ) : detectionEngine === 'yolo' ? (
                                         <div className="mt-2 text-[11px] text-secondary">
                                             YOLOv8 knows the 80 COCO classes (person, car, dog…). Objects outside COCO get no suggestion.
                                             Suggested boxes are only saved after you accept them.
@@ -5615,7 +5657,7 @@ export const ProjectDataset = () => {
                                         <div className="flex items-center justify-between text-xs uppercase tracking-[0.3em] text-haze">
                                             <span>Boxes</span>
                                             <span className="text-secondary">
-                                                {selectedImage.id} · {selectedImage.detection_done ? 'Done' : 'Pending'}
+                                                {selectedImage.id} · {detectionReviewStatus(selectedImage)}
                                             </span>
                                         </div>
                                         {selectedImage.boxes.map((box, index) => (
@@ -6041,7 +6083,9 @@ export const ProjectDataset = () => {
                                                                     {detectionSuggestionsByImage[image.id]?.boxes.length ? (
                                                                         <span className="truncate text-[10px] uppercase text-accent-warning">Pending suggestions</span>
                                                                     ) : image.detection_done && (
-                                                                        <span className="truncate text-[10px] uppercase text-accent-success">Done</span>
+                                                                        <span className={clsx('truncate text-[10px] uppercase', isLabeledDetectionImage(image) ? 'text-accent-success' : 'text-secondary')}>
+                                                                            {detectionReviewStatus(image)}
+                                                                        </span>
                                                                     )}
                                                                     {detectionSelection.has(image.id) && (
                                                                         <span className="text-[10px] uppercase text-amber-300">Selected</span>
@@ -6217,7 +6261,7 @@ export const ProjectDataset = () => {
                                             <div className="flex items-center justify-between text-xs uppercase tracking-[0.3em] text-haze">
                                                 <span>Boxes</span>
                                                 <span className="text-secondary">
-                                                    {selectedImage.id} · {selectedImage.detection_done ? 'Done' : 'Pending'}
+                                                    {selectedImage.id} · {detectionReviewStatus(selectedImage)}
                                                 </span>
                                             </div>
                                             {selectedImage.boxes.map((box, index) => (

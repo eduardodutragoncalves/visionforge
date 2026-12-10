@@ -132,10 +132,7 @@ class DatasetService:
         return digest.hexdigest()
 
     def _is_annotated_image(self, image: Dict[str, Any]) -> bool:
-        labels = image.get("labels") or []
-        boxes = image.get("boxes") or []
-        detection_done = bool(image.get("detection_done", False))
-        return len(labels) > 0 or len(boxes) > 0 or detection_done
+        return bool(image.get("labels") or image.get("boxes"))
 
     def _adopt_legacy_blob(self, project_id: str) -> Optional[Dict[str, Any]]:
         """Import a pre-relational `dataset.json` blob, if one is still around.

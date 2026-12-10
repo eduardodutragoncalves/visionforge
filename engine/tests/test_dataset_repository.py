@@ -200,6 +200,19 @@ def test_set_image_boxes_replaces_previous(seeded):
     assert repo.get_image(seeded, "img_b")["boxes"] == []
 
 
+def test_box_changes_between_empty_and_labeled_reset_the_review(seeded):
+    boxes = repo.get_image(seeded, "img_b")["boxes"]
+    assert boxes
+    assert repo.set_image_detection_done(seeded, "img_b", True)["detection_done"]
+    assert repo.set_image_boxes(seeded, "img_b", boxes)["detection_done"]
+    assert not repo.set_image_boxes(seeded, "img_b", [])["detection_done"]
+    assert not repo.set_image_boxes(seeded, "img_b", boxes)["detection_done"]
+
+    # Imported, reviewed backgrounds stay reviewed until a box is added.
+    assert repo.set_image_boxes(seeded, "img_c", [])["detection_done"]
+    assert not repo.set_image_boxes(seeded, "img_c", boxes)["detection_done"]
+
+
 def test_set_image_detection_done(seeded):
     assert repo.set_image_detection_done(seeded, "img_a", True)["detection_done"] is True
     assert repo.set_image_detection_done(seeded, "img_a", False)["detection_done"] is False

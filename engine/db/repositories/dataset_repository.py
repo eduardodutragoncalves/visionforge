@@ -527,11 +527,13 @@ class DatasetRepository(BaseRepository):
         together with the suggestion manifest it consumed.
         """
         with self._write_connection(conn) as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM dataset_images WHERE project_id = ? AND image_id = ?",
+            previous = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM dataset_image_boxes AS boxes "
+                "WHERE boxes.project_id = images.project_id AND boxes.image_id = images.image_id) AS has_boxes "
+                "FROM dataset_images AS images WHERE images.project_id = ? AND images.image_id = ?",
                 (project_id, image_id),
             ).fetchone()
-            if exists is None:
+            if previous is None:
                 return None
             conn.execute(
                 "DELETE FROM dataset_image_boxes WHERE project_id = ? AND image_id = ?",
@@ -555,6 +557,8 @@ class DatasetRepository(BaseRepository):
                     for index, box in enumerate(boxes)
                 ],
             )
+            if detection_done is None and bool(previous["has_boxes"]) != bool(boxes):
+                detection_done = False
             if detection_done is not None:
                 conn.execute(
                     "UPDATE dataset_images SET detection_done = ?, updated_at = ? "

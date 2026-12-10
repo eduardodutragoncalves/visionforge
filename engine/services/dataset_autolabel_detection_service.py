@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import closing
+from functools import partial
 import io
 import logging
 import threading
@@ -9,11 +10,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PIL import Image, ImageOps
+import yaml
 
 from engine.core.events import manager
 from engine.db.connection import connect, transaction
 from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import manifests, paths
+from engine.services.dataset_detection_formats import _metadata_classes
 from engine.services.dataset_service import dataset_service
 from engine.services.inference_service import inference_service
 
@@ -197,17 +200,15 @@ def _box_corners(box: Dict[str, Any]) -> tuple[float, float, float, float]:
 
 
 class DatasetAutoLabelDetectionService:
-    """Detection box pre-annotation with pretrained Ultralytics YOLOv8 models.
+    """Detection box pre-annotation with built-in and project-trained models.
 
     Mirrors the classification auto-label service, but suggests bounding
     boxes instead of image classes. Suggestions are stored in the same
     dataset_autolabel.json manifest (under "detection") and only become
     real annotations when the user accepts them.
 
-    The "engine" field is stored on every suggestion and is "yolo" for the
-    Ultralytics models and "football" for the metricssync football
-    detector (football-detector-v1.onnx, user-supplied). The manifest key
-    ("by_model") is the YOLO size for yolo and "football" for football.
+    Project variants use their own keys in the manifest to keep each model's
+    suggestions independent.
     """
 
     def __init__(self):
@@ -239,7 +240,7 @@ class DatasetAutoLabelDetectionService:
             "device": "cuda" if cuda_available else "cpu",
         }
 
-    def list_models(self) -> List[Dict[str, Any]]:
+    def list_models(self, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
         models: List[Dict[str, Any]] = []
         for size_id, info in MODEL_SIZES.items():
             model_path = self._model_path(size_id)
@@ -271,7 +272,80 @@ class DatasetAutoLabelDetectionService:
             "note": FOOTBALL_LICENSE_NOTE,
             "requires_user_file": False,
         })
+        if project_id is not None:
+            models.extend(self._list_project_models(project_id))
         return models
+
+    @staticmethod
+    def _project_variant(project_id: str, variant_id: str):
+        variant_dir = paths.get_variant_dir(project_id, variant_id)
+        weights = variant_dir / "model.pt"
+        if not weights.is_file() or not weights.resolve().is_relative_to(paths.get_variants_dir(project_id).resolve()):
+            raise ValueError("Model weights were not found in this project.")
+
+        manifest_path = variant_dir / "variant.json"
+        if not manifests.manifest_exists(manifest_path):
+            raise ValueError("Project model metadata was not found.")
+        variant = manifests.load_manifest(manifest_path)
+        if not isinstance(variant, dict) or variant.get("project_id") not in (None, project_id):
+            raise ValueError("Invalid project model metadata.")
+        if not isinstance(variant.get("run_id"), str) or not variant["run_id"] or variant.get("catalog_import"):
+            raise ValueError("Choose a model trained in this project.")
+
+        config = variant.get("hyperparameters")
+        configured_task = config.get("task") if isinstance(config, dict) else None
+        task = str(configured_task or variant.get("task") or "").strip().lower()
+        metrics = variant.get("metrics")
+        legacy_detection = (
+            not task and isinstance(metrics, dict)
+            and not {"accuracy", "accuracy_top5"} & metrics.keys()
+            and any(key in metrics for key in ("final_map", "map50"))
+        )
+        if task not in {"detection", "detect"} and not legacy_detection:
+            raise ValueError("Choose a project model trained for object detection.")
+        return variant_dir, variant
+
+    @staticmethod
+    def _project_variant_classes(project_id: str, run_id: str) -> List[str]:
+        run_dir = paths.get_run_dir(project_id, run_id)
+        try:
+            data = yaml.safe_load((run_dir / "data.yaml").read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                classes = _metadata_classes(data.get("names"))
+                return list(dict.fromkeys(name for _, name in sorted(classes.items())))
+        except (OSError, ValueError, yaml.YAMLError):
+            pass
+        try:
+            names = (run_dir / "det_dataset" / "classes.txt").read_text(encoding="utf-8").splitlines()
+            return list(dict.fromkeys(name.strip() for name in names if name.strip()))
+        except (OSError, ValueError):
+            # Older variants can still predict using the classes in their weights.
+            return []
+
+    def _list_project_models(self, project_id: str) -> List[Dict[str, Any]]:
+        root = paths.get_variants_dir(project_id)
+        if not root.is_dir():
+            return []
+        models = []
+        for variant_dir in root.iterdir():
+            if not variant_dir.is_dir():
+                continue
+            try:
+                _, variant = self._project_variant(project_id, variant_dir.name)
+                classes = self._project_variant_classes(project_id, variant["run_id"])
+            except (OSError, ValueError):
+                continue
+            models.append({
+                "id": variant_dir.name,
+                "engine": "project",
+                "project_id": project_id,
+                "label": variant.get("name") or variant_dir.name,
+                "file": "model.pt",
+                "downloaded": True,
+                "classes": classes,
+                "created_at": variant.get("created_at"),
+            })
+        return sorted(models, key=lambda model: str(model["created_at"] or ""), reverse=True)
 
     def _football_model_path(self) -> Path:
         return self._models_dir() / FOOTBALL_MODEL_FILE
@@ -582,6 +656,17 @@ class DatasetAutoLabelDetectionService:
             min_score=FOOTBALL_ONNX_MIN_SCORE, max_overlap=float(iou),
         )
         predictions = inference_service._dedupe_predictions(predictions, iou_threshold=0.85)
+        return self._normalize_predictions(predictions, width, height)
+
+    def _predict_project_boxes(self, variant_dir: Path, image_bytes: bytes, conf: float, iou: float) -> List[Dict[str, Any]]:
+        result = inference_service.run_inference(variant_dir, image_bytes, conf_threshold=conf, iou_threshold=iou)
+        if result["task"] != "detect":
+            raise ValueError("The selected project model did not return detection boxes.")
+        width, height = result["image_size"]
+        return self._normalize_predictions(result["predictions"], width, height)
+
+    @staticmethod
+    def _normalize_predictions(predictions: List[Dict[str, Any]], width: int, height: int) -> List[Dict[str, Any]]:
         normalized: List[Dict[str, Any]] = []
         for prediction in predictions:
             x1, y1, x2, y2 = prediction["box"]
@@ -701,9 +786,9 @@ class DatasetAutoLabelDetectionService:
         boxes: List[Dict[str, Any]],
         dataset_classes: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
-        """Match COCO class names to the dataset's classes by name.
+        """Match predicted class names to the dataset's classes by name.
 
-        A suggested box only gets a dataset_class_id when its COCO name
+        A suggested box only gets a dataset_class_id when its predicted name
         matches a dataset class name (case-insensitive). Boxes without a
         matching dataset class are kept with dataset_class_id=None and
         flagged, so the UI can offer to create the class — they are never
@@ -735,11 +820,13 @@ class DatasetAutoLabelDetectionService:
             return FOOTBALL_MODEL_KEY
         if engine == "football-onnx":
             return FOOTBALL_ONNX_KEY
+        if engine == "project":
+            return f"project:{model_size}"
         return model_size
 
     @staticmethod
     def _validate_engine(engine: str, model_size: str) -> None:
-        if engine not in ("yolo", "football", "football-onnx"):
+        if engine not in ("yolo", "football", "football-onnx", "project"):
             raise ValueError(f"Unknown pre-annotation engine: {engine}")
         if engine == "yolo" and model_size not in MODEL_SIZES:
             raise ValueError(f"Unknown model size: {model_size}")
@@ -756,10 +843,14 @@ class DatasetAutoLabelDetectionService:
             raise ValueError("Some selected classes are not available in this model.")
         return [name for name in available if _normalize_name(name) in requested]
 
-    def _class_filter(self, engine: str, selected: Optional[List[str]]) -> Optional[set[str]]:
+    def _class_filter(self, project_id: str, engine: str, model_size: str, selected: Optional[List[str]]) -> Optional[set[str]]:
         if selected is None:
             return None
-        available = COCO_NAMES if engine == "yolo" else FOOTBALL_NAMES
+        if engine == "project":
+            _, variant = self._project_variant(project_id, model_size)
+            available = self._project_variant_classes(project_id, variant["run_id"])
+        else:
+            available = COCO_NAMES if engine == "yolo" else FOOTBALL_NAMES
         return {_normalize_name(name) for name in self.select_model_classes(available, selected)}
 
     @staticmethod
@@ -808,11 +899,18 @@ class DatasetAutoLabelDetectionService:
         class_names: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         self._validate_engine(engine, model_size)
-        allowed_classes = self._class_filter(engine, class_names)
+        allowed_classes = self._class_filter(project_id, engine, model_size, class_names)
         model_key = self._model_key(engine, model_size)
+        model_id = model_size if engine == "project" else model_key
         dataset = dataset_service.get_dataset(project_id)
         if str(dataset.get("task") or "classification") != "detection":
             raise ValueError("Auto-labeling boxes is available only for detection datasets")
+
+        if engine == "project":
+            variant_dir, _ = self._project_variant(project_id, model_size)
+            predict = partial(self._predict_project_boxes, variant_dir)
+        else:
+            predict = partial(self._predict_boxes, model_key, engine=engine)
 
         dataset_classes = dataset.get("classes") or []
         confidence_threshold = max(0.0, min(1.0, float(min_confidence)))
@@ -838,7 +936,7 @@ class DatasetAutoLabelDetectionService:
 
         total = len(targets)
         await self._broadcast_progress(
-            project_id, model_key, "starting", 0, total,
+            project_id, model_id, "starting", 0, total,
             f"Preparing box suggestions for {total} image(s)...",
             engine=engine,
         )
@@ -868,12 +966,10 @@ class DatasetAutoLabelDetectionService:
                 try:
                     image_bytes = await asyncio.to_thread(image_path.read_bytes)
                     boxes = await asyncio.to_thread(
-                        self._predict_boxes,
-                        model_key,
+                        predict,
                         image_bytes,
                         run_conf,
                         float(iou),
-                        engine,
                     )
                     boxes = [
                         box for box in boxes
@@ -890,7 +986,7 @@ class DatasetAutoLabelDetectionService:
                         timestamp = _now()
                         model_suggestions[image_id] = {
                             "image_id": image_id,
-                            "model_size": model_key,
+                            "model_size": model_id,
                             "engine": engine,
                             "boxes": boxes,
                             "unmapped_boxes": unmapped,
@@ -908,7 +1004,7 @@ class DatasetAutoLabelDetectionService:
 
                 if index == 1 or index % 10 == 0 or index == total:
                     await self._broadcast_progress(
-                        project_id, model_key, "running", index, total,
+                        project_id, model_id, "running", index, total,
                         f"Processed {index}/{total} image(s)...",
                         engine=engine,
                         suggested=suggested, removed=removed, errors=errors,
@@ -920,7 +1016,7 @@ class DatasetAutoLabelDetectionService:
             await self._save_manifest(project_id, manifest)
 
         await self._broadcast_progress(
-            project_id, model_key, "completed", total, total,
+            project_id, model_id, "completed", total, total,
             "Box suggestions completed.",
             engine=engine,
             suggested=suggested, removed=removed, errors=errors,
@@ -928,7 +1024,7 @@ class DatasetAutoLabelDetectionService:
 
         return {
             "project_id": project_id,
-            "model_size": model_key,
+            "model_size": model_id,
             "engine": engine,
             "processed": total,
             "suggested": suggested,
@@ -954,7 +1050,7 @@ class DatasetAutoLabelDetectionService:
         class_names: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         self._validate_engine(engine, model_size)
-        allowed_classes = self._class_filter(engine, class_names)
+        allowed_classes = self._class_filter(project_id, engine, model_size, class_names)
         model_key = self._model_key(engine, model_size)
         async with self._manifest_lock:
             manifest = await self._load_manifest(project_id)
@@ -1016,7 +1112,7 @@ class DatasetAutoLabelDetectionService:
         expected_suggestion_updated_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         self._validate_engine(engine, model_size)
-        allowed = self._class_filter(engine, class_names)
+        allowed = self._class_filter(project_id, engine, model_size, class_names)
         async with self._manifest_lock:
             dataset = dataset_service.get_dataset(project_id)
             if dataset.get("task") != "detection":
@@ -1091,7 +1187,7 @@ class DatasetAutoLabelDetectionService:
         if action not in valid_actions:
             raise ValueError(f"Unsupported action: {action}")
         self._validate_engine(engine, model_size)
-        allowed_classes = self._class_filter(engine, class_names)
+        allowed_classes = self._class_filter(project_id, engine, model_size, class_names)
         model_key = self._model_key(engine, model_size)
 
         async with self._manifest_lock:
@@ -1234,7 +1330,7 @@ class DatasetAutoLabelDetectionService:
 
         return {
             "project_id": project_id,
-            "model_size": model_key,
+            "model_size": model_size if engine == "project" else model_key,
             "engine": engine,
             "action": action,
             "changed": changed,
