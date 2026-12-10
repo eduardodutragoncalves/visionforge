@@ -23,6 +23,7 @@ import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { StatusPill, type StatusType } from '../../components/ui/StatusPill';
+import { TrainingQueue } from '../../components/training/TrainingQueue';
 import { useEngineStore } from '../../store/engineStore';
 import { useTrainingStore } from '../../store/trainingStore';
 import { ENGINE_HTTP_URL } from '../../lib/engine';
@@ -33,6 +34,7 @@ interface RunHistoryItem {
     status?: string;
     created_at?: string;
     config?: Record<string, any>;
+    gpu_memory?: { minimum_mib: number } | null;
     final_metrics?: Record<string, number>;
 }
 
@@ -118,6 +120,7 @@ const getRunStatusMeta = (status?: string): { label: string; pill: StatusType; i
     const normalized = String(status || '').toLowerCase();
     if (normalized === 'completed') return { label: 'Completed', pill: 'success', icon: CheckCircle2 };
     if (normalized === 'failed' || normalized === 'error') return { label: 'Failed', pill: 'error', icon: AlertTriangle };
+    if (normalized === 'queued') return { label: 'Queued', pill: 'idle', icon: Clock3 };
     if (isInProgressStatus(normalized)) return { label: 'In progress', pill: 'running', icon: Clock3 };
     return { label: normalized || 'Unknown', pill: 'idle', icon: Activity };
 };
@@ -232,6 +235,9 @@ export const TrainSetup = () => {
     );
 
     const [loading, setLoading] = useState(false);
+    const [minFreeVram, setMinFreeVram] = useState('8192');
+    const [queueRevision, setQueueRevision] = useState(0);
+    const [submission, setSubmission] = useState<{ message: string; failed: boolean } | null>(null);
     const [config, setConfig] = useState({
         epochs: 50,
         batch_size: BATCH_SIZE_MIN,
@@ -311,6 +317,9 @@ export const TrainSetup = () => {
     ];
     const selectedDevice = deviceOptions.find((option) => option.value === deviceSelection) ?? deviceOptions[0];
     const gpuDevices = /^\d+(,\d+)*$/.test(selectedDevice.value) ? selectedDevice.value.split(',').map(Number) : [];
+    const minFreeVramMib = Number(minFreeVram);
+    const canWaitForVram = target === 'local' && gpuDevices.length > 0 && config.framework === 'ultralytics';
+    const validVram = Number.isSafeInteger(minFreeVramMib) && minFreeVramMib > 0;
     const monitoredDevices = selectedDevice.value === 'auto' ? cudaDevices.slice(0, 1) : cudaDevices.filter((gpu) => gpuDevices.includes(gpu.index));
     const monitoredGpus = gpus.filter((gpu) => monitoredDevices.some((device) => device.index === gpu.index && device.name === gpu.name));
     const displayMemoryTotal = monitoredGpus.reduce((total, gpu) => total + gpu.memoryTotal, 0);
@@ -469,7 +478,7 @@ export const TrainSetup = () => {
             });
         });
         runHistory
-            .filter((run) => isInProgressStatus(run.status))
+            .filter((run) => run.status !== 'queued' && isInProgressStatus(run.status))
             .forEach((run) => {
                 map.set(run.id, {
                     id: run.id,
@@ -551,6 +560,7 @@ export const TrainSetup = () => {
 
     const applyRunConfig = (run: RunHistoryItem) => {
         const cfg = run?.config || {};
+        if (run.gpu_memory) setMinFreeVram(String(run.gpu_memory.minimum_mib));
         setConfig((prev) => ({
             ...prev,
             epochs: cfg.epochs ?? prev.epochs,
@@ -734,9 +744,10 @@ export const TrainSetup = () => {
         }
     };
 
-    const handleStart = async () => {
-        if (!projectId) return;
+    const handleStart = async (waitForVram: boolean) => {
+        if (!projectId || loading || !splitValid || (waitForVram && (!canWaitForVram || !validVram))) return;
         setLoading(true);
+        setSubmission(null);
         const runConfig = {
             ...config,
             batch_size: normalizeBatchSize(config.batch_size),
@@ -761,28 +772,34 @@ export const TrainSetup = () => {
             const res = await fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/runs`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ config: runConfig })
+                body: JSON.stringify({
+                    config: runConfig,
+                    min_free_vram_mib: waitForVram ? minFreeVramMib : undefined,
+                })
             });
 
-            if (res.ok) {
-                const data = await res.json();
-                setRunHistory((prev) => ([
-                    {
-                        id: data.run_id,
-                        name: data.name,
-                        status: 'queued',
-                        created_at: new Date().toISOString(),
-                        config: runConfig
-                    },
-                    ...prev.filter((run) => run.id !== data.run_id)
-                ]));
-                await loadHistory();
-                navigate(`/projects/${projectId}/train/live/${data.run_id}`);
-            } else {
-                console.error('Failed to start run');
+            const data = await res.json();
+            if (!res.ok) {
+                throw new Error(typeof data.detail === 'string' ? data.detail : 'Could not queue training.');
             }
-        } catch (e) {
-            console.error(e);
+            setRunHistory((prev) => [
+                {
+                    id: data.run_id,
+                    name: data.name,
+                    status: 'queued',
+                    created_at: new Date().toISOString(),
+                    config: runConfig,
+                    gpu_memory: waitForVram ? { minimum_mib: minFreeVramMib } : null,
+                },
+                ...prev.filter((run) => run.id !== data.run_id),
+            ]);
+            setQueueRevision((value) => value + 1);
+            setSubmission({ message: 'Training added to the queue.', failed: false });
+        } catch (error) {
+            setSubmission({
+                message: error instanceof Error ? error.message : 'Could not queue training.',
+                failed: true,
+            });
         } finally {
             setLoading(false);
         }
@@ -1274,20 +1291,55 @@ export const TrainSetup = () => {
                             )}
                         </div>
 
-                        <div className="mt-8 pt-6 border-t border-white/10">
+                        <div className="mt-8 space-y-3 border-t border-white/10 pt-6">
                             <Button
                                 variant="primary"
                                 className="w-full h-12 text-lg"
-                                onClick={handleStart}
+                                onClick={() => void handleStart(false)}
                                 disabled={loading || !splitValid}
                             >
                                 <Rocket size={16} className="mr-2" />
-                                {loading ? 'Starting...' : 'Start Training'}
+                                {loading ? 'Queueing…' : 'Start Training'}
                             </Button>
+                            {target === 'local' && (
+                                <div className="space-y-2">
+                                    <Input
+                                        label="Minimum free VRAM per GPU (MiB)"
+                                        aria-label="Minimum free VRAM per GPU (MiB)"
+                                        type="number"
+                                        min={1}
+                                        step={1}
+                                        value={minFreeVram}
+                                        disabled={!canWaitForVram || loading}
+                                        onChange={(event) => setMinFreeVram(event.target.value)}
+                                    />
+                                    <Button
+                                        type="button"
+                                        variant="secondary"
+                                        className="w-full"
+                                        onClick={() => void handleStart(true)}
+                                        disabled={loading || !splitValid || !canWaitForVram || !validVram}
+                                    >
+                                        Start when VRAM is available
+                                    </Button>
+                                    {!canWaitForVram && <p className="text-xs text-secondary">Select a CUDA GPU to wait for free VRAM.</p>}
+                                </div>
+                            )}
+                            {submission && (
+                                <div className={`text-sm ${submission.failed ? 'text-error' : 'text-secondary'}`} role={submission.failed ? 'alert' : 'status'}>
+                                    {submission.message}
+                                </div>
+                            )}
                         </div>
                     </Card>
                 </div>
             </div>
+
+            <TrainingQueue
+                revision={queueRevision}
+                onRunsChanged={loadHistory}
+                onOpenRun={(ownerId, runId) => navigate(`/projects/${ownerId}/train/live/${runId}`)}
+            />
 
             <Card>
                 <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
@@ -1534,6 +1586,7 @@ export const TrainSetup = () => {
                                                 size="sm"
                                                 variant="ghost"
                                                 onClick={() => navigate(`/projects/${projectId}/train/live/${run.id}`)}
+                                                disabled={run.status === 'queued'}
                                             >
                                                 <ArrowUpRight size={13} className="mr-1" />
                                                 Open

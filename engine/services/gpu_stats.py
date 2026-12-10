@@ -10,7 +10,9 @@ QUERY_FIELDS = [
     "utilization.gpu",
     "memory.used",
     "memory.total",
-    "temperature.gpu"
+    "temperature.gpu",
+    "uuid",
+    "memory.free",
 ]
 
 
@@ -24,11 +26,12 @@ def get_gpu_stats() -> List[Dict[str, Any]]:
             ],
             capture_output=True,
             text=True,
-            check=True
+            check=True,
+            timeout=5,
         )
     except FileNotFoundError:
         return []
-    except subprocess.CalledProcessError as exc:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         logger.warning("nvidia-smi failed: %s", exc)
         return []
 
@@ -44,7 +47,9 @@ def get_gpu_stats() -> List[Dict[str, Any]]:
                 "utilization": int(parts[2]),
                 "memory_used": int(parts[3]),
                 "memory_total": int(parts[4]),
-                "temperature": int(parts[5])
+                "temperature": int(parts[5]),
+                "uuid": parts[6],
+                "memory_free": int(parts[7]),
             })
         except ValueError:
             continue

@@ -5,6 +5,7 @@
 events the UI would have received.
 """
 
+import asyncio
 import sys
 import textwrap
 
@@ -173,3 +174,71 @@ async def test_output_line_longer_than_64k_does_not_kill_the_run(client, project
 
     assert _names(events)[-1] == "train/completed"
     assert _run_status(project["id"], job["run_id"]) == "completed"
+
+
+async def test_training_queue_waits_for_each_gpu_and_runs_in_order(events, monkeypatch, isolated_workspace):
+    from engine.orchestrator import core
+
+    monkeypatch.setenv("VISIONFORGE_MAX_CONCURRENT_RUNS", "3")
+    monkeypatch.setattr(core, "_GPU_MEMORY_POLL_SECONDS", 0.01)
+    free = {1: 9000, 0: 5000}
+    monkeypatch.setattr(core, "read_required_gpu_memory", lambda requirement: free.copy())
+    scheduler = core.Orchestrator()
+    head_started = asyncio.Event()
+    release_head = asyncio.Event()
+    started = []
+
+    async def run(job):
+        started.append(job["run_id"])
+        if job["run_id"] == "first":
+            head_started.set()
+            await release_head.wait()
+
+    monkeypatch.setattr(scheduler, "_run_job", run)
+    memory = {"minimum_mib": 8000, "devices": [{"index": 1, "uuid": "gpu-b"}, {"index": 0, "uuid": "gpu-a"}]}
+    await scheduler.submit_job("project-a", "first", {}, gpu_memory=memory)
+    await scheduler.submit_job("project-b", "second", {})
+    await scheduler.submit_job("project-a", "third", {})
+    await scheduler.start()
+    try:
+        async def waiting_for_memory():
+            while scheduler.get_training_queue()["pending"][0]["status"] != "waiting_for_vram":
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(waiting_for_memory(), timeout=2)
+        snapshot = scheduler.get_training_queue()
+        assert snapshot["active"] is None
+        assert [item["run_id"] for item in snapshot["pending"]] == ["first", "second", "third"]
+        assert snapshot["pending"][0]["free_vram_mib"] == {1: 9000, 0: 5000}
+        assert not started
+
+        free[0] = None
+        await asyncio.sleep(0.05)
+        assert not started
+        free[0] = 8000
+        await asyncio.wait_for(head_started.wait(), timeout=2)
+        assert scheduler.get_training_queue()["active"]["run_id"] == "first"
+        assert started == ["first"]
+
+        release_head.set()
+        await asyncio.wait_for(scheduler.queue.join(), timeout=2)
+        assert started == ["first", "second", "third"]
+        assert scheduler.get_training_queue() == {"active": None, "pending": []}
+    finally:
+        await scheduler.stop()
+
+
+def test_vram_threshold_is_measured_on_cuda_uuids_instead_of_smi_index(monkeypatch):
+    from engine.orchestrator import gpu_memory
+
+    monkeypatch.setattr(gpu_memory, "get_training_cuda_uuids", lambda: {0: "second", 1: "first"})
+    stats = [
+        {"index": 0, "uuid": "GPU-first", "memory_total": 24576, "memory_free": 4000},
+        {"index": 1, "uuid": "GPU-second", "memory_total": 24576, "memory_free": 9000},
+    ]
+    monkeypatch.setattr(gpu_memory, "get_gpu_stats", lambda: stats)
+    requirement = gpu_memory.build_gpu_memory_requirement({"device": "0"}, 8000)
+    assert requirement == {"minimum_mib": 8000, "devices": [{"index": 0, "uuid": "GPU-second"}]}
+    assert gpu_memory.read_required_gpu_memory(requirement) == {0: 9000}
+    stats.pop()
+    assert gpu_memory.read_required_gpu_memory(requirement) == {0: None}

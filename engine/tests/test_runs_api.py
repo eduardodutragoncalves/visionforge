@@ -58,6 +58,49 @@ def test_create_run_enqueues_exactly_one_job(client, project):
     assert run["run_id"] in orchestrator.queued_run_ids
 
 
+def test_queue_restores_vram_requirement_in_fifo_order_and_excludes_cancelled_jobs(client, project, monkeypatch):
+    from engine.api import runs
+    from engine.orchestrator.core import Orchestrator, orchestrator
+
+    memory = {"minimum_mib": 8192, "devices": [{"index": 1, "uuid": "GPU-fixture"}]}
+    monkeypatch.setattr(runs, "build_gpu_memory_requirement", lambda config, minimum_mib: memory)
+    project_id = project["id"]
+    response = client.post(f"/projects/{project_id}/runs", json={
+        "config": {"framework": "ultralytics", "device": "1", "epochs": 20},
+        "min_free_vram_mib": 8192,
+    })
+    assert response.status_code == 200, response.text
+    first = response.json()["run_id"]
+    cancelled = _create_run(client, project_id, epochs=30)["run_id"]
+    third = _create_run(client, project_id, epochs=40)["run_id"]
+    assert [row["run_id"] for row in client.get("/training/queue").json()["pending"]] == [first, cancelled, third]
+
+    response = client.post(f"/projects/{project_id}/runs/{cancelled}/cancel-queued")
+    assert response.json()["status"] == "stopped"
+    assert cancelled not in orchestrator.queued_run_ids
+    assert client.get(f"/projects/{project_id}/runs/{cancelled}").json()["status"] == "stopped"
+
+    restarted = Orchestrator()
+    restarted.reconcile_stale_runs(restore_queue=True)
+    restored = restarted.get_training_queue()
+    assert restored["active"] is None
+    assert [row["run_id"] for row in restored["pending"]] == [first, third]
+    assert [row["epochs"] for row in restored["pending"]] == [20, 40]
+    assert restarted.queued_jobs[first]["gpu_memory"] == memory
+    assert client.delete(f"/projects/{project_id}").status_code == 409
+
+
+@pytest.mark.parametrize("threshold, expected_status", [(0, 422), (1.5, 422), (8192, 400)])
+def test_waiting_for_vram_requires_a_positive_integer_and_explicit_cuda_device(
+    client, project, threshold, expected_status
+):
+    response = client.post(f"/projects/{project['id']}/runs", json={
+        "config": {"device": "cpu"}, "min_free_vram_mib": threshold,
+    })
+    assert response.status_code == expected_status
+    assert client.get("/training/queue").json()["pending"] == []
+
+
 # --- retrieval --------------------------------------------------------------
 
 def test_get_run_returns_persisted_metadata(client, project):

@@ -1,14 +1,16 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Dict, Any, Optional, List
+import asyncio
 import uuid
 import os
 import shutil
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 from pathlib import Path
 
 from engine.orchestrator.core import orchestrator
+from engine.orchestrator.gpu_memory import build_gpu_memory_requirement
 from engine.io import paths, manifests
 from engine.services.sqlite_cache_service import sqlite_cache_service
 
@@ -16,7 +18,8 @@ router = APIRouter()
 
 class CreateRunRequest(BaseModel):
     variant_id: Optional[str] = None
-    config: Dict[str, Any] = {}
+    config: Dict[str, Any] = Field(default_factory=dict)
+    min_free_vram_mib: int | None = Field(default=None, gt=0, strict=True)
 
 class RunResponse(BaseModel):
     project_id: str
@@ -40,19 +43,35 @@ def _build_run_name(project_name: str, config: Dict[str, Any]) -> str:
 
 @router.post("/projects/{project_id}/runs", response_model=RunResponse)
 async def create_run(project_id: str, request: CreateRunRequest):
+    if request.config.get("type", "train") != "train":
+        raise HTTPException(status_code=400, detail="This endpoint accepts training runs.")
+    project_manifest = paths.get_project_dir(project_id) / "project.json"
+    if not manifests.manifest_exists(project_manifest):
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    gpu_memory = None
+    if request.min_free_vram_mib is not None:
+        if request.config.get("framework", "ultralytics") != "ultralytics":
+            raise HTTPException(status_code=400, detail="VRAM scheduling requires a CUDA training framework.")
+        try:
+            gpu_memory = await asyncio.to_thread(
+                build_gpu_memory_requirement, request.config, request.min_free_vram_mib
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        if not manifests.manifest_exists(project_manifest):
+            raise HTTPException(status_code=404, detail="Project not found")
+
     run_id = f"run_{uuid.uuid4().hex[:8]}"
     project_name = project_id
-    project_manifest = paths.get_project_dir(project_id) / "project.json"
-    if manifests.manifest_exists(project_manifest):
-        try:
-            project_data = manifests.load_manifest(project_manifest)
-            project_name = project_data.get("name") or project_name
-        except Exception:
-            pass
+    try:
+        project_data = manifests.load_manifest(project_manifest)
+        project_name = project_data.get("name") or project_name
+    except Exception:
+        pass
     run_name = _build_run_name(project_name, request.config or {})
-    
-    # Initialize run directory and run.json
-    # In a real app we'd check if project exists first
+    queued_at = datetime.now(timezone.utc).isoformat()
+
     run_dir = os.path.join(orchestrator.workspace_root, "projects", project_id, "runs", run_id)
     os.makedirs(run_dir, exist_ok=True)
     
@@ -63,13 +82,17 @@ async def create_run(project_id: str, request: CreateRunRequest):
         "variant_id": request.variant_id,
         "status": "queued",
         "created_at": datetime.now().isoformat(),
+        "queued_at": queued_at,
+        "gpu_memory": gpu_memory,
         "config": request.config
     }
 
     manifests.save_manifest(Path(run_dir) / "run.json", run_metadata, "run")
     
     # Submit to Orchestrator
-    await orchestrator.submit_job(project_id, run_id, request.config)
+    await orchestrator.submit_job(
+        project_id, run_id, request.config, name=run_name, queued_at=queued_at, gpu_memory=gpu_memory
+    )
     
     return {
         "project_id": project_id,
@@ -77,6 +100,19 @@ async def create_run(project_id: str, request: CreateRunRequest):
         "status": "queued",
         "name": run_name
     }
+
+@router.get("/training/queue")
+async def get_training_queue():
+    return orchestrator.get_training_queue()
+
+@router.post("/projects/{project_id}/runs/{run_id}/cancel-queued")
+async def cancel_queued_run(project_id: str, run_id: str):
+    manifest_path = paths.get_run_dir(project_id, run_id) / "run.json"
+    if not manifests.manifest_exists(manifest_path):
+        raise HTTPException(status_code=404, detail="Run not found")
+    if not orchestrator.cancel_queued_training(project_id, run_id):
+        raise HTTPException(status_code=409, detail="This run is no longer queued.")
+    return {"status": "stopped", "run_id": run_id}
 
 @router.get("/projects/{project_id}/runs")
 async def list_runs(project_id: str) -> List[Dict[str, Any]]:

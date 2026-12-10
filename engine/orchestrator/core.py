@@ -13,6 +13,7 @@ from engine.core.events import manager
 from engine.core.tasks import spawn
 from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import paths, manifests
+from engine.orchestrator.gpu_memory import GpuMemoryRequirement, read_required_gpu_memory
 from engine.orchestrator.post_processor import handle_training_completion
 from engine.orchestrator.runtimes import RuntimeBuilder
 from engine.services.gpu_stats import get_gpu_stats
@@ -24,6 +25,7 @@ logger = logging.getLogger("VisionForge.Orchestrator")
 # carriage-return progress output, which has no newline) made readline() raise and
 # killed the run's log reader.
 _STREAM_LINE_LIMIT = 16 * 1024 * 1024
+_GPU_MEMORY_POLL_SECONDS = 2
 
 
 def _kill_quietly(process) -> None:
@@ -46,6 +48,8 @@ class Orchestrator:
         self.workspace_root = str(paths.get_workspace_root())
         self.max_concurrent_jobs = self._resolve_max_concurrent_jobs()
         self.semaphore = asyncio.Semaphore(self.max_concurrent_jobs)
+        self._training_lock = asyncio.Lock()
+        self._job_tasks: Set[asyncio.Task] = set()
         self._dispatcher_task: Optional[asyncio.Task] = None
 
     def _resolve_max_concurrent_jobs(self) -> int:
@@ -63,95 +67,176 @@ class Orchestrator:
 
     async def start(self):
         """Starts the worker loop"""
+        if self.is_processing:
+            return
         logger.info("Orchestrator worker started.")
-        self.reconcile_stale_runs()
+        self.reconcile_stale_runs(restore_queue=True)
         self.is_processing = True
         self._dispatcher_task = asyncio.create_task(self._dispatcher())
 
     async def stop(self):
         self.is_processing = False
-        try:
-            self.queue.put_nowait(None)
-        except Exception:
-            pass
         if self._dispatcher_task:
             self._dispatcher_task.cancel()
+            await asyncio.gather(self._dispatcher_task, return_exceptions=True)
+            self._dispatcher_task = None
+        tasks = list(self._job_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        while not self.queue.empty():
+            self.queue.get_nowait()
+            self.queue.task_done()
+        self.queued_run_ids.clear()
+        self.queued_jobs.clear()
+        self.cancel_requested_ids.clear()
 
-    async def submit_job(self, project_id: str, run_id: str, config: dict):
-        """Adds a job to the queue and updates status"""
-        job_type = (config or {}).get("type", "train")
-        if job_type != "export":
-            # Ensure run directory and set status to 'queued'
-            run_dir = os.path.join(self.workspace_root, "projects", project_id, "runs", run_id)
-            os.makedirs(run_dir, exist_ok=True)
-            run_json = os.path.join(run_dir, "run.json")
-            self._update_run_status(run_json, "queued")
-
+    async def submit_job(
+        self, project_id: str, run_id: str, config: dict, *,
+        name: str | None = None, queued_at: str | None = None,
+        gpu_memory: GpuMemoryRequirement | None = None,
+    ):
         job = {
             "project_id": project_id,
             "run_id": run_id,
             "config": config,
-            "queued_at": datetime.now().isoformat()
+            "name": name,
+            "queued_at": queued_at or datetime.now().isoformat(),
+            "gpu_memory": gpu_memory,
         }
-        self.queued_run_ids.add(run_id)
-        self.queued_jobs[run_id] = job
-        await self.queue.put(job)
+        self._enqueue_job(job)
         logger.info(f"Job queued: {run_id} for project {project_id}")
         
         # Broadcast queue update
         await manager.broadcast("orchestrator/queue_updated", {
-            "queue_size": self.queue.qsize(),
+            "queue_size": len(self.queued_jobs),
             "new_job": job
         })
+
+    def _enqueue_job(self, job: dict) -> None:
+        run_id = job["run_id"]
+        self.queued_run_ids.add(run_id)
+        self.queued_jobs[run_id] = job
+        self.queue.put_nowait(job)
 
     async def _dispatcher(self):
         """Dispatch jobs with bounded concurrency."""
         while self.is_processing:
             job = await self.queue.get()
-            if job is None:
-                self.queue.task_done()
-                break
-            spawn(self._run_job_guarded(job), name=f"job-{job.get('run_id')}")
+            task = spawn(self._run_job_guarded(job), name=f"job-{job['run_id']}")
+            self._job_tasks.add(task)
+            task.add_done_callback(self._job_finished)
+
+    def _job_finished(self, task: asyncio.Task) -> None:
+        self._job_tasks.discard(task)
+        self.queue.task_done()
 
     async def _run_job_guarded(self, job: Dict):
-        run_id = job.get("run_id")
-        project_id = job.get("project_id")
-        config = job.get("config") or {}
-        job_type = str(config.get("type", "train"))
-        async with self.semaphore:
-            cancelled_before_start = False
-            if run_id:
-                self.queued_run_ids.discard(run_id)
-                self.queued_jobs.pop(run_id, None)
-                if run_id in self.cancel_requested_ids:
-                    cancelled_before_start = True
-                else:
-                    self.active_jobs[run_id] = job
-            try:
-                if cancelled_before_start:
-                    self.cancel_requested_ids.discard(run_id)
-                    if job_type == "export":
-                        await manager.broadcast("export/failed", {
-                            "run_id": run_id,
-                            "project_id": project_id,
-                            "variant_id": config.get("variant_id"),
-                            "target_id": config.get("target_id", "edge_generic"),
-                            "error": "Cancelled by user",
-                            "cancelled": True
-                        })
+        run_id = job["run_id"]
+        try:
+            if job["config"].get("type") == "export":
+                async with self.semaphore:
+                    await self._start_job(job)
+            else:
+                # The dispatcher starts tasks in queue order. asyncio.Lock grants
+                # access in that order, including while the head waits for VRAM.
+                async with self._training_lock:
+                    await self._run_training_when_ready(job)
+        except Exception as error:
+            logger.exception("Job %s failed", run_id)
+            await self._handle_job_failure(job, str(error))
+        finally:
+            self.active_jobs.pop(run_id, None)
+            self.queued_run_ids.discard(run_id)
+            self.queued_jobs.pop(run_id, None)
+            self.active_processes.pop(run_id, None)
+
+    async def _run_training_when_ready(self, job: dict) -> None:
+        requirement = job.get("gpu_memory")
+        while not job.get("cancelled"):
+            async with self.semaphore:
+                if job.get("cancelled"):
                     return
-                await self._run_job(job)
-            except Exception as e:
-                logger.error(f"Job failed: {e}")
-                await self._handle_job_failure(job, str(e))
-            finally:
-                if run_id and run_id in self.active_jobs:
-                    self.active_jobs.pop(run_id, None)
-                if run_id:
-                    self.queued_run_ids.discard(run_id)
-                    self.queued_jobs.pop(run_id, None)
-                    self.active_processes.pop(run_id, None)
-                self.queue.task_done()
+                if requirement:
+                    free_memory = await asyncio.to_thread(read_required_gpu_memory, requirement)
+                    job["free_vram_mib"] = free_memory
+                    ready = len(free_memory) == len(requirement["devices"]) and all(
+                        free is not None and free >= requirement["minimum_mib"]
+                        for free in free_memory.values()
+                    )
+                else:
+                    ready = True
+                if job.get("cancelled"):
+                    return
+                if ready:
+                    await self._start_job(job)
+                    return
+            await asyncio.sleep(_GPU_MEMORY_POLL_SECONDS)
+
+    async def _start_job(self, job: dict) -> None:
+        run_id = job["run_id"]
+        config = job["config"]
+        if run_id in self.cancel_requested_ids:
+            self.cancel_requested_ids.discard(run_id)
+            await manager.broadcast("export/failed", {
+                "run_id": run_id,
+                "project_id": job["project_id"],
+                "variant_id": config.get("variant_id"),
+                "target_id": config.get("target_id", "edge_generic"),
+                "error": "Cancelled by user",
+                "cancelled": True,
+            })
+            return
+        self.queued_run_ids.discard(run_id)
+        self.queued_jobs.pop(run_id, None)
+        self.active_jobs[run_id] = job
+        await self._run_job(job)
+
+    def get_training_queue(self) -> dict:
+        def describe(job: dict, status: str, position: int | None = None) -> dict:
+            config = job["config"]
+            requirement = job.get("gpu_memory") or {}
+            return {
+                "run_id": job["run_id"],
+                "project_id": job["project_id"],
+                "name": job.get("name") or job["run_id"],
+                "status": status,
+                "position": position,
+                "device": str(config.get("device") or "auto"),
+                "model": config.get("base_model"),
+                "epochs": config.get("epochs"),
+                "batch_size": config.get("batch_size"),
+                "min_free_vram_mib": requirement.get("minimum_mib"),
+                "free_vram_mib": job.get("free_vram_mib", {}),
+            }
+
+        active = next((job for job in self.active_jobs.values() if job["config"].get("type") != "export"), None)
+        waiting = [job for job in self.queued_jobs.values() if job["config"].get("type") != "export"]
+        return {
+            "active": describe(active, "running") if active else None,
+            "pending": [
+                describe(job, "waiting_for_vram" if "free_vram_mib" in job else "queued", position)
+                for position, job in enumerate(waiting, 1)
+            ],
+        }
+
+    def cancel_queued_training(self, project_id: str, run_id: str) -> bool:
+        job = self.queued_jobs.get(run_id)
+        if not job or job["project_id"] != project_id or job["config"].get("type") == "export":
+            return False
+        run_manifest = Path(self.workspace_root) / "projects" / project_id / "runs" / run_id / "run.json"
+        self._update_run_status(run_manifest, "stopped")
+        job["cancelled"] = True
+        self.queued_jobs.pop(run_id)
+        self.queued_run_ids.discard(run_id)
+        return True
+
+    def has_project_training(self, project_id: str) -> bool:
+        return any(
+            job["project_id"] == project_id and job["config"].get("type") != "export"
+            for jobs in (self.active_jobs, self.queued_jobs)
+            for job in jobs.values()
+        )
 
     async def cancel_export_job(self, project_id: str, run_id: str) -> Dict[str, Any]:
         run_id = str(run_id or "").strip()
@@ -258,6 +343,7 @@ class Orchestrator:
         # Runtime configuration
         runtime = config.get("runtime", "local")
         runtime_config = config.get("runtime_config", {})
+        gpu_memory = job.get("gpu_memory")
         
         script_path = ""
         script_args = []
@@ -324,6 +410,8 @@ class Orchestrator:
 
              gpu_devices = config.get("gpu_devices")
              device = config.get("device")
+             if gpu_memory:
+                 script_args.extend(["--cuda-device-uuids", ",".join(gpu["uuid"] for gpu in gpu_memory["devices"])])
              if isinstance(device, str) and device.strip():
                  script_args.extend(["--device", device.strip()])
              elif isinstance(gpu_devices, list) and gpu_devices:
@@ -436,6 +524,10 @@ class Orchestrator:
                                 f_metrics.flush()
                             elif event_type == "train/started" and payload.get("metrics_source") == "runner":
                                 saw_vf_metrics = True
+                                if gpu_memory:
+                                    # The runner uses indices inside CUDA_VISIBLE_DEVICES;
+                                    # keep the selected host GPUs in the desktop run details.
+                                    payload["config"] = {**(payload.get("config") or {}), **config}
                             elif event_type == "train/failed" and payload.get("error"):
                                 runner_error = str(payload["error"])
 
@@ -853,11 +945,9 @@ class Orchestrator:
         except Exception:
             logger.exception("Could not broadcast failure for run %s", run_id)
 
-    def reconcile_stale_runs(self, project_id: Optional[str] = None) -> int:
+    def reconcile_stale_runs(self, project_id: Optional[str] = None, *, restore_queue: bool = False) -> int:
         """
-        Marks orphan runs as failed.
-        A run is orphan when persisted as queued/running but not tracked
-        in memory as queued/active by the current orchestrator instance.
+        Restore persisted training requests at startup and mark interrupted runs as failed.
         """
         now = datetime.now().isoformat()
         known_live = set(self.active_jobs.keys()) | set(self.queued_run_ids)
@@ -871,6 +961,7 @@ class Orchestrator:
         ]
 
         repaired = 0
+        restored_jobs = []
         for pid in project_ids:
             runs_root = os.path.join(projects_root, pid, "runs")
             if not os.path.isdir(runs_root):
@@ -886,11 +977,23 @@ class Orchestrator:
                     continue
 
                 status = str(data.get("status", "")).lower()
-                if status not in {"queued", "running"}:
+                if status not in {"queued", "starting", "running"}:
                     continue
 
                 run_id = data.get("id") or run_dir_name
                 if run_id in known_live:
+                    continue
+
+                queued_at = data.get("queued_at")
+                if restore_queue and status == "queued" and queued_at:
+                    restored_jobs.append({
+                        "project_id": pid,
+                        "run_id": run_id,
+                        "name": data.get("name"),
+                        "config": data.get("config") or {},
+                        "queued_at": queued_at,
+                        "gpu_memory": data.get("gpu_memory"),
+                    })
                     continue
 
                 previous = status
@@ -905,6 +1008,10 @@ class Orchestrator:
                 except Exception:
                     continue
 
+        for job in sorted(restored_jobs, key=lambda item: (item["queued_at"], item["run_id"])):
+            self._enqueue_job(job)
+        if restored_jobs:
+            logger.info("Restored %d queued trainings.", len(restored_jobs))
         if repaired > 0:
             logger.warning(f"Reconciled {repaired} stale runs.")
         return repaired

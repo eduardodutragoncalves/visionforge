@@ -53,6 +53,22 @@ def get_training_accelerators() -> tuple[bool, list[CudaDevice]]:
     return is_mps_available(torch), devices
 
 
+def get_training_cuda_uuids() -> dict[int, str]:
+    try:
+        import torch
+    except (ImportError, OSError):
+        return {}
+    if not torch.cuda.is_available():
+        return {}
+
+    uuids = {}
+    for index in range(torch.cuda.device_count()):
+        uuid = getattr(torch.cuda.get_device_properties(index), "uuid", None)
+        if uuid:
+            uuids[index] = str(uuid)
+    return uuids
+
+
 def resolve_training_device(
     requested: str | None, *, cuda_available: bool, mps_available: bool
 ) -> str:

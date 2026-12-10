@@ -10,6 +10,7 @@ from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import paths, manifests
 from engine.core.events import manager
 from engine.core.tasks import spawn
+from engine.orchestrator.core import orchestrator
 from engine.services.sqlite_cache_service import sqlite_cache_service
 
 logger = logging.getLogger("VisionForge.Projects")
@@ -204,6 +205,8 @@ async def get_project(project_id: str):
 
 @router.delete("/projects/{project_id}")
 async def delete_project(project_id: str):
+    if orchestrator.has_project_training(project_id):
+        raise HTTPException(status_code=409, detail="This project has a queued or running training.")
     project_dir = paths.get_project_dir(project_id).resolve()
     projects_root = paths.get_projects_root().resolve()
     if not project_dir.exists():

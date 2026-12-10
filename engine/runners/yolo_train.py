@@ -54,6 +54,7 @@ def main():
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--model", type=str, default="yolov8n.pt")
     parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--cuda-device-uuids", type=str, default=None)
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--split-train", type=float, default=None)
     parser.add_argument("--split-val", type=float, default=None)
@@ -74,6 +75,8 @@ def main():
 
     if sys.platform == "darwin":
         os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+    if args.cuda_device_uuids:
+        os.environ["CUDA_VISIBLE_DEVICES"] = args.cuda_device_uuids
     try:
         import torch
         from ultralytics import YOLO
@@ -81,9 +84,18 @@ def main():
         emit_event("train/failed", {"error": "Ultralytics/Torch not installed"})
         sys.exit(1)
 
-    requested_device = args.device or "auto"
+    configured_device = args.device or "auto"
+    requested_device = configured_device
+    cuda_available = torch.cuda.is_available()
+    if args.cuda_device_uuids:
+        device_count = len(args.cuda_device_uuids.split(","))
+        if not cuda_available or torch.cuda.device_count() != device_count:
+            emit_event("train/failed", {"error": "The CUDA GPUs configured for this training are not available."})
+            sys.exit(1)
+        # The visibility mask gives the selected GPUs new local indices.
+        requested_device = ",".join(str(index) for index in range(device_count))
     args.device = resolve_training_device(
-        requested_device, cuda_available=torch.cuda.is_available(), mps_available=is_mps_available(torch)
+        requested_device, cuda_available=cuda_available, mps_available=is_mps_available(torch)
     )
     emit_event("train/started", {
         "run_id": args.run_id,
@@ -94,7 +106,7 @@ def main():
     })
     emit_event("train/logs", {
         "level": "INFO",
-        "message": f"Training device: {args.device} (requested: {requested_device}).",
+        "message": f"Training device: {args.device} (requested: {configured_device}).",
     })
 
     # 1. Prepare Dataset
