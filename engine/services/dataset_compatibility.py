@@ -10,6 +10,7 @@ contract per task, so compatibility is decided per task, not per model size.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,32 @@ def _plural(count: int, noun: str) -> str:
     return f"{count:,} {noun}{'' if count == 1 else 's'}"
 
 
+def usable_box(box: dict, class_ids: set) -> bool:
+    try:
+        width, height = float(box.get("w") or 0), float(box.get("h") or 0)
+        return box.get("class_id") in class_ids and all(math.isfinite(value) and value > 0 for value in (width, height))
+    except (TypeError, ValueError):
+        return False
+
+
+def select_detection_images(images: list[dict], class_ids: set) -> list[dict]:
+    labeled = [image for image in images if any(usable_box(box, class_ids) for box in image.get("boxes") or [])]
+    return [image for image in labeled if image.get("detection_done")] or labeled
+
+
+def check_project_compatibility(project_id: str, version_id: str | None = None) -> dict[str, Any]:
+    from engine.services.dataset_service import dataset_service
+    from engine.services.dataset_version_service import dataset_version_service
+
+    dataset = dataset_service.get_dataset(project_id)
+    if version_id:
+        if dataset.get("task") != "classification":
+            raise ValueError("Dataset versions are available for classification projects.")
+        selected_ids = dataset_version_service.resolve_selected_image_ids(project_id, version_id) or set()
+        dataset = {**dataset, "images": [image for image in dataset.get("images", []) if image.get("id") in selected_ids]}
+    return check_compatibility(dataset)
+
+
 def check_compatibility(dataset: dict[str, Any]) -> dict[str, Any]:
     task = dataset.get("task") or "classification"
     classes = dataset.get("classes") or []
@@ -54,24 +81,26 @@ def check_compatibility(dataset: dict[str, Any]) -> dict[str, Any]:
     trainable = 0
     annotations = 0
     unknown_annotations = 0
+    split_counts = None
 
     if task == "detection":
-        # Same selection as the trainer: reviewed images if any, else images with boxes.
-        reviewed = [image for image in on_disk if image.get("detection_done")]
-        selected = reviewed or [image for image in on_disk if image.get("boxes")]
+        selected = select_detection_images(on_disk, class_ids)
+        reviewed = any(image.get("detection_done") for image in selected)
         degenerate = 0
-        for image in selected:
+        selected_ids = {image["id"] for image in selected}
+        for image in on_disk:
             seen = set()
             for box in image.get("boxes") or []:
-                if box["class_id"] not in class_ids:
+                if box.get("class_id") not in class_ids:
                     unknown_annotations += 1
                     continue
-                if float(box.get("w") or 0) <= 0 or float(box.get("h") or 0) <= 0:
+                if not usable_box(box, class_ids):
                     degenerate += 1
                     continue
-                annotations += 1
-                per_class[box["class_id"]]["annotations"] += 1
-                seen.add(box["class_id"])
+                if image["id"] in selected_ids:
+                    annotations += 1
+                    per_class[box["class_id"]]["annotations"] += 1
+                    seen.add(box["class_id"])
             for class_id in seen:
                 per_class[class_id]["images"] += 1
         trainable = len(selected)
@@ -91,6 +120,11 @@ def check_compatibility(dataset: dict[str, Any]) -> dict[str, Any]:
                 "training, because other images are.",
             ))
         explicit = {image.get("split") for image in selected} & {"train", "val", "test"}
+        if explicit:
+            split_counts = {"train": 0, "val": 0, "test": 0}
+            for image in selected:
+                split = image.get("split")
+                split_counts[split if split in split_counts else "train"] += 1
         if explicit and "val" not in explicit:
             issues.append(_issue("warning", "no_validation_split",
                                  "No image is assigned to validation; the training images will be reused to validate."))
@@ -170,4 +204,5 @@ def check_compatibility(dataset: dict[str, Any]) -> dict[str, Any]:
             for entry in classes
         ],
         "issues": issues,
+        "split_counts": split_counts,
     }

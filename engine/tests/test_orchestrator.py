@@ -77,6 +77,29 @@ async def test_dummy_training_job_runs_end_to_end(client, project, events):
     assert "Epoch 2/2" in logs
 
 
+async def test_stopping_local_training_waits_for_worker_exit(client, project, events):
+    from engine.orchestrator import orchestrator
+
+    project_id = project["id"]
+    job = _queued_job(client, project_id, framework="dummy", epochs=60)
+    run_id = job["run_id"]
+    task = asyncio.create_task(orchestrator._run_job_guarded(job))
+    try:
+        for _ in range(200):
+            if orchestrator.can_stop_training(project_id, run_id):
+                break
+            await asyncio.sleep(0.01)
+        assert await orchestrator.request_training_stop(run_id)
+        await asyncio.wait_for(task, timeout=10)
+        assert _run_status(project_id, run_id) == "stopped"
+        assert "train/stopped" in _names(events)
+        assert not orchestrator.can_stop_training(project_id, run_id)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_training_without_a_dataset_reports_failure_to_the_ui(client, project, events):
     """Regression: only an untagged `train/logs` line was sent -- the desktop drops
     log events without a run_id, and with no `train/failed` the run stayed on

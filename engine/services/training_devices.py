@@ -58,12 +58,16 @@ def get_training_cuda_uuids() -> dict[int, str]:
         import torch
     except (ImportError, OSError):
         return {}
-    if not torch.cuda.is_available():
+    get_properties = getattr(torch.cuda, "get_device_properties", None)
+    if not torch.cuda.is_available() or get_properties is None:
         return {}
 
     uuids = {}
     for index in range(torch.cuda.device_count()):
-        uuid = getattr(torch.cuda.get_device_properties(index), "uuid", None)
+        try:
+            uuid = getattr(get_properties(index), "uuid", None)
+        except (OSError, RuntimeError):
+            continue
         if uuid:
             uuids[index] = str(uuid)
     return uuids

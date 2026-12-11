@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 from engine.db.repositories.dataset_repository import dataset_repository
 from engine.io import manifests
 from engine.io import paths as vf_paths
+from engine.services.dataset_compatibility import select_detection_images
 from engine.services.training_devices import (
     CUDA_MEMORY_ERROR,
     is_cuda_memory_error,
@@ -279,18 +280,10 @@ def main():
         if not valid_images:
             raise ValueError("No valid image files found on disk for detection dataset")
 
-        # Prefer finalized images to avoid training with partially-labeled data.
-        done_images = [image for image in valid_images if bool(image.get("detection_done"))]
-        if done_images:
-            selected_images = done_images
-            selection_reason = "detection_done=true"
-        else:
-            labeled_images = [image for image in valid_images if image.get("boxes")]
-            selected_images = labeled_images if labeled_images else valid_images
-            selection_reason = "images_with_boxes_only" if labeled_images else "all_images_fallback"
-
+        selected_images = select_detection_images(valid_images, {entry["id"] for entry in classes})
+        selection_reason = "reviewed_labels" if any(image.get("detection_done") for image in selected_images) else "labeled_images"
         if not selected_images:
-            raise ValueError("No images available for detection training after filtering")
+            raise ValueError("No images with usable bounding boxes are available for detection training")
 
         # Infer which box coordinate convention is stored in manifest.
         # VisionForge UI stores top-left xywh; YOLO expects center xywh.

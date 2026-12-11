@@ -41,11 +41,11 @@ export const useEngineConnection = () => {
                         const runId = msg.data?.run_id;
                         if (!runId) return;
                         addMetric(runId, msg.data);
-                        setStatus(runId, 'training');
                     } else if (msg.event === 'engine/gpu_stats') {
                         const gpus = (msg.data?.gpus || []).map((gpu: any) => ({
                             index: gpu.index ?? 0,
                             name: gpu.name ?? 'GPU',
+                            uuid: typeof gpu.uuid === 'string' ? gpu.uuid : undefined,
                             utilization: gpu.utilization ?? 0,
                             memoryUsed: gpu.memory_used ?? gpu.memoryUsed ?? 0,
                             memoryTotal: gpu.memory_total ?? gpu.memoryTotal ?? 0,
@@ -83,6 +83,8 @@ export const useEngineConnection = () => {
                         if (msg.data?.run_id) {
                             setStatus(msg.data.run_id, 'failed');
                         }
+                    } else if (msg.event === 'train/stopped') {
+                        if (msg.data?.run_id) setStatus(msg.data.run_id, 'stopped');
                     } else if (msg.event === 'export/started') {
                         window.dispatchEvent(new CustomEvent('vf-export-started', { detail: msg.data }));
                     } else if (msg.event === 'export/progress') {

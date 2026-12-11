@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from engine.api import endpoints, websocket, runs, run_actions, projects, datasets, variants, inference, settings, model_catalog
 from engine.db import bootstrap_database
+from engine.core.version import VISIONFORGE_VERSION
 from engine.services.heartbeat import start_heartbeat_service
 from engine.services.local_deployments import local_deployments
 from engine.orchestrator import orchestrator
@@ -100,7 +101,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="VisionForge Engine",
-    version="0.1.0",
+    version=VISIONFORGE_VERSION,
     lifespan=lifespan
 )
 

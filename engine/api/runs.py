@@ -3,7 +3,6 @@ from pydantic import BaseModel, Field
 from typing import Dict, Any, Optional, List
 import asyncio
 import uuid
-import os
 import shutil
 from datetime import datetime, timezone
 import re
@@ -14,6 +13,8 @@ from engine.orchestrator.gpu_memory import build_gpu_memory_requirement
 from engine.io import paths, manifests
 from engine.services.sqlite_cache_service import sqlite_cache_service
 from engine.services.training_activity import attach_latest_metrics
+from engine.services.dataset_compatibility import check_project_compatibility
+from engine.services.training_monitor import read_run_observations
 
 router = APIRouter()
 
@@ -21,6 +22,8 @@ class CreateRunRequest(BaseModel):
     variant_id: Optional[str] = None
     config: Dict[str, Any] = Field(default_factory=dict)
     min_free_vram_mib: int | None = Field(default=None, gt=0, strict=True)
+    request_id: uuid.UUID | None = None
+    validate_dataset: bool = False
 
 class RunResponse(BaseModel):
     project_id: str
@@ -50,6 +53,41 @@ async def create_run(project_id: str, request: CreateRunRequest):
     if not manifests.manifest_exists(project_manifest):
         raise HTTPException(status_code=404, detail="Project not found")
 
+    identity = (uuid.uuid5(uuid.NAMESPACE_URL, f"visionforge:{project_id}:{request.request_id}").hex
+                if request.request_id else uuid.uuid4().hex[:8])
+    run_id = f"run_{identity}"
+    run_dir = paths.get_run_dir(project_id, run_id)
+    run_manifest = run_dir / "run.json"
+
+    def previous_response():
+        if not request.request_id or not manifests.manifest_exists(run_manifest):
+            return None
+        previous = manifests.load_manifest(run_manifest)
+        threshold = (previous.get("gpu_memory") or {}).get("minimum_mib")
+        if (previous.get("config"), previous.get("variant_id"), threshold) != (
+            request.config, request.variant_id, request.min_free_vram_mib
+        ):
+            raise HTTPException(status_code=409, detail="This submission already exists with a different configuration.")
+        return {"project_id": project_id, "run_id": run_id, "status": previous["status"], "name": previous.get("name")}
+
+    if previous := previous_response():
+        return previous
+    if request.validate_dataset:
+        splits = [request.config.get(f"split_{split}") for split in ("train", "val", "test")]
+        if any(type(value) is not int or not 0 <= value <= 100 for value in splits) or sum(splits) != 100 or splits[0] == 0:
+            raise HTTPException(status_code=400, detail="The dataset split must total 100% with a positive training split.")
+        if request.config.get("target", "local") != "local":
+            raise HTTPException(status_code=400, detail="Training is available on this machine.")
+        try:
+            compatibility = await asyncio.to_thread(
+                check_project_compatibility, project_id, request.config.get("dataset_version_id")
+            )
+        except (ValueError, OSError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        if not compatibility["compatible"]:
+            detail = next(issue["message"] for issue in compatibility["issues"] if issue["level"] == "error")
+            raise HTTPException(status_code=400, detail=detail)
+
     gpu_memory = None
     if request.min_free_vram_mib is not None:
         if request.config.get("framework", "ultralytics") != "ultralytics":
@@ -60,10 +98,11 @@ async def create_run(project_id: str, request: CreateRunRequest):
             )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        if not manifests.manifest_exists(project_manifest):
-            raise HTTPException(status_code=404, detail="Project not found")
-
-    run_id = f"run_{uuid.uuid4().hex[:8]}"
+    if not manifests.manifest_exists(project_manifest):
+        raise HTTPException(status_code=404, detail="Project not found")
+    # Recheck after awaited preflight. Saving and enqueuing run on the same event loop.
+    if previous := previous_response():
+        return previous
     project_name = project_id
     try:
         project_data = manifests.load_manifest(project_manifest)
@@ -73,8 +112,7 @@ async def create_run(project_id: str, request: CreateRunRequest):
     run_name = _build_run_name(project_name, request.config or {})
     queued_at = datetime.now(timezone.utc).isoformat()
 
-    run_dir = os.path.join(orchestrator.workspace_root, "projects", project_id, "runs", run_id)
-    os.makedirs(run_dir, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
     
     run_metadata = {
         "id": run_id,
@@ -82,13 +120,13 @@ async def create_run(project_id: str, request: CreateRunRequest):
         "project_id": project_id,
         "variant_id": request.variant_id,
         "status": "queued",
-        "created_at": datetime.now().isoformat(),
+        "created_at": queued_at,
         "queued_at": queued_at,
         "gpu_memory": gpu_memory,
         "config": request.config
     }
 
-    manifests.save_manifest(Path(run_dir) / "run.json", run_metadata, "run")
+    manifests.save_manifest(run_manifest, run_metadata, "run")
     
     # Submit to Orchestrator
     await orchestrator.submit_job(
@@ -156,6 +194,26 @@ async def get_run(project_id: str, run_id: str):
         raise HTTPException(status_code=404, detail="Run not found")
 
     return manifests.load_manifest(manifest_path)
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/monitor")
+async def monitor_run(project_id: str, run_id: str):
+    run_dir = paths.get_run_dir(project_id, run_id)
+    manifest_path = run_dir / "run.json"
+    if not manifests.manifest_exists(manifest_path):
+        raise HTTPException(status_code=404, detail="Run not found")
+    observations = await asyncio.to_thread(read_run_observations, run_dir)
+    if not manifests.manifest_exists(manifest_path):
+        raise HTTPException(status_code=404, detail="Run not found")
+    queue = orchestrator.get_training_queue(overview=True)
+    jobs = [job for job in [*queue["active"], *queue["pending"]] if job["project_id"] == project_id]
+    return {
+        "run": manifests.load_manifest(manifest_path),
+        "queue_entry": next((job for job in jobs if job["run_id"] == run_id), None),
+        "project_jobs": [{"id": job["run_id"], "name": job["name"]} for job in jobs],
+        "can_stop": orchestrator.can_stop_training(project_id, run_id),
+        **observations,
+    }
 
 @router.delete("/projects/{project_id}/runs/{run_id}")
 async def delete_run(project_id: str, run_id: str):

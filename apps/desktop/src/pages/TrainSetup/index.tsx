@@ -1,5 +1,5 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useState, useEffect, useMemo, useCallback, useRef, type CSSProperties } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
     Activity,
     AlertTriangle,
@@ -8,13 +8,15 @@ import {
     Clock3,
     CopyPlus,
     Cpu,
+    Database,
+    ArrowLeft,
+    ArrowRight,
+    ListChecks,
     Download,
-    Gauge,
     History,
     Layers,
     PlayCircle,
     RefreshCcw,
-    Rocket,
     SlidersHorizontal,
     Trash2
 } from 'lucide-react';
@@ -23,6 +25,7 @@ import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { StatusPill, type StatusType } from '../../components/ui/StatusPill';
+import { TrainingDetails, TrainingHeading, TrainingSectionHeading, VramCards } from '../../components/training/TrainingLayout';
 import { TrainingQueue } from '../../components/training/TrainingQueue';
 import { useEngineStore } from '../../store/engineStore';
 import { useTrainingStore } from '../../store/trainingStore';
@@ -99,7 +102,76 @@ type DatasetVersionResolution = 'any' | 'hd' | 'fhd' | 'qhd' | 'uhd';
 type DatasetTask = 'classification' | 'detection';
 
 type NumericConfigField = 'epochs' | 'img_size';
-type TrainingAccelerators = { mps_available?: boolean; cuda_devices?: Array<{ index: number; name: string }> };
+type Runtime = 'local' | 'conda' | 'docker';
+type TrainingAccelerators = {
+    mps_available?: boolean;
+    cuda_devices?: Array<{ index: number; name: string; uuid?: string | null }>;
+    training_runtimes?: Runtime[];
+};
+type DatasetReport = {
+    task: DatasetTask;
+    compatible: boolean;
+    summary: { images: number; trainable_images: number; annotations: number; classes: number };
+    issues: { level: 'error' | 'warning'; code: string; message: string }[];
+    split_counts?: { train: number; val: number; test: number } | null;
+};
+type SetupMode = 'guided' | 'workspace';
+type SplitValue = number | '';
+type PendingSubmission = {
+    request_id: string;
+    config: Record<string, unknown>;
+    min_free_vram_mib?: number;
+    validate_dataset: true;
+};
+
+const setupSteps = [
+    { title: 'Dataset', detail: 'Images and split' },
+    { title: 'Model', detail: 'Weights and parameters' },
+    { title: 'Compute', detail: 'Device and queue' },
+    { title: 'Review', detail: 'Confirm the run' }
+];
+const runtimeLabels: Record<Runtime, string> = {
+    local: 'Engine Python',
+    conda: 'Conda environment',
+    docker: 'Docker container'
+};
+const splitFields = [
+    { key: 'train', label: 'Train', color: 'var(--workspace-blue)' },
+    { key: 'val', label: 'Validation', color: 'var(--workspace-green)' },
+    { key: 'test', label: 'Test', color: '#b6a2ff' }
+] as const;
+type TrainingDraft = {
+    config: TrainingConfig;
+    runtime: Runtime;
+    runtimeName: string;
+    deviceSelection: string;
+    minFreeVram: string;
+    waitForVram: boolean;
+    splits: SplitValue[];
+    versionId: string;
+    step: number;
+};
+
+function readTrainingDraft(key: string): TrainingDraft | null {
+    try {
+        const value = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+        return value && value.config && Array.isArray(value.splits) && value.splits.length === 3 ? value : null;
+    } catch { return null; }
+}
+
+function readPreference(key: string): string | null {
+    try { return localStorage.getItem(key); } catch { return null; }
+}
+
+function readPendingSubmission(key: string): PendingSubmission | null {
+    try {
+        const pending = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+        return pending && typeof pending.request_id === 'string' && pending.config ? pending : null;
+    } catch { return null; }
+}
+
+const normalizeGpuUuid = (uuid: string) => uuid.trim().toLowerCase().replace(/^gpu-/, '');
+const isPositiveInteger = (value: number | '') => Number.isSafeInteger(value) && Number(value) > 0;
 type HistoryStatusFilter = 'all' | 'running' | 'completed' | 'failed' | 'other';
 type HistoryValidationFilter = 'all' | 'validated' | 'not_validated';
 type HistoryOnnxFilter = 'all' | 'onnx' | 'without_onnx';
@@ -113,13 +185,15 @@ type HistorySortBy =
 
 const isInProgressStatus = (status?: string) => {
     const normalized = String(status || '').toLowerCase();
-    return normalized === 'queued' || normalized === 'running' || normalized === 'starting' || normalized === 'training';
+    return normalized === 'queued' || normalized === 'running' || normalized === 'starting' || normalized === 'training' || normalized === 'stopping';
 };
 
 const getRunStatusMeta = (status?: string): { label: string; pill: StatusType; icon: typeof Clock3 } => {
     const normalized = String(status || '').toLowerCase();
     if (normalized === 'completed') return { label: 'Completed', pill: 'success', icon: CheckCircle2 };
     if (normalized === 'failed' || normalized === 'error') return { label: 'Failed', pill: 'error', icon: AlertTriangle };
+    if (normalized === 'stopping') return { label: 'Stop requested', pill: 'running', icon: Clock3 };
+    if (normalized === 'stopped') return { label: 'Stopped', pill: 'idle', icon: Clock3 };
     if (normalized === 'queued') return { label: 'Queued', pill: 'idle', icon: Clock3 };
     if (isInProgressStatus(normalized)) return { label: 'In progress', pill: 'running', icon: Clock3 };
     return { label: normalized || 'Unknown', pill: 'idle', icon: Activity };
@@ -172,11 +246,17 @@ const parseIntegerInput = (value: string) => {
     return Math.trunc(parsed);
 };
 
-const clampPercentage = (value: number) => Math.max(0, Math.min(100, value));
-
 const BATCH_SIZE_MIN = 16;
 const BATCH_SIZE_MAX = 2048;
 const BATCH_SIZE_STEP = 16;
+const defaultTrainingConfig = {
+    epochs: 50 as number | '',
+    batch_size: BATCH_SIZE_MIN,
+    base_model: 'yolov8n.pt',
+    framework: 'ultralytics',
+    img_size: 640 as number | '',
+};
+type TrainingConfig = typeof defaultTrainingConfig;
 
 const normalizeBatchSize = (value: unknown) => {
     const parsed = Number(value);
@@ -223,35 +303,43 @@ const getRunPrimaryMetric = (run: RunHistoryItem, task: DatasetTask) => {
 
 export const TrainSetup = () => {
     const { projectId } = useParams();
+    return projectId ? <ProjectTrainingSetup key={projectId} projectId={projectId} /> : null;
+};
+
+function ProjectTrainingSetup({ projectId }: { projectId: string }) {
     const navigate = useNavigate();
+    const [searchParams, setSearchParams] = useSearchParams();
+    const draftKey = `visionforge:training-draft:v1:${projectId}`;
+    const [draft] = useState(() => readTrainingDraft(draftKey));
+    const modeKey = `visionforge:training-view:${projectId}`;
+    const pendingKey = `visionforge:training-request:${projectId}`;
     const resetRun = useTrainingStore(state => state.resetRun);
     const gpus = useEngineStore(state => state.gpus);
     const isConnected = useEngineStore(state => state.isConnected);
-    const activeRuns = useTrainingStore(state =>
-        Object.values(state.runs).filter((run) =>
-            run.projectId === projectId &&
-            (run.status === 'starting' || run.status === 'training')
-        )
-    );
-
+    const reviewDialog = useRef<HTMLDialogElement>(null);
+    const setupContent = useRef<HTMLDivElement>(null);
+    const submissionInFlight = useRef(false);
+    const historyRequest = useRef<AbortController | null>(null);
+    const [projectName, setProjectName] = useState<string>();
+    const [mode, setMode] = useState<SetupMode>(() => readPreference(modeKey) === 'workspace' ? 'workspace' : 'guided');
+    const [step, setStep] = useState(draft?.step ?? 0);
     const [loading, setLoading] = useState(false);
-    const [minFreeVram, setMinFreeVram] = useState('8192');
+    const [minFreeVram, setMinFreeVram] = useState(draft?.minFreeVram ?? '8192');
+    const [waitForVram, setWaitForVram] = useState(draft?.waitForVram ?? false);
     const [queueRevision, setQueueRevision] = useState(0);
-    const [submission, setSubmission] = useState<{ message: string; failed: boolean } | null>(null);
-    const [config, setConfig] = useState({
-        epochs: 50,
-        batch_size: BATCH_SIZE_MIN,
-        base_model: 'yolov8n.pt',
-        framework: 'ultralytics',
-        img_size: 640
-    });
+    const [pendingSubmission, setPendingSubmission] = useState(() => readPendingSubmission(pendingKey));
+    const [submission, setSubmission] = useState<{ message: string; failed?: boolean; runId?: string } | null>(null);
+    const [config, setConfig] = useState<TrainingConfig>(draft?.config ?? defaultTrainingConfig);
     const [datasetTask, setDatasetTask] = useState<DatasetTask | null>(null);
-
-    const [target, setTarget] = useState('local');
-    const [runtime, setRuntime] = useState<'local' | 'conda' | 'docker'>('local');
-    const [runtimeName, setRuntimeName] = useState('');
-    const [deviceSelection, setDeviceSelection] = useState('auto');
+    const [datasetReport, setDatasetReport] = useState<{ versionId: string; report: DatasetReport } | null>(null);
+    const [compatibilityError, setCompatibilityError] = useState<string | null>(null);
+    const [compatibilityRevision, setCompatibilityRevision] = useState(0);
+    const [runtime, setRuntime] = useState<Runtime>(draft?.runtime ?? 'local');
+    const [runtimeName, setRuntimeName] = useState(draft?.runtimeName ?? '');
+    const [deviceSelection, setDeviceSelection] = useState(draft?.deviceSelection ?? 'auto');
     const [accelerators, setAccelerators] = useState<TrainingAccelerators | null>(null);
+    const [capabilityError, setCapabilityError] = useState(false);
+    const [capabilityRevision, setCapabilityRevision] = useState(0);
     const [runHistory, setRunHistory] = useState<RunHistoryItem[]>([]);
     const [runOnnxMap, setRunOnnxMap] = useState<Record<string, boolean>>({});
     const [runValidationMap, setRunValidationMap] = useState<Record<string, ValidationSummary>>({});
@@ -264,14 +352,14 @@ export const TrainSetup = () => {
     const [historyValidationFilter, setHistoryValidationFilter] = useState<HistoryValidationFilter>('all');
     const [historyOnnxFilter, setHistoryOnnxFilter] = useState<HistoryOnnxFilter>('all');
     const [historySortBy, setHistorySortBy] = useState<HistorySortBy>('newest');
-    const [splitTrainPct, setSplitTrainPct] = useState(80);
-    const [splitValPct, setSplitValPct] = useState(20);
-    const [splitTestPct, setSplitTestPct] = useState(0);
+    const [splitTrainPct, setSplitTrainPct] = useState<SplitValue>(draft?.splits[0] ?? 80);
+    const [splitValPct, setSplitValPct] = useState<SplitValue>(draft?.splits[1] ?? 20);
+    const [splitTestPct, setSplitTestPct] = useState<SplitValue>(draft?.splits[2] ?? 0);
     const [datasetVersions, setDatasetVersions] = useState<DatasetVersionSummary[]>([]);
     const [datasetVersionsLoading, setDatasetVersionsLoading] = useState(false);
     const [datasetVersionError, setDatasetVersionError] = useState<string | null>(null);
     const [datasetVersionNotice, setDatasetVersionNotice] = useState<string | null>(null);
-    const [selectedDatasetVersionId, setSelectedDatasetVersionId] = useState('');
+    const [selectedDatasetVersionId, setSelectedDatasetVersionId] = useState(draft?.versionId ?? '');
     const [versionName, setVersionName] = useState('');
     const [versionSampleSize, setVersionSampleSize] = useState('');
     const [versionBalanceClasses, setVersionBalanceClasses] = useState(true);
@@ -284,26 +372,32 @@ export const TrainSetup = () => {
         [config.framework]
     );
 
-    const handleConfigNumberChange = useCallback((field: NumericConfigField, rawValue: string, min = 1) => {
-        const parsed = parseIntegerInput(rawValue);
-        if (parsed === null) return;
-        setConfig((prev) => ({ ...prev, [field]: Math.max(min, parsed) }));
-    }, []);
+    const handleConfigNumberChange = (field: NumericConfigField, value: string) => {
+        setConfig(previous => ({ ...previous, [field]: value === '' ? '' : Number(value) }));
+    };
+    const handleSplitChange = (split: typeof splitFields[number]['key'], value: string) => {
+        const update = { train: setSplitTrainPct, val: setSplitValPct, test: setSplitTestPct }[split];
+        update(value === '' ? '' : Number(value));
+    };
 
-    const handleSplitChange = useCallback((split: 'train' | 'val' | 'test', rawValue: string) => {
-        const parsed = parseIntegerInput(rawValue);
-        if (parsed === null) return;
-        const next = clampPercentage(parsed);
-        if (split === 'train') {
-            setSplitTrainPct(next);
-            return;
-        }
-        if (split === 'val') {
-            setSplitValPct(next);
-            return;
-        }
-        setSplitTestPct(next);
-    }, []);
+    const changeMode = (nextMode: SetupMode) => {
+        setMode(nextMode);
+        try { localStorage.setItem(modeKey, nextMode); } catch { /* The current view remains available. */ }
+    };
+
+    const changeStep = (nextStep: number) => {
+        setStep(nextStep);
+        requestAnimationFrame(() => setupContent.current?.querySelector('h2')?.focus());
+    };
+
+    useEffect(() => {
+        const current: TrainingDraft = {
+            config, runtime, runtimeName, deviceSelection, minFreeVram, waitForVram, versionId: selectedDatasetVersionId,
+            splits: [splitTrainPct, splitValPct, splitTestPct], step
+        };
+        try { sessionStorage.setItem(draftKey, JSON.stringify(current)); } catch { /* The in-place draft remains usable. */ }
+    }, [draftKey, config, runtime, runtimeName, deviceSelection, minFreeVram, waitForVram,
+        selectedDatasetVersionId, splitTrainPct, splitValPct, splitTestPct, step]);
 
     const canUseMps = accelerators?.mps_available === true && runtime !== 'docker';
     const cudaDevices = accelerators?.cuda_devices ?? [];
@@ -315,51 +409,79 @@ export const TrainSetup = () => {
         ...cudaDevices.map((gpu) => ({ value: String(gpu.index), label: `GPU ${gpu.index} (${gpu.name})` })),
         ...(cudaDevices.length > 1 ? [{ value: allCudaDevices, label: 'All CUDA GPUs (Data Parallel)' }] : []),
     ];
-    const selectedDevice = deviceOptions.find((option) => option.value === deviceSelection) ?? deviceOptions[0];
-    const gpuDevices = /^\d+(,\d+)*$/.test(selectedDevice.value) ? selectedDevice.value.split(',').map(Number) : [];
+    const selectedDevice = deviceOptions.find((option) => option.value === deviceSelection);
+    const gpuDevices = /^\d+(,\d+)*$/.test(deviceSelection) ? deviceSelection.split(',').map(Number) : [];
+    const runtimeOptions = (accelerators?.training_runtimes ?? ['local'] as Runtime[])
+        .map(value => ({ value, label: runtimeLabels[value] }));
+    const runtimeAvailable = runtimeOptions.some(option => option.value === runtime);
     const minFreeVramMib = Number(minFreeVram);
-    const canWaitForVram = target === 'local' && gpuDevices.length > 0 && config.framework === 'ultralytics';
-    const validVram = Number.isSafeInteger(minFreeVramMib) && minFreeVramMib > 0;
-    const monitoredDevices = selectedDevice.value === 'auto' ? cudaDevices.slice(0, 1) : cudaDevices.filter((gpu) => gpuDevices.includes(gpu.index));
-    const monitoredGpus = gpus.filter((gpu) => monitoredDevices.some((device) => device.index === gpu.index && device.name === gpu.name));
-    const displayMemoryTotal = monitoredGpus.reduce((total, gpu) => total + gpu.memoryTotal, 0);
-    const displayMemoryUsed = monitoredGpus.reduce((total, gpu) => total + gpu.memoryUsed, 0);
-    const memoryPct = displayMemoryTotal > 0 ? Math.min(100, (displayMemoryUsed / displayMemoryTotal) * 100) : 0;
-    const highBatchSize = monitoredGpus.some((gpu) => gpu.memoryTotal > 0 &&
-        (config.batch_size / monitoredGpus.length) * 0.15 > (gpu.memoryTotal / 1024) * 0.8);
+    const selectedGpus = cudaDevices.filter(gpu => gpuDevices.includes(gpu.index));
+    const canWaitForVram = runtimeAvailable && !!selectedDevice && selectedGpus.length > 0
+        && selectedGpus.every(gpu => gpu.uuid) && config.framework === 'ultralytics';
+    const queueWithVram = waitForVram && canWaitForVram;
+    const vramCards = selectedGpus.map(gpu => {
+        const measured = gpus.find(item => item.uuid && gpu.uuid && normalizeGpuUuid(item.uuid) === normalizeGpuUuid(gpu.uuid));
+        const total = measured?.reported?.memoryTotal ? measured.memoryTotal : undefined;
+        const free = total && measured?.reported?.memoryUsed ? Math.max(0, total - measured.memoryUsed) : null;
+        return { id: String(gpu.index), label: `GPU ${gpu.index} · ${gpu.name}`, total, free };
+    });
+    const validVram = isPositiveInteger(minFreeVramMib) && vramCards.every(gpu => gpu.total == null || minFreeVramMib <= gpu.total);
+    const highBatchSize = vramCards.some(gpu => gpu.total && (config.batch_size / vramCards.length) * 0.15 > (gpu.total / 1024) * 0.8);
 
     useEffect(() => {
         if (!isConnected) {
             setAccelerators(null);
+            setCapabilityError(false);
             return;
         }
         const controller = new AbortController();
-        void fetch(`${ENGINE_HTTP_URL}/capabilities`, { signal: controller.signal })
-            .then((response) => response.ok ? response.json() : null)
-            .then((capabilities: TrainingAccelerators | null) => {
+        setCapabilityError(false);
+        void fetch(`${ENGINE_HTTP_URL}/capabilities`, {
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)])
+        })
+            .then((response) => {
+                if (!response.ok) throw new Error('Could not read device capabilities.');
+                return response.json();
+            })
+            .then((capabilities: TrainingAccelerators) => {
                 if (!controller.signal.aborted) setAccelerators(capabilities);
             })
             .catch(() => {
-                if (!controller.signal.aborted) setAccelerators(null);
+                if (!controller.signal.aborted) {
+                    setAccelerators(null);
+                    setCapabilityError(true);
+                }
             });
         return () => controller.abort();
-    }, [isConnected]);
+    }, [isConnected, capabilityRevision]);
 
     useEffect(() => {
-        if (!projectId) return;
-        const loadDatasetTask = async () => {
-            try {
-                const res = await fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/dataset`);
-                if (!res.ok) return;
-                const data = await res.json();
-                const task = data?.task === 'classification' ? 'classification' : 'detection';
-                setDatasetTask(task);
-            } catch {
-                // ignore
-            }
-        };
-        loadDatasetTask();
+        const request = new AbortController();
+        void fetch(`${ENGINE_HTTP_URL}/projects/${projectId}`, { signal: request.signal })
+            .then(response => response.ok ? response.json() : null)
+            .then(project => { if (!request.signal.aborted) setProjectName(project?.name); })
+            .catch(() => { /* The project ID remains the route identifier. */ });
+        return () => request.abort();
     }, [projectId]);
+
+    useEffect(() => {
+        const request = new AbortController();
+        const suffix = selectedDatasetVersionId ? `?version_id=${encodeURIComponent(selectedDatasetVersionId)}` : '';
+        setCompatibilityError(null);
+        setDatasetReport(null);
+        void fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/dataset/compatibility${suffix}`, { signal: request.signal })
+            .then(async response => {
+                const report = await response.json();
+                if (!response.ok) throw new Error(report.detail || 'Could not check the dataset.');
+                if (request.signal.aborted) return;
+                setDatasetTask(report.task === 'classification' || report.task === 'detection' ? report.task : null);
+                setDatasetReport({ versionId: selectedDatasetVersionId, report });
+            })
+            .catch((error: Error) => {
+                if (!request.signal.aborted) setCompatibilityError(error.message);
+            });
+        return () => request.abort();
+    }, [projectId, selectedDatasetVersionId, compatibilityRevision, isConnected]);
 
     const loadDatasetVersions = useCallback(async () => {
         if (!projectId) return;
@@ -374,14 +496,9 @@ export const TrainSetup = () => {
             const payload = await res.json();
             const versions: DatasetVersionSummary[] = Array.isArray(payload?.versions) ? payload.versions : [];
             setDatasetVersions(versions);
-            setSelectedDatasetVersionId((current) => {
-                if (current && versions.some((version) => version.id === current)) return current;
-                return '';
-            });
         } catch (error: any) {
             setDatasetVersionError(error?.message || 'Failed to load dataset versions');
             setDatasetVersions([]);
-            setSelectedDatasetVersionId('');
         } finally {
             setDatasetVersionsLoading(false);
         }
@@ -389,6 +506,7 @@ export const TrainSetup = () => {
 
     useEffect(() => {
         if (!projectId) return;
+        if (datasetTask === null) return;
         if (datasetTask !== 'classification') {
             setDatasetVersions([]);
             setSelectedDatasetVersionId('');
@@ -404,11 +522,21 @@ export const TrainSetup = () => {
         [datasetVersions, selectedDatasetVersionId]
     );
 
-    const splitTotal = splitTrainPct + splitValPct + splitTestPct;
-    const splitValid = splitTotal === 100;
+    const report = datasetReport?.versionId === selectedDatasetVersionId ? datasetReport.report : null;
+    const splitValues = [splitTrainPct, splitValPct, splitTestPct];
+    const splitTotal = splitValues.reduce<number>((sum, value) => sum + Number(value), 0);
+    const splitValid = splitTotal === 100 && Number(splitTrainPct) > 0
+        && splitValues.every(value => Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 100);
+    const datasetValid = report?.compatible === true && Boolean(report.split_counts || splitValid);
+    const modelValid = isPositiveInteger(config.epochs) && isPositiveInteger(config.img_size);
+    const computeValid = Boolean(accelerators && runtimeAvailable && selectedDevice && (!waitForVram || (canWaitForVram && validVram)));
+    const validConfig = datasetValid && modelValid && computeValid;
 
-    const loadHistory = useCallback(async (signal?: AbortSignal) => {
-        if (!projectId) return;
+    const loadHistory = useCallback(async () => {
+        historyRequest.current?.abort();
+        const request = new AbortController();
+        historyRequest.current = request;
+        const { signal } = request;
         setHistoryLoading(true);
         try {
             const [runsRes, variantsRes] = await Promise.all([
@@ -459,34 +587,9 @@ export const TrainSetup = () => {
     }, [projectId]);
 
     useEffect(() => {
-        const request = new AbortController();
-        setRunHistory([]);
-        setRunOnnxMap({});
-        setRunValidationMap({});
-        setHistoryLoaded(false);
-        setHistoryError(null);
-        void loadHistory(request.signal);
-        return () => request.abort();
+        void loadHistory();
+        return () => historyRequest.current?.abort();
     }, [loadHistory]);
-
-    const activeRunItems = useMemo(() => {
-        const map = new Map<string, { id: string; name: string }>();
-        activeRuns.forEach((run) => {
-            map.set(run.runId, {
-                id: run.runId,
-                name: run.name || run.runId.slice(0, 8)
-            });
-        });
-        runHistory
-            .filter((run) => run.status !== 'queued' && isInProgressStatus(run.status))
-            .forEach((run) => {
-                map.set(run.id, {
-                    id: run.id,
-                    name: run.name || run.id.slice(0, 8)
-                });
-            });
-        return Array.from(map.values());
-    }, [activeRuns, runHistory]);
 
     const totalRuns = runHistory.length;
     const runningRuns = runHistory.filter((run) => isInProgressStatus(run.status)).length;
@@ -558,8 +661,9 @@ export const TrainSetup = () => {
         return filtered;
     }, [datasetTask, historyOnnxFilter, historyQuery, historySortBy, historyStatusFilter, historyValidationFilter, runHistory, runOnnxMap, runValidationMap]);
 
-    const applyRunConfig = (run: RunHistoryItem) => {
+    const applyRunConfig = useCallback((run: RunHistoryItem) => {
         const cfg = run?.config || {};
+        setWaitForVram(Boolean(run.gpu_memory));
         if (run.gpu_memory) setMinFreeVram(String(run.gpu_memory.minimum_mib));
         setConfig((prev) => ({
             ...prev,
@@ -569,9 +673,6 @@ export const TrainSetup = () => {
             framework: cfg.framework ?? prev.framework,
             img_size: cfg.img_size ?? prev.img_size
         }));
-        if (cfg.target) {
-            setTarget(cfg.target);
-        }
         if (cfg.runtime === 'local' || cfg.runtime === 'conda' || cfg.runtime === 'docker') {
             setRuntime(cfg.runtime);
         }
@@ -584,17 +685,26 @@ export const TrainSetup = () => {
         }
         const savedGpuDevices = Array.isArray(cfg.gpu_devices) ? cfg.gpu_devices.join(',') : '';
         setDeviceSelection(String(cfg.device ?? (savedGpuDevices || 'auto')));
-        if (typeof cfg.split_train === 'number') {
-            setSplitTrainPct(cfg.split_train);
-        }
-        if (typeof cfg.split_val === 'number') {
-            setSplitValPct(cfg.split_val);
-        }
-        if (typeof cfg.split_test === 'number') {
-            setSplitTestPct(cfg.split_test);
+        const values = [cfg.split_train, cfg.split_val, cfg.split_test];
+        if (values.some(value => typeof value === 'number')) {
+            const numbers = values.map(value => typeof value === 'number' ? value : 0);
+            const scale = numbers.reduce((sum, value) => sum + value, 0) <= 1.5 ? 100 : 1;
+            setSplitTrainPct(Math.round(numbers[0] * scale));
+            setSplitValPct(Math.round(numbers[1] * scale));
+            setSplitTestPct(Math.round(numbers[2] * scale));
         }
         setSelectedDatasetVersionId(typeof cfg.dataset_version_id === 'string' ? cfg.dataset_version_id : '');
-    };
+        setStep(0);
+        setSubmission(null);
+    }, []);
+
+    const sourceRunId = searchParams.get('from');
+    useEffect(() => {
+        if (!sourceRunId || !historyLoaded) return;
+        const source = runHistory.find(run => run.id === sourceRunId);
+        if (source) applyRunConfig(source);
+        setSearchParams({}, { replace: true });
+    }, [sourceRunId, historyLoaded, runHistory, applyRunConfig, setSearchParams]);
 
     const formatMetric = (value: any) => {
         if (typeof value !== 'number') return '—';
@@ -671,12 +781,12 @@ export const TrainSetup = () => {
     }, [datasetTask]);
 
     useEffect(() => {
-        if (modelOptions.length === 0) return;
+        if (!datasetTask || modelOptions.length === 0) return;
         const values = new Set(modelOptions.map((option) => option.value));
         if (!values.has(config.base_model)) {
             setConfig((prev) => ({ ...prev, base_model: modelOptions[0].value }));
         }
-    }, [modelOptions, config.base_model]);
+    }, [modelOptions, config.base_model, datasetTask]);
 
     const handleCreateDatasetVersion = async () => {
         if (!projectId || datasetTask !== 'classification') return;
@@ -744,63 +854,80 @@ export const TrainSetup = () => {
         }
     };
 
-    const handleStart = async (waitForVram: boolean) => {
-        if (!projectId || loading || !splitValid || (waitForVram && (!canWaitForVram || !validVram))) return;
-        setLoading(true);
-        setSubmission(null);
-        const runConfig = {
-            ...config,
-            batch_size: normalizeBatchSize(config.batch_size),
-            task: datasetTask || undefined,
-            target,
-            runtime,
-            dataset_format: datasetFormatForTraining,
-            dataset_version_id: selectedDatasetVersionId || undefined,
-            device: target === 'local' ? selectedDevice.value : 'auto',
-            gpu_devices: target === 'local' ? gpuDevices : [],
-            gpu_mode: target === 'local' && gpuDevices.length > 1 ? 'multi' : 'single',
-            split_train: splitTrainPct,
-            split_val: splitValPct,
-            split_test: splitTestPct,
-            runtime_config: {
-                conda_env: runtime === 'conda' ? runtimeName : undefined,
-                docker_image: runtime === 'docker' ? runtimeName : undefined
+    const rememberSubmission = (pending: PendingSubmission | null) => {
+        setPendingSubmission(pending);
+        try {
+            if (pending) sessionStorage.setItem(pendingKey, JSON.stringify(pending));
+            else sessionStorage.removeItem(pendingKey);
+        } catch { /* A retry in this view retains the same request ID. */ }
+    };
+
+    const handleStart = async () => {
+        if (submissionInFlight.current || (!pendingSubmission && !validConfig)) return;
+        const request: PendingSubmission = pendingSubmission ?? {
+            request_id: crypto.randomUUID(),
+            validate_dataset: true,
+            min_free_vram_mib: queueWithVram ? minFreeVramMib : undefined,
+            config: {
+                ...config,
+                batch_size: normalizeBatchSize(config.batch_size),
+                task: datasetTask,
+                target: 'local',
+                runtime,
+                dataset_format: datasetFormatForTraining,
+                dataset_version_id: selectedDatasetVersionId || undefined,
+                device: deviceSelection,
+                gpu_devices: gpuDevices,
+                gpu_mode: gpuDevices.length > 1 ? 'multi' : 'single',
+                split_train: splitValid ? splitTrainPct : 80,
+                split_val: splitValid ? splitValPct : 20,
+                split_test: splitValid ? splitTestPct : 0,
+                runtime_config: {
+                    conda_env: runtime === 'conda' ? runtimeName.trim() || undefined : undefined,
+                    docker_image: runtime === 'docker' ? runtimeName.trim() || undefined : undefined
+                }
             }
         };
-
+        submissionInFlight.current = true;
+        rememberSubmission(request);
+        setLoading(true);
+        setSubmission(null);
+        reviewDialog.current?.close();
         try {
             const res = await fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/runs`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    config: runConfig,
-                    min_free_vram_mib: waitForVram ? minFreeVramMib : undefined,
-                })
+                body: JSON.stringify(request),
+                signal: AbortSignal.timeout(45000)
             });
-
             const data = await res.json();
             if (!res.ok) {
+                if (res.status < 500) rememberSubmission(null);
                 throw new Error(typeof data.detail === 'string' ? data.detail : 'Could not queue training.');
             }
-            setRunHistory((prev) => [
-                {
-                    id: data.run_id,
-                    name: data.name,
-                    status: 'queued',
-                    created_at: new Date().toISOString(),
-                    config: runConfig,
-                    gpu_memory: waitForVram ? { minimum_mib: minFreeVramMib } : null,
-                },
-                ...prev.filter((run) => run.id !== data.run_id),
-            ]);
-            setQueueRevision((value) => value + 1);
-            setSubmission({ message: 'Training added to the queue.', failed: false });
+            if (typeof data.run_id !== 'string') throw new Error('No run ID was returned.');
+            rememberSubmission(null);
+            setRunHistory(previous => [{
+                id: data.run_id,
+                name: data.name,
+                status: data.status,
+                created_at: new Date().toISOString(),
+                config: request.config,
+                gpu_memory: request.min_free_vram_mib ? { minimum_mib: request.min_free_vram_mib } : null
+            }, ...previous.filter(run => run.id !== data.run_id)]);
+            setQueueRevision(value => value + 1);
+            setSubmission({
+                message: data.status === 'queued' ? 'Training added to the queue.' : 'Training submission confirmed.',
+                runId: data.run_id
+            });
+            void loadHistory();
         } catch (error) {
             setSubmission({
-                message: error instanceof Error ? error.message : 'Could not queue training.',
-                failed: true,
+                message: error instanceof Error ? error.message : 'Could not confirm the training submission.',
+                failed: true
             });
         } finally {
+            submissionInFlight.current = false;
             setLoading(false);
         }
     };
@@ -849,499 +976,406 @@ export const TrainSetup = () => {
         ? 'Compact cards with training and validation accuracy highlights.'
         : 'Compact cards with detection metrics and validation score highlights.';
 
-    return (
-        <div className="train-setup animate-fade-in w-full max-w-none space-y-6 pb-20">
-            <header className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-                <div className="flex items-start gap-3">
-                    <div className="rounded-xl border border-accent-primary/30 bg-accent-primary/10 p-2">
-                        <SlidersHorizontal size={20} className="text-accent-primary" />
-                    </div>
-                    <div>
-                        <h2 className="text-3xl font-bold">Training Configuration</h2>
-                        <p className="text-secondary">Setup experiment hyperparameters for {projectId}</p>
-                    </div>
+    const splitError = !splitValid ? 'Enter whole percentages totaling 100%, with a training split above 0%.' : null;
+    const estimates = splitFields.map(({ key }, index) =>
+        report?.split_counts?.[key] ?? (splitValid && report ? Math.round(report.summary.trainable_images * Number(splitValues[index]) / 100) : null)
+    );
+    const modelLabel = modelOptions.find(option => option.value === config.base_model)?.label ?? config.base_model;
+    const latestRun = runHistory.find(run => isInProgressStatus(run.status)) ?? runHistory[0];
+    const nextStepValid = [datasetValid, modelValid, computeValid, validConfig][step];
+    const queueDisabled = !validConfig || loading || Boolean(pendingSubmission);
+    const taskLabel = datasetTask === 'classification' ? 'Classification' : datasetTask === 'detection' ? 'Object detection' : '—';
+    const splitLabel = report?.split_counts
+        ? 'Imported assignments'
+        : splitValid ? splitValues.map(value => `${value}%`).join(' / ') : 'Needs review';
+    const summaryEntries: [string, string | number][] = [
+        ['Dataset', selectedDatasetVersion?.name ?? (selectedDatasetVersionId ? 'Selected version' : 'Current project dataset')],
+        ['Dataset split', splitLabel], ['Base model', modelLabel],
+        ['Epochs', config.epochs || '—'], ['Batch / image', `${config.batch_size} / ${config.img_size || '—'} px`],
+        ['Training device', selectedDevice?.label ?? 'Device unavailable'],
+        ['Environment', runtimeLabels[runtime]],
+        ...(runtime !== 'local' && runtimeName.trim() ? [['Environment name', runtimeName.trim()] as [string, string]] : []),
+        ['Queue condition', queueWithVram ? `${minFreeVramMib.toLocaleString()} MiB per GPU` : 'Standard queue']
+    ];
+    const datasetHeading = (
+        <TrainingSectionHeading title="Dataset" description="Check eligible images and review how training and validation data will be split." icon={Database}
+            aside={report && <StatusPill status={report.compatible ? 'success' : 'error'} label={report.compatible ? 'Compatible' : 'Needs attention'} />}
+        />
+    );
+    const datasetPanel = (
+        <Card className="training-panel" data-training-step={mode === 'guided' ? 'dataset' : undefined}>
+            {datasetHeading}
+            <div className="training-stack">
+                <div className="training-dataset-banner training-inline">
+                    <div><strong>{projectName ?? 'Project dataset'}</strong><p className="training-muted">{taskLabel} · {datasetFormatForTraining.toUpperCase()}</p></div>
+                    <Link to={`/projects/${projectId}/dataset`} className="btn btn-ghost btn-sm"><ArrowUpRight size={14} /> Open dataset</Link>
                 </div>
-                <StatusPill status="running" label="TRAIN PIPELINE READY" pulsing />
-            </header>
-
-            <div className="grid grid-cols-2 gap-4 xl:grid-cols-5">
-                <Card className="border border-graphite-700/70">
-                    <div className="flex items-center justify-between text-secondary text-xs uppercase tracking-[0.3em]">
-                        <span>History</span>
-                        <History size={14} />
-                    </div>
-                    <div className="mt-2 text-2xl font-mono">{totalRuns}</div>
-                </Card>
-                <Card className="border border-accent-primary/25 bg-accent-primary/5">
-                    <div className="flex items-center justify-between text-secondary text-xs uppercase tracking-[0.3em]">
-                        <span>In progress</span>
-                        <Clock3 size={14} />
-                    </div>
-                    <div className="mt-2 text-2xl font-mono text-accent-primary">{runningRuns}</div>
-                </Card>
-                <Card className="border border-accent-success/25 bg-accent-success/5">
-                    <div className="flex items-center justify-between text-secondary text-xs uppercase tracking-[0.3em]">
-                        <span>Completed</span>
-                        <CheckCircle2 size={14} />
-                    </div>
-                    <div className="mt-2 text-2xl font-mono text-accent-success">{completedRuns}</div>
-                </Card>
-                <Card className="border border-accent-warning/25 bg-accent-warning/5">
-                    <div className="flex items-center justify-between text-secondary text-xs uppercase tracking-[0.3em]">
-                        <span>ONNX ready</span>
-                        <Download size={14} />
-                    </div>
-                    <div className="mt-2 text-2xl font-mono text-accent-warning">{onnxRuns}</div>
-                </Card>
-                <Card className="border border-accent-success/25 bg-accent-success/5">
-                    <div className="flex items-center justify-between text-secondary text-xs uppercase tracking-[0.3em]">
-                        <span>With validation</span>
-                        <CheckCircle2 size={14} />
-                    </div>
-                    <div className="mt-2 text-2xl font-mono text-accent-success">{validatedRuns}</div>
-                </Card>
-            </div>
-
-            {activeRunItems.length > 0 && (
-                <Card className="border border-accent-primary/30 bg-graphite-900/60">
-                    <div className="flex flex-col gap-4">
-                        <div className="flex items-start gap-3">
-                            <div className="rounded-lg border border-accent-primary/30 bg-accent-primary/10 p-2">
-                                <Rocket size={16} className="text-accent-primary" />
-                            </div>
-                            <div>
-                                <div className="text-xs uppercase tracking-[0.4em] text-haze">Trainings in progress</div>
-                                <div className="text-secondary text-sm mt-2">
-                                    Select a running training run to monitor.
-                                </div>
-                            </div>
-                        </div>
+                {compatibilityError ? (
+                    <div className="training-note training-inline" data-tone="error" role="alert">
+                        <span>{compatibilityError}</span>
                         <div className="flex flex-wrap gap-2">
-                            {activeRunItems.map((run) => (
-                                <Button
-                                    key={run.id}
-                                    variant="secondary"
-                                    onClick={() => navigate(`/projects/${projectId}/train/live/${run.id}`)}
-                                >
-                                    <PlayCircle size={14} className="mr-2" />
-                                    Open {run.name}
-                                </Button>
+                            {selectedDatasetVersionId && <Button size="sm" variant="ghost" onClick={() => setSelectedDatasetVersionId('')}>Use current dataset</Button>}
+                            <Button size="sm" variant="secondary" onClick={() => setCompatibilityRevision(value => value + 1)}>Retry</Button>
+                        </div>
+                    </div>
+                ) : !report ? <p className="training-note" role="status">Checking dataset compatibility…</p> : null}
+                {report?.issues.length ? (
+                    <details open={!report.compatible} className="training-note" data-tone={report.compatible ? 'warning' : 'error'}>
+                        <summary className="cursor-pointer">{report.compatible ? 'Dataset warnings' : 'Changes needed before training'}</summary>
+                        <ul className="mt-2 list-disc space-y-1 pl-4">
+                            {report.issues.map(issue => <li key={issue.code}>{issue.message}</li>)}
+                        </ul>
+                    </details>
+                ) : null}
+                <div className="training-inline">
+                    <h3 className="font-semibold">Dataset split</h3>
+                    <span id="training-split-status" aria-live="polite" className={splitError ? 'text-accent-warning text-xs' : 'text-accent-success text-xs'}>
+                        {report?.split_counts ? 'Imported assignments take priority' : splitError ?? `${splitTotal}% · Valid split`}
+                    </span>
+                </div>
+                {!report?.split_counts && <div className="training-splits">
+                    {splitFields.map(({ key, label }, index) => (
+                        <Input key={key} label={`${label} (%)`} aria-describedby="training-split-status" aria-invalid={Boolean(splitError)}
+                            type="number" min={0} max={100} step={1} value={splitValues[index]}
+                            onChange={event => handleSplitChange(key, event.target.value)} />
+                    ))}
+                </div>}
+                {(splitValid || report?.split_counts) && (
+                    <>
+                        <div className="training-meter" aria-hidden="true">
+                            {splitFields.map(({ key, color }, index) => (
+                                <span key={key} className="training-meter-segment"
+                                    style={{ '--split-color': color, width: `${report?.split_counts
+                                        ? 100 * (estimates[index] ?? 0) / Math.max(1, report.summary.trainable_images)
+                                        : splitValues[index]}%` } as CSSProperties} />
                             ))}
                         </div>
-                    </div>
-                </Card>
-            )}
-
-            <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-                <div className="space-y-6 xl:col-span-8">
-                    <Card>
-                        <div className="mb-4 flex items-center gap-3">
-                            <div className="rounded-lg border border-accent-primary/30 bg-accent-primary/10 p-2">
-                                <Layers size={16} className="text-accent-primary" />
-                            </div>
-                            <div>
-                                <h3 className="text-xl font-semibold">Model Parameters</h3>
-                                <p className="text-xs text-secondary uppercase tracking-[0.24em]">Architecture, dimensions and split</p>
-                            </div>
+                        <div className="training-split-legend training-muted">
+                            {splitFields.map(({ key, label, color }, index) => (
+                                <span key={key}><i style={{ '--split-color': color } as CSSProperties} />
+                                    {label} · {estimates[index] === null ? '—' : `${report?.split_counts ? '' : '≈ '}${estimates[index]?.toLocaleString()}`}
+                                </span>
+                            ))}
                         </div>
-                        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-                            <Select
-                                label="Framework"
-                                options={[
-                                    { value: 'ultralytics', label: 'Ultralytics (YOLO)' }
-                                ]}
-                                value={config.framework}
-                                onChange={e => setConfig({ ...config, framework: e.target.value })}
-                            />
-                            <Select
-                                label="Base Model"
-                                options={modelOptions}
-                                value={config.base_model}
-                                onChange={e => setConfig({ ...config, base_model: e.target.value })}
-                            />
-                            <Input
-                                label="Epochs"
-                                type="number"
-                                min={1}
-                                value={config.epochs}
-                                onChange={e => handleConfigNumberChange('epochs', e.target.value, 1)}
-                            />
-                            <Input
-                                label="Image Size"
-                                type="number"
-                                min={1}
-                                value={config.img_size}
-                                onChange={e => handleConfigNumberChange('img_size', e.target.value, 1)}
-                            />
-                            {datasetTask && (
-                                <>
-                                    <Input
-                                        label="Split Train (%)"
-                                        type="number"
-                                        min={0}
-                                        max={100}
-                                        value={splitTrainPct}
-                                        onChange={e => handleSplitChange('train', e.target.value)}
-                                    />
-                                    <Input
-                                        label="Split Val (%)"
-                                        type="number"
-                                        min={0}
-                                        max={100}
-                                        value={splitValPct}
-                                        onChange={e => handleSplitChange('val', e.target.value)}
-                                    />
-                                    <Input
-                                        label="Split Test (%)"
-                                        type="number"
-                                        min={0}
-                                        max={100}
-                                        value={splitTestPct}
-                                        onChange={e => handleSplitChange('test', e.target.value)}
-                                    />
-                                    <div className="md:col-span-2 xl:col-span-3 rounded-lg border border-graphite-700/70 bg-graphite-900 px-3 py-2 text-xs text-secondary">
-                                        Total: {splitTotal}% {splitValid ? '· Configuration valid.' : '· Adjust to 100%.'}
-                                    </div>
-                                    {datasetTask === 'detection' && (
-                                        <div className="md:col-span-2 xl:col-span-3 rounded-lg border border-graphite-700/70 bg-graphite-900 px-3 py-2 text-xs text-secondary">
-                                            Detection split is applied during training. If images already contain explicit split tags, those tags take priority.
-                                        </div>
-                                    )}
-                                </>
-                            )}
-                            <div className="md:col-span-2 xl:col-span-3 rounded-lg border border-graphite-700/70 bg-graphite-900 px-3 py-2 text-xs text-secondary">
-                                Annotation format resolved during training by framework: <span className="text-bone font-semibold uppercase">{datasetFormatForTraining}</span>.
-                            </div>
-                            {datasetTask === 'classification' && (
-                                <div className="md:col-span-2 xl:col-span-3 rounded-lg border border-graphite-700/70 bg-graphite-900 px-3 py-2 text-xs text-secondary">
-                                    YOLOv5u models are available for detection in this Ultralytics release. Classification currently uses YOLOv8, YOLO11 and YOLO26 families.
-                                </div>
-                            )}
-                            {datasetTask === 'classification' && (
-                                <div className="md:col-span-2 xl:col-span-3 rounded-lg border border-accent-primary/25 bg-accent-primary/5 px-3 py-3">
-                                    <div className="flex flex-wrap items-center justify-between gap-2">
-                                        <div className="text-xs uppercase tracking-[0.24em] text-secondary">Dataset versions</div>
-                                        <div className="flex items-center gap-2">
-                                            <Button size="sm" variant="ghost" onClick={loadDatasetVersions} disabled={datasetVersionsLoading}>
-                                                <RefreshCcw size={12} className="mr-1" />
-                                                {datasetVersionsLoading ? 'Refreshing...' : 'Refresh'}
-                                            </Button>
-                                            {selectedDatasetVersionId && (
-                                                <Button
-                                                    size="sm"
-                                                    variant="ghost"
-                                                    className="text-error hover:text-error"
-                                                    onClick={() => handleDeleteDatasetVersion(selectedDatasetVersionId)}
-                                                >
-                                                    <Trash2 size={12} className="mr-1" />
-                                                    Delete selected
-                                                </Button>
-                                            )}
-                                        </div>
-                                    </div>
-
-                                    <div className="mt-3">
-                                        <Select
-                                            label="Training dataset"
-                                            value={selectedDatasetVersionId}
-                                            onChange={(e) => setSelectedDatasetVersionId(e.target.value)}
-                                            options={[
-                                                { value: '', label: 'Default labeled dataset (all images)' },
-                                                ...datasetVersions.map((version) => ({
-                                                    value: version.id,
-                                                    label: `${version.name} (${version.selected_count ?? 0})`
-                                                }))
-                                            ]}
-                                        />
-                                    </div>
-
-                                    <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
-                                        <Input
-                                            label="Version name (optional)"
-                                            placeholder="Balanced FHD sample"
-                                            value={versionName}
-                                            onChange={(e) => setVersionName(e.target.value)}
-                                        />
-                                        <Input
-                                            label="Sample size (optional)"
-                                            type="number"
-                                            min={1}
-                                            value={versionSampleSize}
-                                            onChange={(e) => setVersionSampleSize(e.target.value)}
-                                        />
-                                        <Select
-                                            label="Orientation"
-                                            value={versionOrientation}
-                                            onChange={(e) => setVersionOrientation(e.target.value as DatasetVersionOrientation)}
-                                            options={[
-                                                { value: 'any', label: 'Any orientation' },
-                                                { value: 'landscape', label: 'Landscape only' },
-                                                { value: 'portrait', label: 'Portrait only' },
-                                                { value: 'square', label: 'Square only' }
-                                            ]}
-                                        />
-                                        <Select
-                                            label="Resolution tier"
-                                            value={versionResolution}
-                                            onChange={(e) => setVersionResolution(e.target.value as DatasetVersionResolution)}
-                                            options={[
-                                                { value: 'any', label: 'Any resolution' },
-                                                { value: 'hd', label: 'HD (1280x720)' },
-                                                { value: 'fhd', label: 'Full HD (1920x1080)' },
-                                                { value: 'qhd', label: '2K/QHD (2560x1440)' },
-                                                { value: 'uhd', label: '4K/UHD (3840x2160)' }
-                                            ]}
-                                        />
-                                        <Input
-                                            label="Random seed (optional)"
-                                            type="number"
-                                            min={0}
-                                            value={versionSeed}
-                                            onChange={(e) => setVersionSeed(e.target.value)}
-                                        />
-                                        <label className="flex items-center gap-2 rounded-lg border border-graphite-700/70 bg-graphite-900/70 px-3 py-2 text-sm text-secondary">
-                                            <input
-                                                type="checkbox"
-                                                checked={versionBalanceClasses}
-                                                onChange={(e) => setVersionBalanceClasses(e.target.checked)}
-                                            />
-                                            Balance classes
-                                        </label>
-                                    </div>
-
-                                    <div className="mt-3 flex flex-wrap gap-2">
-                                        <Button
-                                            size="sm"
-                                            variant="secondary"
-                                            onClick={handleCreateDatasetVersion}
-                                            disabled={creatingDatasetVersion}
-                                        >
-                                            {creatingDatasetVersion ? 'Creating...' : 'Create dataset version'}
-                                        </Button>
-                                    </div>
-
-                                    {datasetVersionError && (
-                                        <div className="mt-3 rounded border border-accent-error/40 bg-accent-error/10 px-2 py-2 text-xs text-accent-error">
-                                            {datasetVersionError}
-                                        </div>
-                                    )}
-                                    {datasetVersionNotice && (
-                                        <div className="mt-3 rounded border border-accent-success/35 bg-accent-success/10 px-2 py-2 text-xs text-accent-success">
-                                            {datasetVersionNotice}
-                                        </div>
-                                    )}
-                                    {selectedDatasetVersion && (
-                                        <div className="mt-3 rounded border border-graphite-700/70 bg-graphite-900/70 px-2 py-2 text-xs text-secondary">
-                                            Selected: <span className="text-bone font-semibold">{selectedDatasetVersion.name}</span> ·
-                                            {' '}Images <span className="text-bone font-semibold">{selectedDatasetVersion.selected_count ?? 0}</span>
-                                            {' '}of <span className="text-bone font-semibold">{selectedDatasetVersion.source_count ?? 0}</span>.
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-                        </div>
-                    </Card>
-
-                    <Card>
-                        <div className="mb-4 flex items-center gap-3">
-                            <div className="rounded-lg border border-accent-primary/30 bg-accent-primary/10 p-2">
-                                <Cpu size={16} className="text-accent-primary" />
-                            </div>
-                            <div>
-                                <h3 className="text-xl font-semibold">Compute Settings</h3>
-                                <p className="text-xs text-secondary uppercase tracking-[0.24em]">Local or remote execution</p>
-                            </div>
-                        </div>
-                        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-                            <div className="md:col-span-2 xl:col-span-3 rounded-lg border border-graphite-700/70 bg-graphite-900 px-3 py-3">
-                                <div className="mb-2 flex items-center justify-between">
-                                    <label className="text-sm text-secondary">Batch Size</label>
-                                    <span className="rounded-full border border-accent-primary/45 bg-accent-primary/10 px-2 py-0.5 text-xs font-semibold text-bone">
-                                        {config.batch_size}
-                                    </span>
-                                </div>
-                                <input
-                                    type="range"
-                                    min={BATCH_SIZE_MIN}
-                                    max={BATCH_SIZE_MAX}
-                                    step={BATCH_SIZE_STEP}
-                                    value={normalizeBatchSize(config.batch_size)}
-                                    onChange={(e) => {
-                                        const nextValue = normalizeBatchSize(e.target.value);
-                                        setConfig((prev) => ({ ...prev, batch_size: nextValue }));
-                                    }}
-                                    className="w-full accent-accent-primary"
-                                />
-                                <div className="mt-1 flex items-center justify-between text-[10px] uppercase tracking-[0.2em] text-secondary">
-                                    <span>{BATCH_SIZE_MIN}</span>
-                                    <span>Step {BATCH_SIZE_STEP}</span>
-                                    <span>{BATCH_SIZE_MAX}</span>
-                                </div>
-                            </div>
-                            <Select
-                                label="Execution Target"
-                                options={[
-                                    { value: 'local', label: 'Local Machine' },
-                                    { value: 'runpod', label: 'RunPod Cloud' },
-                                    { value: 'colab', label: 'Google Colab Export' }
-                                ]}
-                                value={target}
-                                onChange={e => setTarget(e.target.value)}
-                            />
-
-                            {target === 'local' && (
-                                <>
-                                    <div className="md:col-span-2 xl:col-span-3 pt-4 border-t border-white/10 mt-2">
-                                        <h4 className="text-sm font-bold mb-2 uppercase tracking-[0.24em] text-secondary">Local Runtime Environment</h4>
-                                    </div>
-                                    <Select
-                                        aria-label="Training Device"
-                                        label="Training Device"
-                                        options={deviceOptions}
-                                        value={selectedDevice.value}
-                                        onChange={e => setDeviceSelection(e.target.value)}
-                                    />
-                                    <Select
-                                        label="Environment Type"
-                                        options={[
-                                            { value: 'local', label: 'System Python (venv)' },
-                                            { value: 'conda', label: 'Anaconda Environment' },
-                                            { value: 'docker', label: 'Docker Container' }
-                                        ]}
-                                        value={runtime}
-                                        onChange={e => setRuntime(e.target.value as 'local' | 'conda' | 'docker')}
-                                    />
-                                    {runtime === 'conda' && (
-                                        <Input
-                                            label="Conda Env Name"
-                                            placeholder="e.g. visionforge"
-                                            value={runtimeName}
-                                            onChange={e => setRuntimeName(e.target.value)}
-                                        />
-                                    )}
-                                    {runtime === 'docker' && (
-                                        <Input
-                                            label="Docker Image"
-                                            placeholder="e.g. ultralytics/ultralytics:latest"
-                                            value={runtimeName}
-                                            onChange={e => setRuntimeName(e.target.value)}
-                                        />
-                                    )}
-                                </>
-                            )}
-                        </div>
-
-                        {highBatchSize && target === 'local' && (
-                            <div className="mt-4 p-3 bg-warning/10 border border-warning/30 rounded text-warning text-sm flex items-center gap-2">
-                                <AlertTriangle size={14} /> High batch size for available VRAM. Reduce it if the run hits a memory error.
-                            </div>
-                        )}
-
-                    </Card>
-                </div>
-
-                <div className="space-y-6 xl:col-span-4">
-                    <Card className="sticky top-6">
-                        <div className="flex items-center gap-3 mb-4">
-                            <div className="rounded-lg border border-accent-primary/30 bg-accent-primary/10 p-2">
-                                <Gauge size={16} className="text-accent-primary" />
-                            </div>
-                            <h3 className="text-lg font-bold">Hardware Status</h3>
-                        </div>
-                        {target === 'local' ? (
-                            <div className="space-y-4">
-                                <div>
-                                    <div className="text-secondary text-xs uppercase tracking-[0.24em]">Training Device</div>
-                                    <div className="font-mono">
-                                        {selectedDevice.value === 'auto' && canUseMps
-                                            ? 'Automatic (Apple GPU)'
-                                            : selectedDevice.label}
-                                    </div>
-                                </div>
-                                {displayMemoryTotal > 0 && <div>
-                                    <div className="text-secondary text-xs uppercase tracking-[0.24em]">VRAM</div>
-                                    <div className="font-mono">{displayMemoryUsed} / {displayMemoryTotal} MB</div>
-                                </div>}
-                                <div className="h-2 bg-gray-800 rounded overflow-hidden mt-1">
-                                    <div
-                                        className="h-full bg-accent-primary"
-                                        style={{ width: `${memoryPct}%` }}
-                                    />
-                                </div>
-                                <div className="text-xs text-secondary uppercase tracking-[0.24em]">{memoryPct.toFixed(1)}% used</div>
-                            </div>
-                        ) : (
-                            <div className="text-secondary italic">
-                                Using remote compute. Local hardware will not be utilized.
-                            </div>
-                        )}
-
-                        <div className="mt-6 rounded-lg border border-graphite-700/70 bg-graphite-900 px-3 py-3 text-xs text-secondary">
-                            <div className="uppercase tracking-[0.24em] mb-1">Quick summary</div>
-                            <div>Model: <span className="text-bone">{config.base_model}</span></div>
-                            <div>Epochs: <span className="text-bone">{config.epochs}</span></div>
-                            <div>Batch: <span className="text-bone">{config.batch_size}</span></div>
-                            {datasetTask === 'classification' && (
-                                <div>
-                                    Dataset version:{' '}
-                                    <span className="text-bone">
-                                        {selectedDatasetVersion?.name || 'Default labeled dataset'}
-                                    </span>
-                                </div>
-                            )}
-                        </div>
-
-                        <div className="mt-8 space-y-3 border-t border-white/10 pt-6">
-                            <Button
-                                variant="primary"
-                                className="w-full h-12 text-lg"
-                                onClick={() => void handleStart(false)}
-                                disabled={loading || !splitValid}
-                            >
-                                <Rocket size={16} className="mr-2" />
-                                {loading ? 'Queueing…' : 'Start Training'}
-                            </Button>
-                            {target === 'local' && (
-                                <div className="space-y-2">
-                                    <Input
-                                        label="Minimum free VRAM per GPU (MiB)"
-                                        aria-label="Minimum free VRAM per GPU (MiB)"
-                                        type="number"
-                                        min={1}
-                                        step={1}
-                                        value={minFreeVram}
-                                        disabled={!canWaitForVram || loading}
-                                        onChange={(event) => setMinFreeVram(event.target.value)}
-                                    />
+                    </>
+                )}
+                {!splitError && !report?.split_counts && (
+                    <p className="training-muted">
+                        {splitValPct === 0 ? 'The trainer can reuse training images for validation when no validation split is configured.'
+                            : 'Counts are estimates. The Engine assigns images when the run starts.'}
+                    </p>
+                )}
+                {datasetTask === 'classification' && (
+                    <div className="training-note">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h3 className="text-sm font-semibold">Dataset versions</h3>
+                            <div className="flex items-center gap-2">
+                                <Button size="sm" variant="ghost" onClick={loadDatasetVersions} disabled={datasetVersionsLoading}>
+                                    <RefreshCcw size={12} className="mr-1" />
+                                    {datasetVersionsLoading ? 'Refreshing...' : 'Refresh'}
+                                </Button>
+                                {selectedDatasetVersionId && (
                                     <Button
-                                        type="button"
-                                        variant="secondary"
-                                        className="w-full"
-                                        onClick={() => void handleStart(true)}
-                                        disabled={loading || !splitValid || !canWaitForVram || !validVram}
+                                        size="sm"
+                                        variant="ghost"
+                                        className="text-error hover:text-error"
+                                        onClick={() => handleDeleteDatasetVersion(selectedDatasetVersionId)}
                                     >
-                                        Start when VRAM is available
+                                        <Trash2 size={12} className="mr-1" />
+                                        Delete selected
                                     </Button>
-                                    {!canWaitForVram && <p className="text-xs text-secondary">Select a CUDA GPU to wait for free VRAM.</p>}
-                                </div>
-                            )}
-                            {submission && (
-                                <div className={`text-sm ${submission.failed ? 'text-error' : 'text-secondary'}`} role={submission.failed ? 'alert' : 'status'}>
-                                    {submission.message}
-                                </div>
-                            )}
+                                )}
+                            </div>
                         </div>
-                    </Card>
+
+                        <div className="mt-3">
+                            <Select
+                                label="Training dataset"
+                                value={selectedDatasetVersionId}
+                                onChange={(e) => setSelectedDatasetVersionId(e.target.value)}
+                                options={[
+                                    { value: '', label: 'Current labeled dataset' },
+                                        ...(selectedDatasetVersionId && !selectedDatasetVersion ? [{
+                                            value: selectedDatasetVersionId, label: 'Selected version (unavailable)'
+                                        }] : []),
+                                    ...datasetVersions.map((version) => ({
+                                        value: version.id,
+                                        label: `${version.name} (${version.selected_count ?? 0})`
+                                    }))
+                                ]}
+                            />
+                        </div>
+
+                        <details className="mt-3">
+                            <summary className="cursor-pointer font-semibold">New dataset version</summary>
+                            <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                                <Input
+                                    label="Version name (optional)"
+                                    placeholder="Balanced FHD sample"
+                                    value={versionName}
+                                    onChange={(e) => setVersionName(e.target.value)}
+                                />
+                                <Input
+                                    label="Sample size (optional)"
+                                    type="number"
+                                    min={1}
+                                    value={versionSampleSize}
+                                    onChange={(e) => setVersionSampleSize(e.target.value)}
+                                />
+                                <Select
+                                    label="Orientation"
+                                    value={versionOrientation}
+                                    onChange={(e) => setVersionOrientation(e.target.value as DatasetVersionOrientation)}
+                                    options={[
+                                        { value: 'any', label: 'Any orientation' },
+                                        { value: 'landscape', label: 'Landscape only' },
+                                        { value: 'portrait', label: 'Portrait only' },
+                                        { value: 'square', label: 'Square only' }
+                                    ]}
+                                />
+                                <Select
+                                    label="Resolution tier"
+                                    value={versionResolution}
+                                    onChange={(e) => setVersionResolution(e.target.value as DatasetVersionResolution)}
+                                    options={[
+                                        { value: 'any', label: 'Any resolution' },
+                                        { value: 'hd', label: 'HD (1280x720)' },
+                                        { value: 'fhd', label: 'Full HD (1920x1080)' },
+                                        { value: 'qhd', label: '2K/QHD (2560x1440)' },
+                                        { value: 'uhd', label: '4K/UHD (3840x2160)' }
+                                    ]}
+                                />
+                                <Input
+                                    label="Random seed (optional)"
+                                    type="number"
+                                    min={0}
+                                    value={versionSeed}
+                                    onChange={(e) => setVersionSeed(e.target.value)}
+                                />
+                                <label className="flex items-center gap-2 rounded-lg border border-graphite-700/70 bg-graphite-900/70 px-3 py-2 text-sm text-secondary">
+                                    <input
+                                        type="checkbox"
+                                        checked={versionBalanceClasses}
+                                        onChange={(e) => setVersionBalanceClasses(e.target.checked)}
+                                    />
+                                    Balance classes
+                                </label>
+                            </div>
+
+                            <div className="mt-3 flex flex-wrap gap-2">
+                                <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={handleCreateDatasetVersion}
+                                    disabled={creatingDatasetVersion}
+                                >
+                                    {creatingDatasetVersion ? 'Creating...' : 'Create dataset version'}
+                                </Button>
+                            </div>
+                        </details>
+
+                        {datasetVersionError && (
+                            <div className="mt-3 rounded border border-accent-error/40 bg-accent-error/10 px-2 py-2 text-xs text-accent-error">
+                                {datasetVersionError}
+                            </div>
+                        )}
+                        {datasetVersionNotice && (
+                            <div className="mt-3 rounded border border-accent-success/35 bg-accent-success/10 px-2 py-2 text-xs text-accent-success">
+                                {datasetVersionNotice}
+                            </div>
+                        )}
+                    </div>
+                )}
+            </div>
+        </Card>
+    );
+
+    const modelPanel = (
+        <Card className="training-panel" data-training-step={mode === 'guided' ? 'model' : undefined}>
+            <TrainingSectionHeading title="Model" icon={Layers} description="Choose base weights and set the training parameters." aside={<StatusPill status="idle" label="Ultralytics" />} />
+            <div className="training-stack">
+                <Select label="Base model" options={modelOptions} value={config.base_model}
+                    onChange={event => setConfig(previous => ({ ...previous, base_model: event.target.value }))} />
+                <div className="training-fields">
+                    <Input label="Epochs" type="number" min={1} step={1} value={config.epochs}
+                        error={isPositiveInteger(config.epochs) ? undefined : 'Enter a positive whole number.'}
+                        onChange={event => handleConfigNumberChange('epochs', event.target.value)} />
+                    <Input label="Image size (px)" type="number" min={1} step={1} value={config.img_size}
+                        error={isPositiveInteger(config.img_size) ? undefined : 'Enter a positive whole number.'}
+                        onChange={event => handleConfigNumberChange('img_size', event.target.value)} />
+                </div>
+                <div>
+                    <label htmlFor="training-batch" className="training-inline text-sm text-secondary">Batch size <output htmlFor="training-batch" className="font-semibold text-bone">{config.batch_size}</output></label>
+                    <input id="training-batch" type="range" min={BATCH_SIZE_MIN} max={BATCH_SIZE_MAX} step={BATCH_SIZE_STEP}
+                        value={config.batch_size} onChange={event => setConfig(previous => ({ ...previous, batch_size: normalizeBatchSize(event.target.value) }))}
+                        className="w-full accent-accent-primary" aria-describedby="training-batch-hint" />
+                    <p id="training-batch-hint" className="training-muted">Batch size changes in steps of {BATCH_SIZE_STEP}.</p>
                 </div>
             </div>
+        </Card>
+    );
 
-            <TrainingQueue
-                revision={queueRevision}
-                onRunsChanged={loadHistory}
-                onOpenRun={(ownerId, runId) => navigate(`/projects/${ownerId}/train/live/${runId}`)}
+    const computePanel = (
+        <Card className="training-panel" data-training-step={mode === 'guided' ? 'compute' : undefined}>
+            <TrainingSectionHeading title="Compute" icon={Cpu} description="Select the local runtime, device and queue conditions." />
+            <div className="training-stack">
+                <div className="training-fields">
+                    <Select label="Training device" value={deviceSelection}
+                        options={[...deviceOptions, ...(selectedDevice ? [] : [{ value: deviceSelection, label: `${deviceSelection} (unavailable)` }])]}
+                        onChange={event => {
+                            const device = event.target.value;
+                            setDeviceSelection(device);
+                            if (!/^\d+(,\d+)*$/.test(device)) setWaitForVram(false);
+                        }} />
+                    <Select label="Environment" value={runtime}
+                        options={[...runtimeOptions, ...(runtimeAvailable ? [] : [{ value: runtime, label: `${runtimeLabels[runtime]} (unavailable)` }])]}
+                        onChange={event => {
+                            setRuntime(event.target.value as Runtime);
+                            setRuntimeName('');
+                        }} />
+                </div>
+                <p className="training-muted">Devices are detected by the Engine. The selected runtime also needs access to them.</p>
+                {capabilityError ? (
+                    <div className="training-note training-inline" data-tone="error" role="status">
+                        <span>Could not read training devices.</span>
+                        <Button size="sm" variant="secondary" onClick={() => setCapabilityRevision(value => value + 1)}>Retry</Button>
+                    </div>
+                ) : !accelerators ? <p className="training-note" role="status">{isConnected ? 'Checking training devices…' : 'Waiting for the Engine to connect.'}</p> : null}
+                {(!selectedDevice || !runtimeAvailable) && (
+                    <p className="training-note" data-tone="warning">Choose a device and environment available on this machine.</p>
+                )}
+                {runtime !== 'local' && (
+                    <Input label={runtime === 'conda' ? 'Conda environment name' : 'Docker image'}
+                        placeholder={runtime === 'conda' ? 'base' : 'ultralytics/ultralytics:latest'}
+                        value={runtimeName} onChange={event => setRuntimeName(event.target.value)} />
+                )}
+                {(canWaitForVram || waitForVram) && (
+                    <label className="flex items-center gap-2 text-sm">
+                        <input type="checkbox" className="accent-accent-primary" checked={waitForVram}
+                            onChange={event => setWaitForVram(event.target.checked)} />
+                        Wait for free VRAM before starting
+                    </label>
+                )}
+                {waitForVram && !canWaitForVram && (
+                    <p className="training-note" data-tone="warning">Choose identifiable CUDA devices for VRAM scheduling, or clear the wait condition.</p>
+                )}
+                {queueWithVram && (
+                    <>
+                        <Input label="Minimum free VRAM per selected GPU (MiB)" type="number" min={1} step={1} value={minFreeVram}
+                            error={validVram ? undefined : 'Enter a positive whole number within the capacity of every selected GPU.'}
+                            onChange={event => setMinFreeVram(event.target.value)} />
+                        <p className="training-muted">Each selected GPU must reach this threshold. The Engine rechecks memory while the run waits.</p>
+                    </>
+                )}
+                {vramCards.length > 0 && <VramCards readings={vramCards} minimum={queueWithVram && validVram ? minFreeVramMib : null} />}
+                {highBatchSize && <p className="training-note" data-tone="warning">The selected batch may exceed available VRAM. This estimate depends on the model and image size.</p>}
+            </div>
+        </Card>
+    );
+
+    const reviewPanel = (
+        <Card className="training-panel" data-training-step="review">
+            <TrainingSectionHeading title="Review run" icon={CheckCircle2} description="Confirm the configuration the Engine will receive." />
+            <TrainingDetails entries={summaryEntries} />
+            {!validConfig && (
+                <p className="training-note mt-3" data-tone="warning" role="status">Review the dataset, model and compute requirements before submitting.</p>
+            )}
+            <div className="training-actions">
+                <p className="training-muted">Track startup and progress in the monitor after the Engine accepts the run.</p>
+                <Button type="button" onClick={() => void handleStart()} disabled={queueDisabled}>
+                    <PlayCircle size={16} /> {loading ? 'Submitting…' : 'Queue training'}
+                </Button>
+            </div>
+        </Card>
+    );
+
+    return (
+        <div className="training-page">
+            <TrainingHeading title="Training setup" description="Configure the dataset, model and device for a new run." projectName={projectName}
+                actions={<div className="training-tabs" aria-label="Training view">
+                    <button type="button" aria-pressed={mode === 'guided'} onClick={() => changeMode('guided')}><ListChecks size={15} /> Guided setup</button>
+                    <button type="button" aria-pressed={mode === 'workspace'} onClick={() => changeMode('workspace')}><SlidersHorizontal size={15} /> Workspace</button>
+                    {latestRun && <Link to={`/projects/${projectId}/train/live/${latestRun.id}`}><Activity size={15} /> Monitor</Link>}
+                </div>}
             />
-
-            <Card>
+            <div className="training-facts">
+                {([
+                    [Database, 'Trainable images', report?.summary.trainable_images.toLocaleString() ?? '—'],
+                    [Layers, 'Dataset classes', report?.summary.classes.toLocaleString() ?? '—'],
+                    [Cpu, 'Execution target', 'This machine']
+                ] as const).map(([Icon, label, value]) => (
+                    <div className="training-fact" key={label}>
+                        <span className="training-icon"><Icon size={19} aria-hidden="true" /></span>
+                        <div><small className="training-muted">{label}</small><strong>{value}</strong></div>
+                    </div>
+                ))}
+            </div>
+            {(submission || pendingSubmission) && (
+                <div className="training-note training-inline" data-tone={submission?.failed ? 'error' : submission?.runId ? 'success' : undefined} role="status">
+                    <div>
+                        {loading ? 'Submitting training to the Engine…' : submission?.message ?? 'This submission is waiting for confirmation.'}
+                        {pendingSubmission && !loading && <p className="training-muted">Check the previous request before submitting another run.</p>}
+                    </div>
+                    {submission?.runId && <Link className="btn btn-primary btn-sm" to={`/projects/${projectId}/train/live/${submission.runId}`}><Activity size={14} /> Follow run</Link>}
+                    {pendingSubmission && !loading && <Button onClick={() => void handleStart()} size="sm" variant="secondary">Check submission</Button>}
+                </div>
+            )}
+            <div className="training-layout">
+                <div className="training-stack" ref={setupContent}>
+                    {mode === 'guided' ? (
+                        <>
+                            <nav className="training-steps" aria-label="Training setup steps">
+                                {setupSteps.map(({ title, detail }, index) => (
+                                    <button type="button" key={title} className="training-step"
+                                        aria-current={index === step ? 'step' : undefined} onClick={() => changeStep(index)}>
+                                        <span className="training-step-marker" aria-hidden="true">
+                                            {index < step && [datasetValid, modelValid, computeValid][index] ? <CheckCircle2 size={15} /> : index + 1}
+                                        </span>
+                                        <span><strong>{title}</strong><small>{detail}</small></span>
+                                    </button>
+                                ))}
+                            </nav>
+                            {[datasetPanel, modelPanel, computePanel, reviewPanel][step]}
+                            <div className="training-inline">
+                                <Button variant="ghost" type="button" disabled={step === 0} onClick={() => changeStep(step - 1)}><ArrowLeft size={15} /> Back</Button>
+                                {step < 3 && <Button type="button" onClick={() => changeStep(step + 1)} disabled={!nextStepValid}>Continue <ArrowRight size={15} /></Button>}
+                            </div>
+                        </>
+                    ) : (
+                        <>
+                            <div className="training-fields training-workspace-panels">
+                                {datasetPanel}
+                                <div className="training-stack">{modelPanel}{computePanel}</div>
+                            </div>
+                        </>
+                    )}
+                </div>
+                <aside className="training-stack" aria-label="Run summary and queue">
+                    <Card className="training-panel">
+                        <TrainingSectionHeading title="Run summary" icon={SlidersHorizontal} />
+                        <TrainingDetails entries={summaryEntries} />
+                        {mode === 'workspace' && (
+                            <div className="training-actions">
+                                <Button type="button" onClick={() => reviewDialog.current?.showModal()} disabled={queueDisabled} className="w-full">
+                                    <PlayCircle size={16} /> Review &amp; queue
+                                </Button>
+                                {!validConfig && <p className="training-muted">Complete the dataset, model and compute settings to continue.</p>}
+                            </div>
+                        )}
+                    </Card>
+                    <TrainingQueue revision={queueRevision} onRunsChanged={loadHistory}
+                        onOpenRun={(ownerId, runId) => navigate(`/projects/${ownerId}/train/live/${runId}`)} />
+                </aside>
+            </div>
+            <dialog ref={reviewDialog} className="training-summary-dialog" aria-labelledby="training-review-title">
+                <h2 id="training-review-title">Review and queue training</h2>
+                <TrainingDetails entries={summaryEntries} />
+                <div className="training-actions">
+                    <Button type="button" variant="secondary" onClick={() => reviewDialog.current?.close()}>Go back</Button>
+                    <Button type="button" onClick={() => void handleStart()} disabled={queueDisabled}>Queue training</Button>
+                </div>
+            </dialog>
+            <Card className="training-panel">
                 <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
                     <div className="flex items-center gap-3">
                         <div className="rounded-lg border border-accent-primary/30 bg-accent-primary/10 p-2">
@@ -1363,6 +1397,11 @@ export const TrainSetup = () => {
                     </Button>
                 </div>
 
+                {historyLoaded && totalRuns > 0 && (
+                    <p className="training-muted mt-2">
+                        {totalRuns} runs · {runningRuns} in progress · {completedRuns} completed · {onnxRuns} ONNX ready · {validatedRuns} with validation
+                    </p>
+                )}
                 {runHistory.length > 0 && (
                     <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-5">
                         <Input
@@ -1578,7 +1617,11 @@ export const TrainSetup = () => {
                                         </div>
 
                                         <div className="mt-auto flex flex-wrap gap-2 pt-0.5">
-                                            <Button size="sm" variant="secondary" onClick={() => applyRunConfig(run)}>
+                                            <Button size="sm" variant="secondary" onClick={() => {
+                                                applyRunConfig(run);
+                                                setupContent.current?.scrollIntoView({ block: 'start' });
+                                                requestAnimationFrame(() => setupContent.current?.querySelector('h2')?.focus());
+                                            }}>
                                                 <CopyPlus size={13} className="mr-1" />
                                                 Duplicate
                                             </Button>
@@ -1586,7 +1629,6 @@ export const TrainSetup = () => {
                                                 size="sm"
                                                 variant="ghost"
                                                 onClick={() => navigate(`/projects/${projectId}/train/live/${run.id}`)}
-                                                disabled={run.status === 'queued'}
                                             >
                                                 <ArrowUpRight size={13} className="mr-1" />
                                                 Open
@@ -1613,4 +1655,4 @@ export const TrainSetup = () => {
             </Card>
         </div>
     );
-};
+}

@@ -36,7 +36,7 @@ def build_gpu_memory_requirement(config: dict, minimum_mib: int) -> GpuMemoryReq
             raise ValueError(f"Could not identify CUDA GPU {index} for VRAM monitoring.")
         uuid = _normalize_uuid(uuid)
         gpu = stats.get(uuid)
-        if gpu and minimum_mib > gpu["memory_total"]:
+        if gpu and gpu.get("memory_total") is not None and minimum_mib > gpu["memory_total"]:
             raise ValueError(f"GPU {index} has only {gpu['memory_total']} MiB of total VRAM.")
         devices.append({"index": index, "uuid": uuid})
     return {"minimum_mib": minimum_mib, "devices": devices}
