@@ -4,7 +4,9 @@
 
 The workflow is local by default. Use your own CPU or GPU, rent compute on Runpod when you need it, or export training to Google Colab or Kaggle and bring the results back into the project.
 
-![VisionForge dashboard showing projects, label coverage, training activity and hardware](docs/screenshots/dashboard.png)
+![Redesigned VisionForge dashboard with project coverage, system performance and GPU inventory](docs/screenshots/dashboard.png)
+
+*The screenshots use an example workspace.*
 
 ## Build, train and deploy
 
@@ -20,13 +22,15 @@ The workflow is local by default. Use your own CPU or GPU, rent compute on Runpo
 
 ![Project cards with dataset size, label coverage, runs and direct navigation to labeling and training](docs/screenshots/projects.png)
 
-![Dataset workspace for reviewing images and annotation coverage](docs/screenshots/dataset.png)
+![Ingest workspace with media upload, labeled archives and online dataset catalogs](docs/screenshots/dataset.png)
 
 In **Ingest**, import mixed folders or multiple videos. Frame extraction uses the chosen interval for each video, and import errors are reported alongside successful files. For detection, **Review suggestions** opens model-assisted annotations for review. **Use model classes** preserves matching annotations and checks for incompatible classes in use. The Football detector provides ball, goalkeeper, player and referee classes.
 
+![Labeling workspace with bounding boxes around soccer players and the ball, plus annotation progress](docs/screenshots/labeling.png)
+
 ### Train locally or use cloud GPUs
 
-![Training Setup with dataset checks, model settings and hardware controls](docs/screenshots/train-setup.png)
+![Training Setup workspace with dataset checks, execution destination and run summary](docs/screenshots/train-setup.png)
 
 - **Local** uses the VisionForge Engine and Ultralytics in system Python, Conda or Docker. Where supported, choose CPU, CUDA or Apple Metal. The training monitor shows the Engine host and which device was requested or reported by the worker.
 - **Runpod** can provision the pod, transfer the dataset, stream training progress, retrieve the results and release the pod. In **Settings → Runpod**, configure the API key, cloud, GPU and SSH access. In **Training → Train on another machine**, choose **Runpod** and review the device, hourly price and estimated compute cost before confirming. The monitor shows observed compute cost and provides separate controls to stop or delete the pod. If your GPU cannot be placed, you can review a compatible alternative. When the app opens, it checks for active pods from the workspace that lack a monitored run.
@@ -42,7 +46,7 @@ Runpod requires an account with credits or an eligible billing setup, API permis
 
 ### Test the same package you plan to ship
 
-![Model registry and deployment targets](docs/screenshots/models.png)
+![Model Deployment workspace with Linux, Windows and Jetson packages and the Run Locally action](docs/screenshots/models.png)
 
 | Deployment target | Package |
 | --- | --- |
