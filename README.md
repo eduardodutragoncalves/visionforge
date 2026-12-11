@@ -57,19 +57,93 @@ Runpod requires an account with credits or an eligible billing setup, API permis
 
 *Runpod screens use a simulated account and sample prices.*
 
+## Deploy to every platform
+
+<p align="center">
+  <img src="docs/assets/platforms/linux.svg" width="44" height="44" alt="Linux">&nbsp;
+  <img src="docs/assets/platforms/windows.svg" width="44" height="44" alt="Windows">&nbsp;
+  <img src="docs/assets/platforms/macos.svg" width="44" height="44" alt="macOS">&nbsp;
+  <img src="docs/assets/platforms/nvidia-jetson.svg" width="44" height="44" alt="NVIDIA Jetson">&nbsp;
+  <img src="docs/assets/platforms/raspberry-pi.svg" width="44" height="44" alt="Raspberry Pi">&nbsp;
+  <img src="docs/assets/platforms/orange-pi.svg" width="44" height="44" alt="Orange Pi">&nbsp;
+  <img src="docs/assets/platforms/generic-edge.svg" width="44" height="44" alt="Generic edge device">
+</p>
+
+<p align="center"><b>One trained model, seven deployment targets.</b><br>
+Pick a model variant and a target in <b>Models</b>. VisionForge exports the model, writes the scripts for that platform and packages everything in a folder and a zip you can copy to the device.</p>
+
+### Desktop and server
+
+<table>
+  <tr>
+    <td align="center" valign="top" width="25%">
+      <img src="docs/assets/platforms/linux.svg" width="56" height="56" alt=""><br>
+      <b>Linux</b><br>
+      Desktop and server<br>Ultralytics → ONNX → ONNX CPU<br>GPU when available · <code>bash</code><br><b>Run Locally</b> from the app
+    </td>
+    <td align="center" valign="top" width="25%">
+      <img src="docs/assets/platforms/windows.svg" width="56" height="56" alt=""><br>
+      <b>Windows</b><br>
+      Desktop and workstation<br>Ultralytics → ONNX → ONNX CPU<br>GPU when available · PowerShell<br><b>Run Locally</b> from the app
+    </td>
+    <td align="center" valign="top" width="25%">
+      <img src="docs/assets/platforms/macos.svg" width="56" height="56" alt=""><br>
+      <b>macOS</b><br>
+      Desktop and laptop<br>ONNX Runtime<br><code>bash</code> scripts<br><b>Run Locally</b> from the app
+    </td>
+  </tr>
+</table>
+
+### Edge devices
+
+<table>
+  <tr>
+    <td align="center" valign="top" width="25%">
+      <img src="docs/assets/platforms/nvidia-jetson.svg" width="56" height="56" alt=""><br>
+      <b>NVIDIA Jetson</b><br>
+      ONNX opset 19<br>JetPack-matched ONNX Runtime GPU<br>L4T ML container<br>Ready for TensorRT conversion
+    </td>
+    <td align="center" valign="top" width="25%">
+      <img src="docs/assets/platforms/raspberry-pi.svg" width="56" height="56" alt=""><br>
+      <b>Raspberry Pi</b><br>
+      ONNX Runtime on CPU<br>Guidance for small models<br>and reduced image sizes
+    </td>
+    <td align="center" valign="top" width="25%">
+      <img src="docs/assets/platforms/orange-pi.svg" width="56" height="56" alt=""><br>
+      <b>Orange Pi</b><br>
+      ONNX Runtime on CPU<br>Linux scripts<br>and HTTP server
+    </td>
+    <td align="center" valign="top" width="25%">
+      <img src="docs/assets/platforms/generic-edge.svg" width="56" height="56" alt=""><br>
+      <b>Generic edge</b><br>
+      Any Linux device<br>with Python 3.8+<br>ONNX Runtime on CPU
+    </td>
+  </tr>
+</table>
+
+### Every package includes
+
+| Part | What it contains |
+| --- | --- |
+| **Model** | The trained weights and an ONNX export (opset 19). The runtime tries the backends in the order shown above and falls back when one is unavailable. |
+| **Scripts for the platform** | `run`, `validate`, `serve`, `example` and `demo`, as `bash` scripts or PowerShell on Windows. |
+| **Environment setup** | Commands for a virtual environment, Conda (`vf_deploy`) or Docker, with the dependencies the target needs. |
+| **HTTP inference server** | `POST /predict` on port `8090` for images and videos, plus an asynchronous job API for long videos. |
+| **Browser demo** | Batch upload, progress, annotated downloads and a confidence threshold, on port `7860`. |
+| **Validation samples** | Sample images and a script that checks the package before you rely on it. |
+| **Integration guide** | Direct execution, Python and HTTP examples, and notes specific to the target hardware. |
+
 ### Test the same package you plan to ship
 
 ![Model Deployment workspace with Linux, Windows and Jetson packages and the Run Locally action](docs/screenshots/models.png)
 
-| Deployment target | Package |
-| --- | --- |
-| **Linux, Windows, macOS** | Desktop packages with platform-specific setup, inference and validation scripts. Use **Run Locally** for a compatible package to open the test interface on your machine. |
-| **NVIDIA Jetson** | ONNX package and JetPack-specific runtime instructions. |
-| **Raspberry Pi, Orange Pi, generic edge** | Edge packages with ONNX inference and deployment instructions. Runtime and acceleration depend on the target hardware. |
+For the Linux, Windows or macOS package that matches your computer, **Run Locally** starts that package's own inference server and opens its demo. The model, runtime and code you test are the ones in the folder you send.
 
-The **Deployment Demo** accepts batches of images and videos, shows inference progress and lets you download annotated outputs. Use **Minimum confidence** to select a threshold from **0% to 100%**. On supported GPUs, choose the device and configure parallel workers. The included **Integration guide** shows direct execution, Python and HTTP examples, and the asynchronous job API for long videos.
+The **Deployment Demo** accepts batches of images and videos, shows inference progress and lets you download annotated outputs. Use **Minimum confidence** to select a threshold from **0% to 100%**. On supported GPUs, choose the device and configure parallel workers.
 
 ![Deployment Demo showing a 60 percent confidence threshold and a completed image and video batch](docs/screenshots/deployment-demo.png)
+
+<sub>Platform icons: Linux, Windows, Apple, NVIDIA and Raspberry Pi glyphs from <a href="https://simpleicons.org">Simple Icons</a> (CC0). The marks belong to their owners and identify supported targets only.</sub>
 
 ## Install VisionForge
 
