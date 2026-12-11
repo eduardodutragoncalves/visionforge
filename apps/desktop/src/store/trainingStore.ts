@@ -15,6 +15,7 @@ export interface MetricPoint {
     execution?: {
         device: string;
         backend: string;
+        source?: 'worker' | 'configuration';
         mps_memory?: { tensor_bytes?: number; driver_bytes?: number; recommended_bytes?: number };
     };
 }

@@ -25,11 +25,13 @@ import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { StatusPill, type StatusType } from '../../components/ui/StatusPill';
-import { TrainingDetails, TrainingHeading, TrainingSectionHeading, VramCards } from '../../components/training/TrainingLayout';
+import {
+    TrainingDetails, TrainingExecution, TrainingHeading, TrainingSectionHeading, VramCards, type TrainingApiStatus
+} from '../../components/training/TrainingLayout';
 import { TrainingQueue } from '../../components/training/TrainingQueue';
 import { useEngineStore } from '../../store/engineStore';
 import { useTrainingStore } from '../../store/trainingStore';
-import { ENGINE_HTTP_URL } from '../../lib/engine';
+import { ENGINE_HTTP_ADDRESS, ENGINE_HTTP_URL } from '../../lib/engine';
 
 interface RunHistoryItem {
     id: string;
@@ -104,6 +106,7 @@ type DatasetTask = 'classification' | 'detection';
 type NumericConfigField = 'epochs' | 'img_size';
 type Runtime = 'local' | 'conda' | 'docker';
 type TrainingAccelerators = {
+    engine_host?: string | null;
     mps_available?: boolean;
     cuda_devices?: Array<{ index: number; name: string; uuid?: string | null }>;
     training_runtimes?: Runtime[];
@@ -338,6 +341,10 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
     const [runtimeName, setRuntimeName] = useState(draft?.runtimeName ?? '');
     const [deviceSelection, setDeviceSelection] = useState(draft?.deviceSelection ?? 'auto');
     const [accelerators, setAccelerators] = useState<TrainingAccelerators | null>(null);
+    const [engineHost, setEngineHost] = useState<string | null>(null);
+    const [engineContact, setEngineContact] = useState<{ status: TrainingApiStatus; time: number | null }>({
+        status: 'checking', time: null
+    });
     const [capabilityError, setCapabilityError] = useState(false);
     const [capabilityRevision, setCapabilityRevision] = useState(0);
     const [runHistory, setRunHistory] = useState<RunHistoryItem[]>([]);
@@ -429,7 +436,31 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
     const highBatchSize = vramCards.some(gpu => gpu.total && (config.batch_size / vramCards.length) * 0.15 > (gpu.total / 1024) * 0.8);
 
     useEffect(() => {
-        if (!isConnected) {
+        const request = new AbortController();
+        let timer: number | undefined;
+        const check = async () => {
+            try {
+                const response = await fetch(`${ENGINE_HTTP_URL}/health`, {
+                    cache: 'no-store', signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)])
+                });
+                if (!response.ok) throw new Error('Health check failed.');
+                if (!request.signal.aborted) setEngineContact({ status: 'reachable', time: Date.now() });
+            } catch {
+                if (!request.signal.aborted) setEngineContact(previous => ({ ...previous, status: 'unavailable' }));
+            } finally {
+                if (!request.signal.aborted) timer = window.setTimeout(() => void check(), 7000);
+            }
+        };
+        void check();
+        return () => {
+            request.abort();
+            if (timer !== undefined) window.clearTimeout(timer);
+        };
+    }, [isConnected]);
+
+    const apiReachable = engineContact.status === 'reachable';
+    useEffect(() => {
+        if (!apiReachable) {
             setAccelerators(null);
             setCapabilityError(false);
             return;
@@ -444,7 +475,10 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
                 return response.json();
             })
             .then((capabilities: TrainingAccelerators) => {
-                if (!controller.signal.aborted) setAccelerators(capabilities);
+                if (!controller.signal.aborted) {
+                    setAccelerators(capabilities);
+                    setEngineHost(capabilities.engine_host?.trim() || null);
+                }
             })
             .catch(() => {
                 if (!controller.signal.aborted) {
@@ -453,7 +487,7 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
                 }
             });
         return () => controller.abort();
-    }, [isConnected, capabilityRevision]);
+    }, [apiReachable, capabilityRevision]);
 
     useEffect(() => {
         const request = new AbortController();
@@ -529,7 +563,8 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
         && splitValues.every(value => Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 100);
     const datasetValid = report?.compatible === true && Boolean(report.split_counts || splitValid);
     const modelValid = isPositiveInteger(config.epochs) && isPositiveInteger(config.img_size);
-    const computeValid = Boolean(accelerators && runtimeAvailable && selectedDevice && (!waitForVram || (canWaitForVram && validVram)));
+    const computeValid = Boolean(apiReachable && isConnected && accelerators && runtimeAvailable && selectedDevice
+        && (!waitForVram || (canWaitForVram && validVram)));
     const validConfig = datasetValid && modelValid && computeValid;
 
     const loadHistory = useCallback(async () => {
@@ -992,6 +1027,7 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
         ['Dataset', selectedDatasetVersion?.name ?? (selectedDatasetVersionId ? 'Selected version' : 'Current project dataset')],
         ['Dataset split', splitLabel], ['Base model', modelLabel],
         ['Epochs', config.epochs || '—'], ['Batch / image', `${config.batch_size} / ${config.img_size || '—'} px`],
+        ['Engine destination', engineHost ? `${engineHost} · ${ENGINE_HTTP_ADDRESS}` : ENGINE_HTTP_ADDRESS],
         ['Training device', selectedDevice?.label ?? 'Device unavailable'],
         ['Environment', runtimeLabels[runtime]],
         ...(runtime !== 'local' && runtimeName.trim() ? [['Environment name', runtimeName.trim()] as [string, string]] : []),
@@ -1217,7 +1253,7 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
 
     const computePanel = (
         <Card className="training-panel" data-training-step={mode === 'guided' ? 'compute' : undefined}>
-            <TrainingSectionHeading title="Compute" icon={Cpu} description="Select the local runtime, device and queue conditions." />
+            <TrainingSectionHeading title="Compute" icon={Cpu} description="Select the Engine runtime, device and queue conditions." />
             <div className="training-stack">
                 <div className="training-fields">
                     <Select label="Training device" value={deviceSelection}
@@ -1240,9 +1276,9 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
                         <span>Could not read training devices.</span>
                         <Button size="sm" variant="secondary" onClick={() => setCapabilityRevision(value => value + 1)}>Retry</Button>
                     </div>
-                ) : !accelerators ? <p className="training-note" role="status">{isConnected ? 'Checking training devices…' : 'Waiting for the Engine to connect.'}</p> : null}
+                ) : !accelerators ? <p className="training-note" role="status">{apiReachable ? 'Checking training devices…' : 'Waiting for the Engine API.'}</p> : null}
                 {(!selectedDevice || !runtimeAvailable) && (
-                    <p className="training-note" data-tone="warning">Choose a device and environment available on this machine.</p>
+                    <p className="training-note" data-tone="warning">Choose a device and environment available on the Engine host.</p>
                 )}
                 {runtime !== 'local' && (
                     <Input label={runtime === 'conda' ? 'Conda environment name' : 'Docker image'}
@@ -1298,11 +1334,18 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
                     {latestRun && <Link to={`/projects/${projectId}/train/live/${latestRun.id}`}><Activity size={15} /> Monitor</Link>}
                 </div>}
             />
+            <TrainingExecution
+                host={engineHost ?? 'Host name unavailable'}
+                requestedDevice={selectedDevice?.label ?? 'Selected device unavailable'}
+                environment={runtimeLabels[runtime]}
+                apiStatus={engineContact.status}
+                eventsConnected={isConnected}
+                lastUpdated={engineContact.time}
+            />
             <div className="training-facts">
                 {([
                     [Database, 'Trainable images', report?.summary.trainable_images.toLocaleString() ?? '—'],
-                    [Layers, 'Dataset classes', report?.summary.classes.toLocaleString() ?? '—'],
-                    [Cpu, 'Execution target', 'This machine']
+                    [Layers, 'Dataset classes', report?.summary.classes.toLocaleString() ?? '—']
                 ] as const).map(([Icon, label, value]) => (
                     <div className="training-fact" key={label}>
                         <span className="training-icon"><Icon size={19} aria-hidden="true" /></span>

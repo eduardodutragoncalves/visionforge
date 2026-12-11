@@ -552,7 +552,7 @@ def main():
             parsed_metrics["loss"] = loss_value
         execution = training_execution_metrics(torch, str(getattr(trainer, "device", "")))
         if execution is not None:
-            parsed_metrics["execution"] = execution
+            parsed_metrics["execution"] = {**execution, "source": "worker"}
         
         # If validation ran
         if hasattr(trainer, "metrics") and trainer.metrics:
@@ -624,7 +624,7 @@ def main():
             if multi_gpu:
                 execution = training_execution_metrics(torch, "cuda:" + args.device)
                 if execution:
-                    parsed_metrics["execution"] = execution
+                    parsed_metrics["execution"] = {**execution, "source": "configuration"}
             validation = [value for key in row if key.startswith("val/") and key.endswith("_loss")
                           and (value := _csv_number(row, key)) is not None]
             if validation:

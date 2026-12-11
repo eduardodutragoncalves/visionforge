@@ -107,6 +107,21 @@ def test_invalid_worker_counts_are_rejected_before_upload(tmp_path, device, work
     assert not list((tmp_path / "demo_uploads").iterdir())
 
 
+@pytest.mark.parametrize("api_url", [None, "http://127.0.0.1:43170"])
+def test_integration_guide_uses_the_current_demo_and_prediction_addresses(tmp_path, api_url):
+    app = deployment_demo.create_demo_app(tmp_path, DummyRuntimes, api_url=api_url)
+    prediction_address = api_url or "http://127.0.0.1:8090"
+    with app.test_client() as client:
+        dashboard = client.get("/", base_url="http://127.0.0.1:43171").get_data(as_text=True)
+        assert "Integrate this deployment" in dashboard
+        assert f"{prediction_address}/predict" in dashboard
+        assert "http://127.0.0.1:43171/api/jobs/JOB_ID" in dashboard
+        assert ("python inference_server.py --host" in dashboard) == (api_url is None)
+        monitor = client.get("/?job=" + "a" * 32).get_data(as_text=True)
+        assert "<body data-monitor>" in monitor
+        assert "Back to demo" in monitor
+
+
 class FrameRuntime:
     """Stand-in predictor that fails if two threads use it at once."""
 

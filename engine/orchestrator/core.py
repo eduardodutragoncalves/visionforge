@@ -7,6 +7,7 @@ import re
 import shutil
 import signal
 from pathlib import Path
+from platform import node
 from typing import Any, Dict, Optional, Set
 from datetime import datetime, timezone
 
@@ -389,7 +390,10 @@ class Orchestrator:
 
         # Update run.json status to running
         started_at = job.get("started_at") or datetime.now(timezone.utc).isoformat()
-        self._update_run_status(run_json_path, "running", {"started_at": started_at})
+        self._update_run_status(run_json_path, "running", {
+            "started_at": started_at,
+            "started_engine_host": node() or None,
+        })
         
         # Broadcast start
         await manager.broadcast("train/started", {

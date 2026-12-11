@@ -13,139 +13,297 @@
             --accent: #194bb9;
             --muted: #52637c;
             --border: #d5ddea;
+            --gap: clamp(9px, 1.5dvh, 20px);
+            --panel-pad: clamp(11px, 1.8dvh, 22px);
+            --top-offset: var(--gap);
         }
         * { box-sizing: border-box; }
         body { margin: 0; }
-        main { width: min(100% - 32px, 1000px); margin: 0 auto; padding: 36px 0 56px; }
-        header { display: flex; align-items: center; gap: 14px; margin-bottom: 26px; }
-        header img { width: 44px; height: 44px; object-fit: contain; border-radius: 10px; background: white; }
-        h1, h2, p { margin: 0; }
-        h1 { font-size: clamp(1.35rem, 4vw, 1.85rem); line-height: 1.2; }
-        header a { display: inline-block; margin-top: 3px; font-size: .85rem; }
+        main {
+            width: 100%;
+            min-height: 100dvh;
+            display: flex;
+            flex-direction: column;
+            gap: var(--gap);
+            padding: var(--gap) clamp(10px, 1.6vw, 30px);
+        }
+        h1, h2, h3, p { margin: 0; }
+        h1 { font-size: clamp(1.35rem, 2.5vw, 1.85rem); line-height: 1.2; overflow-wrap: anywhere; }
+        h2 { font-size: 1.1rem; }
+        h3 { font-size: 1rem; }
         a { color: var(--accent); text-underline-offset: 3px; }
-        button { font: inherit; font-size: .9rem; font-weight: 650; cursor: pointer; }
+        button, select { font: inherit; }
+        button { font-size: .9rem; font-weight: 650; cursor: pointer; }
         button:disabled { opacity: .5; cursor: default; }
-        button:focus-visible, a:focus-visible { outline: 3px solid #6390ef; outline-offset: 3px; }
-        .panel { background: white; border: 1px solid var(--border); border-radius: 16px; }
-        .activity { position: sticky; top: 12px; z-index: 1; margin-bottom: 16px; padding: 17px 20px; border-color: #b5c7e8; box-shadow: 0 3px 12px #1227500d; }
-        .activity-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 16px; align-items: baseline; }
-        .activity h2 { font-size: 1.12rem; }
+        :is(button, a, select, summary):focus-visible { outline: 3px solid #6390ef; outline-offset: 3px; }
+        [hidden] { display: none !important; }
+        .page-header, .page-brand, .page-links {
+            display: flex;
+            align-items: center;
+            gap: 9px 15px;
+        }
+        .page-header { justify-content: space-between; flex-wrap: wrap; padding: 3px 0 8px; border-bottom: 1px solid var(--border); }
+        .page-brand { min-width: 0; }
+        .page-brand img { width: 42px; height: 42px; object-fit: contain; border-radius: 9px; background: white; flex-shrink: 0; }
+        .page-links { flex-wrap: wrap; font-size: .85rem; }
+        .panel { background: white; border: 1px solid var(--border); border-radius: 12px; padding: var(--panel-pad); min-width: 0; }
+        .workspace {
+            flex: 1;
+            display: grid;
+            grid-template-columns: minmax(17rem, 1fr) minmax(0, 2fr);
+            gap: var(--gap);
+            min-width: 0;
+        }
+        .uploads { align-self: start; }
+        .work-results { min-width: 0; display: flex; flex-direction: column; gap: var(--gap); }
+        .activity { z-index: 1; border-color: #b5c7e8; }
+        .activity-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; align-items: baseline; }
         .activity .connection { color: var(--muted); font-size: .8rem; }
         .activity-name { margin-top: 3px; font-size: .9rem; overflow-wrap: anywhere; }
-        .activity-name:empty { display: none; }
-        .activity-info { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 5px 14px; margin-top: 10px; color: var(--muted); font-size: .86rem; }
-        .activity-info strong { color: #15233b; }
-        .activity progress { height: 13px; margin-top: 8px; }
+        .activity-name:empty, .activity-info :empty { display: none; }
+        .activity-info { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-top: 6px; color: var(--muted); font-size: .86rem; }
+        .activity-info strong { color: #15233b; overflow-wrap: anywhere; }
+        .activity progress { height: 9px; margin-top: 7px; }
         .activity[data-state="completed"] h2 { color: #1a6a49; }
         .activity[data-state="failed"] h2 { color: #9f251f; }
-        .uploads { padding: clamp(14px, 3vw, 24px); }
-        .dropzone { border: 2px dashed #9eb8ec; background: #f8fbff; border-radius: 12px; padding: 30px 16px; text-align: center; }
+        .dropzone {
+            border: 2px dashed #9eb8ec;
+            background: #f8fbff;
+            border-radius: 10px;
+            padding: clamp(11px, 2.6dvh, 32px) 12px;
+            text-align: center;
+        }
         .dropzone.dragging { border-color: var(--accent); background: #e7efff; }
-        .dropzone h2 { font-size: 1.18rem; }
-        .dropzone p { color: var(--muted); margin: 7px 0 18px; font-size: .9rem; }
-        .button { border: 1px solid transparent; border-radius: 9px; padding: 9px 14px; }
+        .dropzone p { color: var(--muted); margin: 5px 0 10px; font-size: .9rem; }
+        .button { border: 1px solid transparent; border-radius: 8px; padding: clamp(6px, 1dvh, 9px) 12px; }
         .primary { background: var(--accent); color: white; }
         .primary:hover:enabled { background: #153b8f; }
         .secondary { background: white; border-color: #b5c7e8; color: var(--accent); }
         .secondary:hover { background: #eff5ff; }
-        .device-picker { margin-top: 17px; }
-        .device-controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
-        .device-picker label { display: block; margin-bottom: 5px; font-size: .9rem; font-weight: 650; }
-        .device-picker select { max-width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: white; color: inherit; font: inherit; font-size: .9rem; }
+        .device-picker, .toolbar { margin-top: var(--gap); }
+        .device-controls { display: flex; flex-wrap: wrap; gap: 8px 11px; align-items: end; }
+        .device-controls > div { min-width: 0; max-width: 100%; }
+        .device-picker label { display: block; margin-bottom: 4px; font-size: .86rem; font-weight: 650; }
+        .device-picker select { max-width: 100%; padding: 5px 8px; border: 1px solid var(--border); border-radius: 7px; background: white; color: inherit; font-size: .9rem; }
         .device-picker p { margin-top: 6px; color: var(--muted); font-size: .83rem; }
-        .toolbar { display: flex; gap: 12px; justify-content: space-between; align-items: center; margin-top: 17px; }
-        .summary { color: var(--muted); font-size: .9rem; }
-        .feedback { margin-top: 12px; color: #9f251f; font-size: .9rem; }
-        #queue { margin-top: 18px; display: grid; gap: 11px; }
-        .file { padding: 15px 17px; scroll-margin-top: 180px; }
-        [data-monitor] .file:not([data-state="completed"]) { display: none; }
-        .file-heading { display: flex; gap: 12px; justify-content: space-between; align-items: flex-start; }
-        .file-name { font-size: .98rem; font-weight: 680; overflow-wrap: anywhere; }
-        .file-meta { color: var(--muted); margin-top: 3px; font-size: .8rem; }
+        .toolbar { display: flex; flex-wrap: wrap; gap: 7px 12px; justify-content: space-between; align-items: center; }
+        .summary { color: var(--muted); font-size: .85rem; }
+        .feedback { margin-top: 8px; color: #9f251f; font-size: .9rem; overflow-wrap: anywhere; }
+        .queue-panel { flex: 1; }
+        #queue {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 23rem), 1fr));
+            align-items: start;
+            gap: var(--gap);
+        }
+        #queue:not(:empty) { margin-top: 8px; }
+        .queue-empty { color: var(--muted); font-size: .88rem; margin-top: 6px; }
+        #queue:not(:empty) + .queue-empty { display: none; }
+        .file { background: #f8fbff; border-radius: 9px; padding: clamp(8px, 1.25dvh, 15px); scroll-margin-top: 125px; }
+        .file-heading { display: flex; gap: 8px; justify-content: space-between; align-items: flex-start; }
+        .file-heading > div { min-width: 0; }
+        .file-name { font-size: .96rem; font-weight: 680; overflow-wrap: anywhere; }
+        .file-meta { color: var(--muted); margin-top: 2px; font-size: .79rem; }
         .file-device { color: var(--accent); font-weight: 650; }
         .file-device:not(:empty)::before { content: " · "; color: var(--muted); }
-        .remove { background: none; border: 0; padding: 2px 0 2px 8px; color: var(--accent); }
-        .file-status { display: flex; justify-content: space-between; gap: 8px; margin: 11px 0 5px; font-size: .86rem; }
+        .remove { background: none; border: 0; padding: 2px 0 2px 6px; color: var(--accent); }
+        .file-status { display: flex; justify-content: space-between; gap: 6px; margin: 6px 0 4px; font-size: .84rem; }
         .phase { font-weight: 650; }
-        .details { color: var(--muted); text-align: right; overflow-wrap: anywhere; }
-        .file[data-state="failed"] .phase, .file[data-state="failed"] .details { color: #9f251f; }
+        .details { color: var(--muted); text-align: right; overflow-wrap: anywhere; min-width: 0; }
+        .file[data-state="failed"] :is(.phase, .details) { color: #9f251f; }
         .file[data-state="completed"] .phase { color: #1a6a49; }
-        progress { display: block; width: 100%; height: 10px; accent-color: var(--accent); }
+        progress { display: block; width: 100%; height: 8px; accent-color: var(--accent); }
         progress[value] { appearance: none; border: 0; border-radius: 999px; background: #e4ebf6; overflow: hidden; }
         progress[value]::-webkit-progress-bar { background: #e4ebf6; }
         progress[value]::-webkit-progress-value { background: var(--accent); }
         progress[value]::-moz-progress-bar { background: var(--accent); }
-        progress[hidden], [hidden] { display: none; }
-        .result { margin-top: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
-        .result img, .result video { display: block; max-width: 100%; max-height: 480px; border-radius: 8px; background: #111b2b; }
-        .result a { font-weight: 650; font-size: .88rem; }
+        .result { margin-top: 7px; display: flex; flex-direction: column; align-items: flex-start; gap: 7px; }
+        .result img, .result video { display: block; max-width: 100%; max-height: min(49dvh, 640px); object-fit: contain; border-radius: 7px; background: #111b2b; }
+        .result a { font-weight: 650; font-size: .87rem; }
+        [data-monitor] .workspace { grid-template-columns: minmax(0, 1fr); }
+        [data-monitor] .queue-panel:not(:has(.file[data-state="completed"])), [data-monitor] .file:not([data-state="completed"]) { display: none; }
+        [data-monitor] .queue-panel { flex: 0 1 auto; }
+        [data-monitor] .result :is(img, video) { max-height: min(68dvh, 800px); }
+        .guide { scroll-margin-top: var(--gap); }
+        .guide summary { cursor: pointer; font-size: 1.06rem; font-weight: 700; }
+        .guide summary::marker { color: var(--accent); }
+        .guide-lead { margin: 7px 0 var(--gap); }
+        .guide p, .guide dd { color: var(--muted); font-size: .9rem; line-height: 1.5; overflow-wrap: anywhere; }
+        .guide-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr)); gap: var(--gap); }
+        .guide-card { background: #f8fbff; border: 1px solid var(--border); border-radius: 9px; padding: 11px; min-width: 0; }
+        .guide-card p { margin: 6px 0; }
+        .guide-card pre {
+            background: #15233b;
+            color: #eaf1ff;
+            border-radius: 7px;
+            overflow: auto;
+            padding: 9px 10px;
+            margin: 7px 0;
+            font: .83rem/1.5 ui-monospace, monospace;
+        }
+        .guide-card code { font-family: ui-monospace, monospace; }
+        .guide-card .button { padding-block: 4px; font-size: .82rem; }
+        .guide-card dl { margin: 8px 0 0; }
+        .guide-card dt { font-size: .88rem; font-weight: 650; margin-top: 6px; }
+        .guide-card dd { margin: 1px 0 0; }
+        .guide-feedback { margin-top: 8px; }
+        .guide-feedback:empty { margin: 0; }
+        @media (min-width: 861px) and (min-height: 700px) {
+            .uploads, .activity { position: sticky; top: var(--top-offset); }
+        }
+        @media (max-width: 860px) {
+            .workspace { flex: 0; grid-template-columns: minmax(0, 1fr); }
+            .queue-panel { flex: 0; }
+            .dropzone { padding-block: clamp(9px, 1.7dvh, 19px); }
+            .file { scroll-margin-top: var(--gap); }
+        }
         @media (max-width: 480px) {
-            main { padding-top: 22px; }
-            .activity { position: static; }
-            .toolbar { align-items: stretch; flex-direction: column; }
-            .file-status { align-items: flex-start; flex-direction: column; }
-            .details { text-align: left; }
+            .page-brand img { width: 32px; height: 32px; }
+            .page-links { row-gap: 5px; }
+            .file-status { flex-wrap: wrap; }
+            .details { text-align: start; }
         }
     </style>
 </head>
+{% set demo_address = request.host_url.rstrip('/') %}
+{% set prediction_address = api_url or 'http://127.0.0.1:8090' %}
 <body{% if monitor_only %} data-monitor{% endif %}>
 <main>
-    <header>
-        {% if logo %}<img src="{{ url_for('asset_file', filename=logo) }}" alt="">{% endif %}
-        <div>
+    <header class="page-header">
+        <div class="page-brand">
+            {% if logo %}<img src="{{ url_for('asset_file', filename=logo) }}" alt="">{% endif %}
             <h1>VisionForge Deployment Demo</h1>
-            {% if api_url %}<a href="{{ api_url }}/health" target="_blank" rel="noopener">Local inference API</a>{% endif %}
         </div>
+        <nav class="page-links" aria-label="Deployment links">
+            {% if monitor_only %}<a href="{{ url_for('home') }}">Back to demo</a>{% endif %}
+            {% if api_url %}<a href="{{ api_url }}/health" target="_blank" rel="noopener">Local inference API</a>{% endif %}
+            <a href="#integration" id="open-integration">Integration guide</a>
+        </nav>
     </header>
 
-    <section class="panel activity" id="activity" aria-labelledby="activity-title" hidden>
-        <div class="activity-heading">
-            <h2 id="activity-title" aria-live="polite" aria-atomic="true"></h2>
-            <span class="connection" id="activity-connection"></span>
-        </div>
-        <p class="activity-name" id="activity-name"></p>
-        <div class="activity-info">
-            <strong id="activity-detail"></strong>
-            <span id="activity-device"></span>
-            <span id="activity-time"></span>
-            {% if not monitor_only %}<a id="activity-link" target="_blank" rel="noopener" hidden>Open progress view</a>{% endif %}
-            <a id="activity-result" hidden>View result</a>
-        </div>
-        <progress max="100" aria-label="Current inference progress" id="activity-progress" hidden></progress>
-    </section>
-
-    <section class="panel uploads" aria-labelledby="upload-heading" {% if monitor_only %}hidden{% endif %}>
-        <div class="dropzone" id="dropzone">
-            <h2 id="upload-heading">Drop images and videos here</h2>
-            <p>Add one or more files. You can mix images and videos.</p>
-            <button type="button" class="button secondary" id="choose">Choose files</button>
-            <input type="file" id="files" accept="{{ (image_extensions + video_extensions) | join(',') }}" multiple hidden>
-        </div>
-        <div class="device-picker">
-            <div class="device-controls">
-                <div>
-                    <label for="inference-device">Inference device</label>
-                    <select id="inference-device" aria-describedby="device-hint">
-                        <option value="auto">Automatic</option>
-                    </select>
-                </div>
-                <div id="worker-picker" hidden>
-                    <label for="workers-per-gpu">Workers per GPU</label>
-                    <select id="workers-per-gpu" aria-describedby="device-hint">
-                        <option value="1">1</option>
-                    </select>
-                </div>
+    <div class="workspace">
+        <section class="panel uploads" aria-labelledby="upload-heading" {% if monitor_only %}hidden{% endif %}>
+            <div class="dropzone" id="dropzone">
+                <h2 id="upload-heading">Drop images and videos here</h2>
+                <p>Add one or more files. You can mix images and videos.</p>
+                <button type="button" class="button secondary" id="choose">Choose files</button>
+                <input type="file" id="files" accept="{{ (image_extensions + video_extensions) | join(',') }}" multiple hidden>
             </div>
-            <p id="device-hint" hidden></p>
-        </div>
-        <div class="toolbar">
-            <p class="summary" id="summary" role="status">No files selected</p>
-            <button type="button" class="button primary" id="run" disabled>Run inference</button>
-        </div>
-        <p class="feedback" id="feedback" role="alert" hidden></p>
-    </section>
+            <div class="device-picker">
+                <div class="device-controls">
+                    <div>
+                        <label for="inference-device">Inference device</label>
+                        <select id="inference-device" aria-describedby="device-hint"><option value="auto">Automatic</option></select>
+                    </div>
+                    <div id="worker-picker" hidden>
+                        <label for="workers-per-gpu">Workers per GPU</label>
+                        <select id="workers-per-gpu" aria-describedby="device-hint"><option value="1">1</option></select>
+                    </div>
+                </div>
+                <p id="device-hint" hidden></p>
+            </div>
+            <div class="toolbar">
+                <p class="summary" id="summary" role="status">No files selected</p>
+                <button type="button" class="button primary" id="run" disabled>Run inference</button>
+            </div>
+            <p class="feedback" id="feedback" role="alert" hidden></p>
+        </section>
 
-    <section id="queue" aria-label="Inference queue"></section>
+        <div class="work-results">
+            <section class="panel activity" id="activity" aria-labelledby="activity-title" hidden>
+                <div class="activity-heading">
+                    <h2 id="activity-title" aria-live="polite" aria-atomic="true"></h2>
+                    <span class="connection" id="activity-connection"></span>
+                </div>
+                <p class="activity-name" id="activity-name"></p>
+                <div class="activity-info">
+                    <strong id="activity-detail"></strong>
+                    <span id="activity-device"></span>
+                    <span id="activity-time"></span>
+                    {% if not monitor_only %}<a id="activity-link" target="_blank" rel="noopener" hidden>Open progress view</a>{% endif %}
+                    <a id="activity-result" hidden>View result</a>
+                </div>
+                <progress max="100" aria-label="Current inference progress" id="activity-progress" hidden></progress>
+            </section>
+
+            <section class="panel queue-panel" aria-labelledby="queue-heading">
+                <h2 id="queue-heading">{{ 'Inference result' if monitor_only else 'Inference queue' }}</h2>
+                <div id="queue"></div>
+                {% if not monitor_only %}<p class="queue-empty">No files selected.</p>{% endif %}
+            </section>
+        </div>
+    </div>
+
+    <details class="panel guide" id="integration">
+        <summary>Integrate this deployment</summary>
+        <p class="guide-lead">
+            Run commands from the extracted package after setting up the runtime described in its README.
+            Replace the example file names with paths to your images or videos. On Windows PowerShell, use <code>curl.exe</code> for the cURL examples.
+        </p>
+        <div class="guide-grid">
+            <section class="guide-card" aria-labelledby="direct-heading">
+                <h3 id="direct-heading">Run the model directly</h3>
+                <p>The included Python script runs the model on one image or video and saves the annotated result to <code>example_outputs/</code>.</p>
+                <pre><code id="direct-command">python integration_example.py --source "image.jpg"</code></pre>
+                <button class="button secondary" type="button" data-copy="direct-command" aria-label="Copy direct command">Copy</button>
+                <p>Use an explicit device such as <code>--device cpu</code> for local inference, or leave the package default.</p>
+            </section>
+
+            <section class="guide-card" aria-labelledby="http-heading">
+                <h3 id="http-heading">Call the prediction API</h3>
+                {% if api_url %}
+                <p>This session started the API at <code>{{ prediction_address }}</code>. Use this address while it is running.</p>
+                {% else %}
+                <p>Start the package API in a separate terminal. If it already runs at a different address, use that address in the examples.</p>
+                <pre><code id="server-command">python inference_server.py --host 127.0.0.1 --port 8090</code></pre>
+                <button class="button secondary" type="button" data-copy="server-command" aria-label="Copy server command">Copy</button>
+                {% endif %}
+                <pre><code id="prediction-commands">curl -f "{{ prediction_address }}/health"
+curl -f -F "file=@image.jpg" -F "conf=0.25" "{{ prediction_address }}/predict"</code></pre>
+                <button class="button secondary" type="button" data-copy="prediction-commands" aria-label="Copy prediction commands">Copy</button>
+                <p>Send the file in the multipart field <code>file</code>. Optional <code>conf</code> and <code>iou</code> values tune confidence and overlap for detection models.</p>
+                <p>The JSON response includes <code>predictions</code> and the relative <code>output_url</code>. Detection results include <code>bbox_xyxy</code> in image pixels. Video predictions represent a sample, and the annotated output covers the processed video.</p>
+            </section>
+
+            <section class="guide-card" aria-labelledby="python-heading">
+                <h3 id="python-heading">Integrate from Python</h3>
+                <p>Call the running prediction API from your application and download the annotated image.</p>
+                <pre><code id="python-example">from pathlib import Path
+from urllib.parse import urljoin
+
+import requests
+
+api = {{ prediction_address | tojson }}
+with open("image.jpg", "rb") as image:
+    response = requests.post(
+        f"{api}/predict",
+        files={"file": ("image.jpg", image)},
+        timeout=(5, 60),
+    )
+response.raise_for_status()
+result = response.json()
+print(result["predictions"])
+
+output = requests.get(urljoin(api, result["output_url"]), timeout=(5, 60))
+output.raise_for_status()
+Path("annotated.jpg").write_bytes(output.content)</code></pre>
+                <button class="button secondary" type="button" data-copy="python-example" aria-label="Copy Python example">Copy</button>
+                <p>For a browser app on another origin, make the API call from your backend or a same-origin proxy.</p>
+            </section>
+
+            <section class="guide-card" aria-labelledby="jobs-heading">
+                <h3 id="jobs-heading">Queue batches and long videos</h3>
+                <p>Use the job API on this demo address. Submit one file per request, keep the returned <code>id</code> from HTTP <code>202</code>, and poll for results.</p>
+                <pre><code id="job-commands">curl -f -F "file=@video.mp4" "{{ demo_address }}/api/jobs"
+curl -f "{{ demo_address }}/api/jobs/JOB_ID"
+curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
+                <button class="button secondary" type="button" data-copy="job-commands" aria-label="Copy job commands">Copy</button>
+                <p>Replace <code>JOB_ID</code> with the job ID and <code>/OUTPUT_PATH</code> with the returned <code>output_url</code> after completion. Stop polling when the job is <code>completed</code> or <code>failed</code>. Read <code>message</code> on failure.</p>
+                <p>Use <code>GET /api/jobs</code> to discover available devices and the worker limit. In the upload query, repeat <code>device</code> to select multiple available GPUs. Use <code>workers_per_gpu</code> for explicit CUDA devices and <code>split_video=1</code> to share a video across selected workers.</p>
+            </section>
+        </div>
+        <p class="guide-feedback" id="copy-feedback" role="status"></p>
+    </details>
 </main>
 
 <template id="file-template">
@@ -526,6 +684,25 @@
             request.setRequestHeader('Content-Type', 'application/octet-stream');
             request.responseType = 'json';
             request.send(item.file);
+        });
+    }
+
+    const integrationGuide = document.querySelector('#integration');
+    const copyFeedback = document.querySelector('#copy-feedback');
+    document.querySelector('#open-integration').addEventListener('click', () => {
+        integrationGuide.open = true;
+    });
+    if (window.location.hash === '#integration') integrationGuide.open = true;
+    for (const button of document.querySelectorAll('[data-copy]')) {
+        button.addEventListener('click', async () => {
+            const code = document.getElementById(button.dataset.copy);
+            try {
+                await navigator.clipboard.writeText(code.textContent);
+                copyFeedback.textContent = 'Example copied.';
+            } catch {
+                window.getSelection()?.selectAllChildren(code);
+                copyFeedback.textContent = 'Example selected. Use your copy shortcut.';
+            }
         });
     }
 

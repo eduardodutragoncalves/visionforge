@@ -110,7 +110,7 @@ export const ProjectCard = memo(function ProjectCard({ project, training, openMe
                 </div>
             </div>
             <div className="project-tile-body">
-                <h3><Link to={projectPaths(project.id).dataset}>{project.name}</Link></h3>
+                <h3><Link className="project-tile-link" to={projectPaths(project.id).dataset}>{project.name}</Link></h3>
                 {project.description?.trim() && <p className="project-description">{project.description}</p>}
                 <ProjectCoverage coverage={coverage} />
                 <dl className="project-metrics">

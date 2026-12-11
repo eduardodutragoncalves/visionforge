@@ -34,6 +34,12 @@
             "type": "string",
             "format": "date-time"
         },
+        "submitted_engine_host": {
+            "type": ["string", "null"]
+        },
+        "started_engine_host": {
+            "type": ["string", "null"]
+        },
         "config": {
             "type": "object"
         },

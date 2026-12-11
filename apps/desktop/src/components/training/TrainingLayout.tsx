@@ -2,7 +2,57 @@ import type { ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { ChevronRight, Cpu } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { ENGINE_EVENTS_ADDRESS, ENGINE_HTTP_ADDRESS } from '../../lib/engine';
+import { Card } from '../ui/Card';
+import { StatusPill } from '../ui/StatusPill';
 import './training.css';
+
+export type TrainingApiStatus = 'checking' | 'reachable' | 'unavailable';
+
+export function TrainingExecution({ host, requestedDevice, environment, reportedDevice, apiStatus, eventsConnected, lastUpdated, archived }: {
+    host: string;
+    requestedDevice: string;
+    environment: string;
+    reportedDevice?: { label: string; value: string };
+    apiStatus: TrainingApiStatus;
+    eventsConnected: boolean;
+    lastUpdated: number | null;
+    archived?: boolean;
+}) {
+    const available = apiStatus === 'reachable';
+    const connectionLabel = apiStatus === 'checking' ? 'Checking API'
+        : !available ? 'API unavailable'
+        : !eventsConnected ? 'API reachable'
+        : archived ? 'Last read successful' : 'Connected';
+
+    return (
+        <Card className="training-panel training-execution" role="region" aria-label="Execution destination">
+            <dl className="training-execution-grid">
+                <div><dt>Engine host</dt><dd>{host}</dd></div>
+                <div><dt>Requested device</dt><dd>{requestedDevice}</dd></div>
+                <div><dt>Environment</dt><dd>{environment}</dd></div>
+                {reportedDevice && <div><dt>{reportedDevice.label}</dt><dd>{reportedDevice.value}</dd></div>}
+                <div>
+                    <dt>Engine connection</dt>
+                    <dd>
+                        <div role="status">
+                            <StatusPill status={available && eventsConnected ? 'success' : apiStatus === 'checking' ? 'idle' : 'warning'}
+                                label={connectionLabel} />
+                        </div>
+                        <small>API {ENGINE_HTTP_ADDRESS}</small>
+                        <small>
+                            Events {eventsConnected ? 'connected' : 'disconnected'}
+                            {ENGINE_EVENTS_ADDRESS !== ENGINE_HTTP_ADDRESS ? ` · ${ENGINE_EVENTS_ADDRESS}` : ''}
+                        </small>
+                        {lastUpdated !== null && (
+                            <small>Last confirmed reply {new Date(lastUpdated).toLocaleTimeString()}</small>
+                        )}
+                    </dd>
+                </div>
+            </dl>
+        </Card>
+    );
+}
 
 export function TrainingHeading({ title, description, projectName, actions }: {
     title: string;

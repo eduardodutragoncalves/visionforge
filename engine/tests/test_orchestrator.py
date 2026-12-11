@@ -59,13 +59,16 @@ def _names(events):
     return [name for name, _ in events]
 
 
-async def test_dummy_training_job_runs_end_to_end(client, project, events):
-    from engine.orchestrator import orchestrator
+async def test_dummy_training_job_runs_end_to_end(client, project, events, monkeypatch):
+    from engine.api import runs
+    from engine.orchestrator import core
 
+    monkeypatch.setattr(runs, "node", lambda: "queue-engine")
+    monkeypatch.setattr(core, "node", lambda: "worker-engine")
     job = _queued_job(client, project["id"], framework="dummy", epochs=2)
     run_id = job["run_id"]
 
-    await orchestrator._run_job(job)
+    await core.orchestrator._run_job(job)
 
     names = [name for name in _names(events) if name.startswith("train/")]
     assert names[0] == "train/started"
@@ -73,6 +76,9 @@ async def test_dummy_training_job_runs_end_to_end(client, project, events):
     assert names[-1] == "train/completed"
     assert all(payload.get("run_id") == run_id for name, payload in events if name.startswith("train/"))
     assert _run_status(project["id"], run_id) == "completed"
+    run = client.get(f"/projects/{project['id']}/runs/{run_id}/monitor").json()["run"]
+    assert run["submitted_engine_host"] == "queue-engine"
+    assert run["started_engine_host"] == "worker-engine"
     logs = (paths.get_run_dir(project["id"], run_id) / "logs.txt").read_text()
     assert "Epoch 2/2" in logs
 

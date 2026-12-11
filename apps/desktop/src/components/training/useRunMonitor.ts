@@ -24,7 +24,9 @@ export type MonitoredRun = {
     };
     created_at?: string;
     queued_at?: string;
+    submitted_engine_host?: string | null;
     started_at?: string;
+    started_engine_host?: string | null;
     updated_at?: string;
     completed_at?: string;
     stopped_at?: string;
@@ -102,5 +104,5 @@ export function useRunMonitor(projectId: string, runId: string) {
         };
     }, [projectId, runId, terminal, isConnected, liveStatus, revision]);
 
-    return { snapshot, lastUpdated, error, refresh };
+    return { snapshot, lastUpdated, error, refresh, eventsConnected: isConnected };
 }

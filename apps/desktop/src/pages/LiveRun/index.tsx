@@ -6,7 +6,7 @@ import {
 import { TrainingChart } from '../../components/training/TrainingChart';
 import { GpuCharts } from '../../components/training/GpuCharts';
 import { LogViewer } from '../../components/training/LogViewer';
-import { TrainingDetails, TrainingHeading, TrainingSectionHeading, VramCards } from '../../components/training/TrainingLayout';
+import { TrainingDetails, TrainingExecution, TrainingHeading, TrainingSectionHeading, VramCards } from '../../components/training/TrainingLayout';
 import { useRunMonitor, type RunMonitorSnapshot } from '../../components/training/useRunMonitor';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
@@ -89,7 +89,7 @@ export function LiveRun() {
 }
 
 function ProjectRunMonitor({ projectId, runId }: { projectId: string; runId: string }) {
-    const { snapshot, lastUpdated, error, refresh } = useRunMonitor(projectId, runId);
+    const { snapshot, lastUpdated, error, refresh, eventsConnected } = useRunMonitor(projectId, runId);
     const [projectName, setProjectName] = useState<string>();
     const [busy, setBusy] = useState(false);
     const inFlight = useRef(false);
@@ -115,6 +115,18 @@ function ProjectRunMonitor({ projectId, runId }: { projectId: string; runId: str
     const last = snapshot ? snapshot.metrics[snapshot.metrics.length - 1] : undefined;
     const first = snapshot?.metrics[0];
     const config = run?.config;
+    const requestedDevice = deviceLabel(config?.device ?? config?.gpu_devices?.join(','));
+    const execution = last?.execution ?? snapshot?.metrics.slice().reverse().find(metric => metric.execution)?.execution;
+    const workerCuda = execution?.device.match(/^cuda:(\d+(?:,\s*\d+)*)$/)?.[1].split(',').map(Number);
+    const hostGpuIndices = workerCuda?.map(index => run?.gpu_memory?.devices?.[index]?.index);
+    const mappedGpus = hostGpuIndices?.length && hostGpuIndices.every(index => index !== undefined)
+        ? deviceLabel(hostGpuIndices.join(',')) : null;
+    const reportedDevice = {
+        label: execution?.source === 'configuration' ? 'Worker configuration'
+            : execution && !execution.source ? 'Saved device reading' : 'Reported device',
+        value: execution ? mappedGpus ? `${mappedGpus} (${execution.device} in worker)` : deviceLabel(execution.device)
+            : active || queued ? 'Awaiting worker reading' : 'Device reading unavailable'
+    };
     const qualityMetric = last ?? run?.final_metrics;
     const task = config?.task;
     const classification = task === 'classification' || task === 'classify' ||
@@ -169,6 +181,17 @@ function ProjectRunMonitor({ projectId, runId }: { projectId: string; runId: str
                     <span className="training-current-view"><Activity size={15} /> Monitor</span>
                 </div>}
             />
+            <TrainingExecution
+                host={run?.started_engine_host ?? (run?.started_at ? null : run?.submitted_engine_host)
+                    ?? (snapshot ? 'Host not recorded' : error ? 'Run details unavailable' : 'Waiting for run details')}
+                requestedDevice={requestedDevice}
+                environment={config?.runtime === 'local' ? 'Engine Python' : config?.runtime ?? '—'}
+                reportedDevice={reportedDevice}
+                apiStatus={error && !error.missing ? 'unavailable' : snapshot || error?.missing ? 'reachable' : 'checking'}
+                eventsConnected={eventsConnected}
+                lastUpdated={lastUpdated}
+                archived={Boolean(snapshot && !active && !queued)}
+            />
             {refreshNotice && (
                 <div className="training-note training-inline" role="status" data-tone="warning">
                     <span>{refreshNotice}</span>
@@ -188,7 +211,7 @@ function ProjectRunMonitor({ projectId, runId }: { projectId: string; runId: str
                         </nav>
                     )}
                     <Card className="training-panel">
-                        <TrainingSectionHeading title={run.name || runId} description={`${runId} · ${deviceLabel(config?.device)} · ${config?.framework ?? 'Training'}`} icon={Activity}
+                        <TrainingSectionHeading title={run.name || runId} description={`${runId} · ${config?.framework ?? 'Training'}`} icon={Activity}
                             aside={(queued || snapshot.can_stop) && (
                                 <Button variant="secondary" className="text-accent-error" type="button" onClick={() => dialog.current?.showModal()}
                                     disabled={Boolean(error || busy || (actionNotice && !actionNotice.failed))}>
@@ -254,9 +277,6 @@ function ProjectRunMonitor({ projectId, runId }: { projectId: string; runId: str
                             <Card className="training-panel">
                                 <TrainingSectionHeading title="Compute" icon={Cpu} />
                                 <TrainingDetails entries={[
-                                    ['Requested device', deviceLabel(config?.device)],
-                                    ['Observed device', deviceLabel(last?.execution?.device)],
-                                    ['Environment', config?.runtime === 'local' ? 'Engine Python' : config?.runtime],
                                     ['Base weights', config?.base_model ?? config?.model],
                                     ['Batch / image', config?.batch_size || config?.img_size ? `${config.batch_size ?? '—'} / ${config.img_size ?? '—'} px` : undefined],
                                     ['VRAM condition', minimum ? `${minimum.toLocaleString()} MiB per GPU` : 'Standard queue']

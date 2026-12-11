@@ -63,7 +63,19 @@
     gap: 0.8rem;
     min-width: 0;
 }
-.training-facts, .training-splits { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.training-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.training-splits { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.training-page .training-execution { padding-block: 0.65rem; }
+.training-execution-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr));
+    align-items: start;
+    gap: 0.55rem 0.9rem;
+    font-size: 0.82rem;
+}
+.training-execution-grid dt { color: var(--text-secondary); }
+.training-execution-grid dd { margin: 0.18rem 0 0; font-weight: 600; overflow-wrap: anywhere; }
+.training-execution-grid small { display: block; font-weight: 400; margin-top: 0.12rem; }
 .training-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .training-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .training-vram-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); }

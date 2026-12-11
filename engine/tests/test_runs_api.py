@@ -128,7 +128,10 @@ def test_waiting_for_vram_requires_a_positive_integer_and_explicit_cuda_device(
 
 # --- retrieval --------------------------------------------------------------
 
-def test_get_run_returns_persisted_metadata(client, project):
+def test_get_run_returns_persisted_metadata(client, project, monkeypatch):
+    from engine.api import runs
+
+    monkeypatch.setattr(runs, "node", lambda: "queue-engine")
     run = _create_run(client, project["id"], epochs=3)
 
     fetched = client.get(f"/projects/{project['id']}/runs/{run['run_id']}").json()
@@ -136,6 +139,8 @@ def test_get_run_returns_persisted_metadata(client, project):
     assert fetched["name"] == run["name"]
     assert fetched["config"]["epochs"] == 3
     assert fetched["project_id"] == project["id"]
+    assert fetched["submitted_engine_host"] == "queue-engine"
+    assert "started_engine_host" not in fetched
 
 
 def test_get_unknown_run_is_404(client, project):
@@ -219,10 +224,14 @@ def test_health_endpoint(client):
     assert client.get("/health").json() == {"status": "ok"}
 
 
-def test_capabilities_reports_ultralytics(client):
+def test_capabilities_reports_ultralytics_and_engine_identity(client, monkeypatch):
+    from engine.api import endpoints
+
+    monkeypatch.setattr(endpoints, "node", lambda: "compute-engine")
     body = client.get("/capabilities").json()
     assert body["frameworks"] == ["ultralytics"]
     assert isinstance(body["gpu_available"], bool)
+    assert body["engine_host"] == "compute-engine"
 
 
 def test_engine_reports_the_repository_release_version(client):

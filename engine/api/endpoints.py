@@ -1,5 +1,6 @@
 import asyncio
 import shutil
+from platform import node
 
 from fastapi import APIRouter
 from pydantic import BaseModel
@@ -23,6 +24,7 @@ class CapabilityResponse(BaseModel):
     cuda_devices: List[CudaDeviceResponse]
     frameworks: List[str]
     training_runtimes: List[str]
+    engine_host: str | None = None
     version: str
 
 @router.get("/health")
@@ -48,6 +50,7 @@ async def get_capabilities():
         ],
         "frameworks": ["ultralytics"],
         "training_runtimes": ["local", *[tool for tool in ("conda", "docker") if shutil.which(tool)]],
+        "engine_host": node() or None,
         "version": VISIONFORGE_VERSION
     }
 

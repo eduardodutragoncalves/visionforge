@@ -61,8 +61,11 @@
 @keyframes project-spin { to { transform: rotate(360deg); } }
 
 .projects-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; }
-.project-tile { display: flex; flex-direction: column; }
+.project-tile { display: flex; flex-direction: column; position: relative; isolation: isolate; }
 .project-tile:focus-within, .project-tile:hover { border-color: #40637b; }
+.project-tile-link::after { content: ""; position: absolute; inset: 0; z-index: 1; border-radius: var(--workspace-panel-radius); cursor: pointer; }
+.project-tile-link:focus-visible::after { outline: 2px solid #87dcff; outline-offset: -2px; }
+.project-tile .project-actions .project-button { position: relative; z-index: 2; }
 .project-tile-hero { position: relative; }
 .project-cover { height: 114px; display: grid; place-items: center; background: linear-gradient(155deg, #143448, #102435);
     color: #70b6d4; overflow: hidden; border-radius: 11px 11px 0 0; position: relative; }
@@ -70,14 +73,14 @@
     background: linear-gradient(0deg, #101f2c 0%, rgba(12,25,38,.09) 45%, rgba(6,14,23,.36) 100%); }
 .project-cover img { width: 100%; height: 100%; display: block; object-fit: cover; }
 .project-cover-small { width: 43px; height: 38px; border-radius: 6px; flex: 0 0 43px; }
-.project-tile-badges { position: absolute; z-index: 1; inset: 9px 10px auto; display: flex; align-items: flex-start; gap: 6px; }
+.project-tile-badges { position: absolute; z-index: 2; inset: 9px 10px auto; display: flex; align-items: flex-start; gap: 6px; pointer-events: none; }
 .project-tag { display: inline-flex; align-items: center; gap: 5px; border: 1px solid #3b5368; border-radius: 999px; padding: 3px 7px;
     color: #dce8f2; background: #0a1d2a; font-size: 10px; font-weight: 700; line-height: 1.2; width: fit-content; }
 .project-tag > svg { flex-shrink: 0; }
 .project-type-detection { border-color: #987341; color: #ffe08c; background: #302815; }
 .project-type-classification { border-color: #2b7499; color: #a1e6ff; background: #102c40; }
 .project-training { margin-left: auto; border-color: #26785f; color: #9df5d5; background: #10372d; }
-.project-tile-badges .project-menu-trigger { margin-left: auto; background: #0d2331; }
+.project-tile-badges .project-menu-trigger { margin-left: auto; background: #0d2331; pointer-events: auto; }
 .project-tile-badges .project-training + .project-menu-trigger { margin-left: 0; }
 .project-menu-trigger { min-height: 29px; padding-inline: 6px; }
 .project-tile-body { display: flex; flex-direction: column; flex: 1; padding: 2px 12px 12px; }

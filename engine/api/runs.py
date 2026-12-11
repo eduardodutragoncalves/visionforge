@@ -7,6 +7,7 @@ import shutil
 from datetime import datetime, timezone
 import re
 from pathlib import Path
+from platform import node
 
 from engine.orchestrator.core import orchestrator
 from engine.orchestrator.gpu_memory import build_gpu_memory_requirement
@@ -122,6 +123,7 @@ async def create_run(project_id: str, request: CreateRunRequest):
         "status": "queued",
         "created_at": queued_at,
         "queued_at": queued_at,
+        "submitted_engine_host": node() or None,
         "gpu_memory": gpu_memory,
         "config": request.config
     }
