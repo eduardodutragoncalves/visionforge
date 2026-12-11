@@ -134,7 +134,9 @@ class Orchestrator:
     async def _run_job_guarded(self, job: Dict):
         run_id = job["run_id"]
         try:
-            if job["config"].get("type") == "export":
+            # Importing a result trained elsewhere needs no GPU, so it does not
+            # wait behind the local training queue.
+            if job["config"].get("type") == "export" or job["config"].get("remote_result"):
                 async with self.semaphore:
                     await self._start_job(job)
             else:
@@ -356,7 +358,20 @@ class Orchestrator:
         script_path = ""
         script_args = []
         
-        if framework == "ultralytics":
+        remote_result = config.get("remote_result")
+        if remote_result:
+            # The model was trained outside this machine (Colab, Kaggle, RunPod);
+            # the runner replays its results so the run is recorded like a local one.
+            runtime, runtime_config = "local", {}
+            script_path = os.path.join(os.path.dirname(__file__), "../runners/remote_import.py")
+            script_args = [
+                "--run-id", run_id,
+                "--run-dir", run_dir,
+                "--archive", str(remote_result.get("archive") or ""),
+                "--task", str(config.get("task") or "detect"),
+                "--epochs", str(config.get("epochs", 10)),
+            ]
+        elif framework == "ultralytics":
              script_path = os.path.join(os.path.dirname(__file__), "../runners/yolo_train.py")
              
              # Locate dataset (MVP: First dataset in project.json)

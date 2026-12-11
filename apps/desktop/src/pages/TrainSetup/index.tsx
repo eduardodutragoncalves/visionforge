@@ -24,6 +24,8 @@ import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { StatusPill, type StatusType } from '../../components/ui/StatusPill';
 import { TrainingQueue } from '../../components/training/TrainingQueue';
+import { RemoteTraining } from '../../components/training/RemoteTraining';
+import { REMOTE_TARGETS, type RemoteTarget } from '../../lib/remoteTraining';
 import { useEngineStore } from '../../store/engineStore';
 import { useTrainingStore } from '../../store/trainingStore';
 import { ENGINE_HTTP_URL } from '../../lib/engine';
@@ -744,29 +746,31 @@ export const TrainSetup = () => {
         }
     };
 
+    const buildRunConfig = () => ({
+        ...config,
+        batch_size: normalizeBatchSize(config.batch_size),
+        task: datasetTask || undefined,
+        target,
+        runtime,
+        dataset_format: datasetFormatForTraining,
+        dataset_version_id: selectedDatasetVersionId || undefined,
+        device: target === 'local' ? selectedDevice.value : 'auto',
+        gpu_devices: target === 'local' ? gpuDevices : [],
+        gpu_mode: target === 'local' && gpuDevices.length > 1 ? 'multi' : 'single',
+        split_train: splitTrainPct,
+        split_val: splitValPct,
+        split_test: splitTestPct,
+        runtime_config: {
+            conda_env: runtime === 'conda' ? runtimeName : undefined,
+            docker_image: runtime === 'docker' ? runtimeName : undefined
+        }
+    });
+
     const handleStart = async (waitForVram: boolean) => {
         if (!projectId || loading || !splitValid || (waitForVram && (!canWaitForVram || !validVram))) return;
         setLoading(true);
         setSubmission(null);
-        const runConfig = {
-            ...config,
-            batch_size: normalizeBatchSize(config.batch_size),
-            task: datasetTask || undefined,
-            target,
-            runtime,
-            dataset_format: datasetFormatForTraining,
-            dataset_version_id: selectedDatasetVersionId || undefined,
-            device: target === 'local' ? selectedDevice.value : 'auto',
-            gpu_devices: target === 'local' ? gpuDevices : [],
-            gpu_mode: target === 'local' && gpuDevices.length > 1 ? 'multi' : 'single',
-            split_train: splitTrainPct,
-            split_val: splitValPct,
-            split_test: splitTestPct,
-            runtime_config: {
-                conda_env: runtime === 'conda' ? runtimeName : undefined,
-                docker_image: runtime === 'docker' ? runtimeName : undefined
-            }
-        };
+        const runConfig = buildRunConfig();
 
         try {
             const res = await fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/runs`, {
@@ -1182,8 +1186,9 @@ export const TrainSetup = () => {
                                 label="Execution Target"
                                 options={[
                                     { value: 'local', label: 'Local Machine' },
-                                    { value: 'runpod', label: 'RunPod Cloud' },
-                                    { value: 'colab', label: 'Google Colab Export' }
+                                    ...Object.entries(REMOTE_TARGETS).map(([value, item]) => ({
+                                        value, label: `${item.label} (training package)`,
+                                    })),
                                 ]}
                                 value={target}
                                 onChange={e => setTarget(e.target.value)}
@@ -1272,7 +1277,7 @@ export const TrainSetup = () => {
                             </div>
                         ) : (
                             <div className="text-secondary italic">
-                                Using remote compute. Local hardware will not be utilized.
+                                Training runs outside this machine: export the package, train there and import the results.
                             </div>
                         )}
 
@@ -1292,15 +1297,28 @@ export const TrainSetup = () => {
                         </div>
 
                         <div className="mt-8 space-y-3 border-t border-white/10 pt-6">
-                            <Button
-                                variant="primary"
-                                className="w-full h-12 text-lg"
-                                onClick={() => void handleStart(false)}
-                                disabled={loading || !splitValid}
-                            >
-                                <Rocket size={16} className="mr-2" />
-                                {loading ? 'Queueing…' : 'Start Training'}
-                            </Button>
+                            {target === 'local' ? (
+                                <Button
+                                    variant="primary"
+                                    className="w-full h-12 text-lg"
+                                    onClick={() => void handleStart(false)}
+                                    disabled={loading || !splitValid}
+                                >
+                                    <Rocket size={16} className="mr-2" />
+                                    {loading ? 'Queueing…' : 'Start Training'}
+                                </Button>
+                            ) : projectId && target in REMOTE_TARGETS && (
+                                <RemoteTraining
+                                    projectId={projectId}
+                                    target={target as RemoteTarget}
+                                    buildConfig={buildRunConfig}
+                                    disabled={!splitValid}
+                                    onImported={() => {
+                                        setQueueRevision((value) => value + 1);
+                                        void loadHistory();
+                                    }}
+                                />
+                            )}
                             {target === 'local' && (
                                 <div className="space-y-2">
                                     <Input
