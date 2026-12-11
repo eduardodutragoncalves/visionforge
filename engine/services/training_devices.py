@@ -83,3 +83,26 @@ def resolve_training_device(
             return "cuda"
         return "mps" if mps_available else "cpu"
     return device
+
+
+def training_execution_metrics(torch, observed_device: str) -> dict | None:
+    """Collect process-local readings inside the worker already using the device."""
+    backend = observed_device.split(":", 1)[0]
+    if backend == "cuda" and getattr(getattr(torch, "version", None), "hip", None):
+        backend = "rocm"
+    if backend not in {"cuda", "cpu", "mps", "rocm", "xpu"}:
+        return None
+    result = {"backend": backend, "device": observed_device}
+    if backend == "mps":
+        readings = {}
+        for key, getter in {
+            "tensor_bytes": "current_allocated_memory", "driver_bytes": "driver_allocated_memory",
+            "recommended_bytes": "recommended_max_memory",
+        }.items():
+            try:
+                readings[key] = int(getattr(torch.mps, getter)())
+            except (AttributeError, RuntimeError, OSError, NotImplementedError):
+                continue
+        if readings:
+            result["mps_memory"] = readings
+    return result

@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
 import clsx from 'clsx';
-import { Check, FolderOpen, Loader2, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Check, ChevronRight, FileArchive, FolderOpen, Loader2, Search, X } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { create } from 'zustand';
 import { Button } from '../ui/Button';
 import { ClassMappingDialog, type ClassMapping, type ImportClass } from './ClassMappingDialog';
-import { Card } from '../ui/Card';
+import type { IngestMode } from './DatasetIngest';
+import { IngestProgress, IngestSteps } from './IngestFeedback';
+import { ingestFileName, isLabeledArchive } from '../../lib/datasetIngest';
 import { Input } from '../ui/Input';
 import { Select } from '../ui/Select';
 import { TrainingCompatibility } from './TrainingCompatibility';
@@ -55,7 +58,7 @@ type ImportProgress = {
 type CatalogPage = { datasets: CatalogDataset[]; next_page: number | null };
 type CatalogSearch = { query: string; classes: string[]; results: CatalogDataset[]; nextPage: number | null };
 type CatalogDownload = { provider: CatalogProvider; dataset: CatalogDataset } & (
-    { status: 'downloading' } | { status: 'ready'; preview: ImportPreview } | { status: 'failed'; message: string }
+    { status: 'downloading'; startedAt: number } | { status: 'ready'; preview: ImportPreview } | { status: 'failed'; message: string }
 );
 type DownloadList = Record<string, CatalogDownload>;
 const EMPTY_DOWNLOADS: DownloadList = {};
@@ -113,9 +116,10 @@ function readResponse<T>(ok: boolean, payload: unknown): T {
     return payload as T;
 }
 
-async function request<T>(projectId: string, endpoint: string, body: object): Promise<T> {
+async function request<T>(projectId: string, endpoint: string, body: object, signal?: AbortSignal): Promise<T> {
     const response = await fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/dataset/labeled-import${endpoint}`, {
         method: 'POST',
+        signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
     });
@@ -135,46 +139,33 @@ const IMPORT_STAGE_LABEL = {
     downloading: 'Downloading images…', preparing: 'Preparing images…', saving: 'Saving dataset…',
 };
 
-function DatasetImportProgress({ progress }: { progress: ImportProgress | null }) {
+function DatasetImportProgress({ progress, startedAt }: { progress: ImportProgress | null; startedAt: number }) {
     const label = progress ? IMPORT_STAGE_LABEL[progress.status] : 'Reading dataset…';
-    const percent = progress ? Math.floor(progress.processed * 100 / progress.total) : 0;
+    const counted = progress && progress.status !== 'saving' ? progress : null;
     return (
-        <div className="mt-4 space-y-2 rounded-lg border border-graphite-700/70 p-3 text-sm">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-                <span role="status" className="inline-flex items-center gap-2">
-                    <span className="motion-safe:animate-spin" aria-hidden="true"><Loader2 size={14} /></span>
-                    {label}
-                </span>
-                {progress && (
-                    <span className="tabular-nums text-secondary">
-                        {progress.processed.toLocaleString()} / {progress.total.toLocaleString()} images · {percent}%
-                    </span>
-                )}
-            </div>
-            {progress && (
-                <>
-                    <div role="progressbar" aria-label="Dataset import progress" aria-valuenow={percent}
-                        className="h-2 overflow-hidden rounded-full bg-graphite-800">
-                        <div className="h-full rounded-full bg-accent-primary motion-safe:transition-[width]" style={{ width: `${percent}%` }} />
-                    </div>
-                    {progress.total < progress.source_total && (
-                        <p className="text-xs text-secondary">
-                            {progress.total.toLocaleString()} of {progress.source_total.toLocaleString()} images match the selected classes.
-                        </p>
-                    )}
-                </>
+        <>
+            <IngestProgress label={label} startedAt={startedAt} count={counted?.processed} total={counted?.total} />
+            {progress && progress.total < progress.source_total && (
+                <p className="ingest-muted">
+                    {progress.total.toLocaleString()} of {progress.source_total.toLocaleString()} images match the selected classes.
+                </p>
             )}
-        </div>
+        </>
     );
 }
 
 export const LabeledDatasetImport = ({
-    projectId, task, sources, onImported,
+    projectId, task, sources, mode, active, writing, beginWrite, onImported, activityOutlet,
 }: {
     projectId: string;
     task: VisionTask;
     sources?: DatasetSource[];
-    onImported: () => Promise<void>;
+    mode: IngestMode;
+    active: boolean;
+    writing: boolean;
+    beginWrite: () => (() => void) | null;
+    onImported: (signal?: AbortSignal) => Promise<void>;
+    activityOutlet: HTMLDivElement | null;
 }) => {
     const [provider, setProvider] = useState<CatalogProvider>('ultralytics');
     const [query, setQuery] = useState('');
@@ -190,6 +181,14 @@ export const LabeledDatasetImport = ({
     const downloadScope = `${projectId}:${task}`;
     const downloads = useCatalogDownloads((state) => state[downloadScope] ?? EMPTY_DOWNLOADS);
     const [preview, setPreview] = useState<(ImportPreview & { downloadKey?: string }) | null>(null);
+    const [archive, setArchive] = useState<{ path: string; inspected?: ImportPreview } | null>(null);
+    const [dragging, setDragging] = useState(false);
+    const [picking, setPicking] = useState(false);
+    const pickerRef = useRef(false);
+    const lifetime = useRef<AbortController | null>(null);
+    const inspection = useRef(false);
+    const [startedAt, setStartedAt] = useState(0);
+    const [compatibilityOpen, setCompatibilityOpen] = useState(false);
     const [operation, setOperation] = useState<'preview' | 'import' | null>(null);
     const importRequest = useRef<string | null>(null);
     const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
@@ -197,39 +196,28 @@ export const LabeledDatasetImport = ({
     const [notice, setNotice] = useState('');
 
     useEffect(() => {
+        const controller = new AbortController();
+        lifetime.current = controller;
         const handleProgress = (event: Event) => {
             const progress = (event as CustomEvent<ImportProgress>).detail;
-            if (progress.project_id === projectId && progress.request_id === importRequest.current) {
+            if (progress?.project_id === projectId && progress.request_id === importRequest.current) {
                 setImportProgress(progress);
             }
         };
         window.addEventListener('vf-labeled-import-progress', handleProgress);
-        return () => window.removeEventListener('vf-labeled-import-progress', handleProgress);
+        return () => {
+            controller.abort();
+            lifetime.current = null;
+            searchRequest.current += 1;
+            pendingSearch.current = null;
+            window.removeEventListener('vf-labeled-import-progress', handleProgress);
+        };
     }, [projectId]);
 
-    const { history, imported } = useMemo(() => {
-        const imported = new Set<string>();
-        const history = (sources ?? []).slice().reverse().flatMap((source) => {
-            if (source.type !== 'file') return [];
-            const parts = source.path.split(/[\\/]/);
-            const filename = parts[parts.length - 1];
-            const entry = source.labeled_dataset;
-            if (!entry && !/\.(zip|ndjson)$/i.test(filename)) return [];
-            const catalog = entry?.catalog;
-            if (catalog) {
-                const key = catalogKey(catalog.provider, catalog.owner, catalog.slug);
-                if (imported.has(key)) return [];
-                imported.add(key);
-            }
-            const legacyDownload = !entry && parts[parts.length - 2] === '.labeled-imports';
-            const name = entry?.name ?? (legacyDownload ? filename.replace(/-[a-z0-9_]{8}\.(zip|ndjson)$/i, '') : filename);
-            const legacyProvider = /\.ndjson$/i.test(filename) ? 'ultralytics' : 'kaggle';
-            const provider = catalog?.provider ?? (legacyDownload ? legacyProvider : null);
-            const origin = provider ? DATASET_CATALOGS[provider].label : 'Local file';
-            return [{ name, origin, catalog, source, imageCount: entry?.image_count }];
-        });
-        return { history, imported };
-    }, [sources]);
+    const imported = useMemo(() => new Set((sources ?? []).flatMap(source => {
+        const catalog = source.labeled_dataset?.catalog;
+        return catalog ? [catalogKey(catalog.provider, catalog.owner, catalog.slug)] : [];
+    })), [sources]);
 
     const rows = useMemo(() => {
         const references = new Set<string>();
@@ -257,8 +245,7 @@ export const LabeledDatasetImport = ({
         });
     }, [downloads, imported, search, provider]);
 
-    const visibleKeys = new Set(rows.map((dataset) => catalogKey(provider, dataset.owner, dataset.slug)));
-    const otherDownloads = Object.entries(downloads).filter(([key]) => !visibleKeys.has(key) && !imported.has(key));
+    const outstanding = Object.entries(downloads).filter(([key]) => !imported.has(key));
 
     const fetchPage = useCallback(async (term: string, classes: string[], page: number) => {
         const target = JSON.stringify([provider, term, classes, page]);
@@ -290,7 +277,7 @@ export const LabeledDatasetImport = ({
     }, [projectId, provider]);
 
     useEffect(() => {
-        if (!search?.nextPage || pendingPage || searchError || !loadMarker.current || !resultArea.current
+        if (!active || mode !== 'catalog' || !search?.nextPage || pendingPage || searchError || !loadMarker.current || !resultArea.current
             || typeof IntersectionObserver === 'undefined') return;
         const page = search.nextPage;
         const observer = new IntersectionObserver(([entry]) => {
@@ -300,7 +287,7 @@ export const LabeledDatasetImport = ({
         }, { root: resultArea.current, rootMargin: '0px 0px 80px 0px' });
         observer.observe(loadMarker.current);
         return () => observer.disconnect();
-    }, [fetchPage, pendingPage, search, searchError]);
+    }, [active, fetchPage, mode, pendingPage, search, searchError]);
 
     const submitSearch = (event: FormEvent) => {
         event.preventDefault();
@@ -321,7 +308,7 @@ export const LabeledDatasetImport = ({
         const current = useCatalogDownloads.getState()[downloadScope]?.[key];
         if (current?.status === 'downloading' || current?.status === 'ready') return;
         const source = { provider: sourceProvider, dataset };
-        updateDownload(downloadScope, key, { ...source, status: 'downloading' });
+        updateDownload(downloadScope, key, { ...source, status: 'downloading', startedAt: Date.now() });
         try {
             const inspected = await catalogRequest<ImportPreview>({
                 projectId, operation: 'download', provider: sourceProvider, owner, slug, version: dataset.version ?? undefined,
@@ -335,27 +322,79 @@ export const LabeledDatasetImport = ({
         }
     };
 
-    const chooseFile = async () => {
-        if (operation) return;
-        setOperation('preview');
+    const selectArchive = (path: string) => {
+        if (!isLabeledArchive(path)) {
+            setError('Select one ZIP or Ultralytics NDJSON file.');
+            return;
+        }
+        setArchive({ path });
         setError('');
         setNotice('');
+    };
+
+    const chooseFile = async () => {
+        if (operation || writing || pickerRef.current) return;
+        const signal = lifetime.current?.signal;
+        if (!signal) return;
+        pickerRef.current = true;
+        setPicking(true);
         try {
             if (!window.ipcRenderer?.openLabeledDataset) throw new Error('Open the desktop app to select a dataset file.');
             const path = await window.ipcRenderer.openLabeledDataset();
-            if (path) openPreview(await request<ImportPreview>(projectId, '/preview', { path }));
+            if (path && !signal.aborted) selectArchive(path);
         } catch (error) {
-            setError(error instanceof Error ? error.message : 'Could not prepare this dataset.');
+            if (!signal.aborted) setError(error instanceof Error ? error.message : 'Could not select this dataset file.');
         } finally {
-            setOperation(null);
+            pickerRef.current = false;
+            if (!signal.aborted) setPicking(false);
+        }
+    };
+
+    const dropArchive = (event: DragEvent<HTMLDivElement>) => {
+        event.preventDefault();
+        setDragging(false);
+        if (writing || picking || operation) return;
+        const files = event.dataTransfer.files;
+        if (files.length !== 1) {
+            setError('Drop one labeled archive at a time.');
+            return;
+        }
+        try {
+            const path = window.ipcRenderer?.getPathForDroppedFile?.(files[0]);
+            if (!path) throw new Error('Could not access this archive. Use the desktop file picker.');
+            selectArchive(path);
+        } catch (failure) {
+            setError(failure instanceof Error ? failure.message : 'Could not access this archive.');
+        }
+    };
+
+    const inspectArchive = async () => {
+        const signal = lifetime.current?.signal;
+        if (!archive || !signal || writing || operation || inspection.current) return;
+        inspection.current = true;
+        setOperation('preview');
+        setStartedAt(Date.now());
+        setError('');
+        try {
+            const inspected = await request<ImportPreview>(projectId, '/preview', { path: archive.path }, signal);
+            if (!signal.aborted) setArchive({ ...archive, inspected });
+        } catch (failure) {
+            if (!signal.aborted) setError(failure instanceof Error ? failure.message : 'Could not inspect this dataset.');
+        } finally {
+            inspection.current = false;
+            if (!signal.aborted) setOperation(null);
         }
     };
 
     const importDataset = async (mapping: ClassMapping) => {
-        if (!preview || operation || importRequest.current) return;
+        const signal = lifetime.current?.signal;
+        if (!preview || operation || importRequest.current || !signal) return;
         const requestId = crypto.randomUUID();
+        const finishWrite = beginWrite();
+        if (!finishWrite) return;
         importRequest.current = requestId;
         setOperation('import');
+        setStartedAt(Date.now());
         setImportProgress(null);
         setError('');
         try {
@@ -364,8 +403,10 @@ export const LabeledDatasetImport = ({
                 signature: preview.signature,
                 class_mapping: mapping,
                 request_id: requestId,
-            });
+            }, signal);
+            if (signal.aborted) return;
             setPreview(null);
+            if (!preview.downloadKey) setArchive(null);
             const annotations = result.labels ?? result.boxes;
             const unit = result.labels != null ? (annotations === 1 ? 'label' : 'labels') : (annotations === 1 ? 'box' : 'boxes');
             const summary = `Imported ${result.count.toLocaleString()} ${result.count === 1 ? 'image' : 'images'} and ` +
@@ -377,15 +418,24 @@ export const LabeledDatasetImport = ({
                 skipped ? duplicates : null,
             ].filter(Boolean).join(' '));
             if (result.count > 0) {
-                await onImported();
+                await onImported(signal);
+                if (signal.aborted) return;
                 if (preview.downloadKey) updateDownload(downloadScope, preview.downloadKey);
                 setRevision((current) => current + 1);
             }
         } catch (error) {
-            setError(error instanceof Error ? error.message : 'Could not import this dataset.');
+            if (!signal.aborted) {
+                const message = error instanceof Error ? error.message : 'Could not import this dataset.';
+                setError(error instanceof TypeError ? 'Connection lost. Check the project before retrying the import.' : message);
+                if (!preview.downloadKey && /file changed/i.test(message)) {
+                    setPreview(null);
+                    setArchive(current => current ? { path: current.path } : null);
+                }
+            }
         } finally {
             importRequest.current = null;
-            setOperation(null);
+            if (!signal.aborted) setOperation(null);
+            finishWrite();
         }
     };
 
@@ -447,7 +497,7 @@ export const LabeledDatasetImport = ({
         const job = alreadyImported ? undefined : downloads[key];
         const downloading = job?.status === 'downloading';
         return (
-            <li key={key} className={clsx('flex flex-wrap items-center justify-between gap-2 py-3', downloading && 'bg-accent-primary/5')}>
+            <li key={key} className={clsx('ingest-catalog-result flex flex-wrap items-start justify-between gap-2', downloading && 'bg-accent-primary/5')}>
                 <div className="min-w-0 flex-1">
                     <p className="font-medium">{dataset.name}</p>
                     <p className="mt-1 text-xs text-secondary">
@@ -473,11 +523,15 @@ export const LabeledDatasetImport = ({
                             <Check size={13} aria-hidden="true" /> Imported in this project
                         </span>
                     ) : job?.status === 'ready' ? (
-                        <Button size="sm" variant="secondary" disabled={operation !== null} onClick={() => openPreview(job.preview, key)}>
-                            Review classes
-                        </Button>
+                        <>
+                            <span className="ingest-tag">Downloaded · review required</span>
+                            <button className="plain-button ingest-button ingest-primary" type="button"
+                                disabled={operation !== null || writing} onClick={() => openPreview(job.preview, key)}>
+                                <ChevronRight size={15} aria-hidden="true" /> Review classes
+                            </button>
+                        </>
                     ) : dataset.format_hint !== 'tabular' && (
-                        <Button size="sm" variant="secondary" disabled={downloading || operation === 'import'} onClick={() => void download(sourceProvider, dataset)}>
+                        <Button size="sm" variant="secondary" disabled={downloading || writing} onClick={() => void download(sourceProvider, dataset)}>
                             {downloading ? (
                                 <span role="status" className="inline-flex items-center gap-2">
                                     <Loader2 size={14} className="motion-safe:animate-spin" aria-hidden="true" />
@@ -499,23 +553,52 @@ export const LabeledDatasetImport = ({
     const providerInfo = DATASET_CATALOGS[provider];
 
     return (
-        <Card className="space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                    <h3 className="text-lg font-semibold">Import labeled dataset</h3>
-                    <p className="text-sm text-secondary">
-                        {task === 'classification'
-                            ? 'Search image-classification datasets or choose a ZIP organized by class, or an Ultralytics NDJSON export.'
-                            : 'Search object-detection datasets or choose a YOLO, COCO JSON, Pascal VOC XML or Ultralytics NDJSON export.'}
-                    </p>
+        <>
+            <section className="ingest-source-content" aria-label="Labeled archive" hidden={mode !== 'archive'}>
+                <IngestSteps steps={['Select archive', 'Inspect format', 'Review classes', 'Import']}
+                    current={operation === 'import' ? 3 : archive?.inspected ? 2 : archive ? 1 : 0} />
+                <div className={`ingest-drop${dragging ? ' ingest-drop-active' : ''}`}
+                    onDragOver={event => {
+                        if (!event.dataTransfer.types.includes('Files')) return;
+                        event.preventDefault();
+                        event.dataTransfer.dropEffect = writing ? 'none' : 'copy';
+                        if (!writing && !operation) setDragging(true);
+                    }}
+                    onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
+                    onDrop={dropArchive}>
+                    <span className="ingest-icon"><FileArchive size={20} aria-hidden="true" /></span>
+                    <strong>Drop a labeled dataset archive</strong>
+                    <p>{task === 'classification' ? 'ZIP organized by class or Ultralytics NDJSON.'
+                        : 'ZIP with YOLO, COCO or Pascal VOC annotations, or Ultralytics NDJSON.'}</p>
+                    <button className="plain-button ingest-button" type="button" disabled={picking || operation !== null || writing}
+                        onClick={() => void chooseFile()}><FolderOpen size={15} aria-hidden="true" /> Choose archive</button>
                 </div>
-                <Button size="sm" variant="secondary" onClick={() => void chooseFile()} disabled={operation !== null}>
-                    <FolderOpen size={15} />
-                    Choose dataset file
-                </Button>
-            </div>
+                {archive && <ul className="ingest-file-list" aria-label="Selected archive">
+                    <li><FileArchive size={16} aria-hidden="true" /><strong title={archive.path}>{ingestFileName(archive.path)}</strong>
+                        {archive.inspected && <span className="ingest-tag">{FORMAT_NAMES[archive.inspected.format]} verified</span>}
+                        <button type="button" className="plain-button ingest-button ingest-icon-button" aria-label="Remove archive"
+                            disabled={picking || operation !== null || writing} onClick={() => { setArchive(null); setError(''); }}>
+                            <X size={15} aria-hidden="true" />
+                        </button>
+                    </li>
+                </ul>}
+                {operation === 'preview' && <IngestProgress label="Inspecting local archive…" startedAt={startedAt} />}
+                {error && !preview && <p role="alert" className="ingest-issues">{error}</p>}
+                <div className="ingest-footer">
+                    <span className="ingest-muted">{archive?.inspected
+                        ? `${archive.inspected.image_count.toLocaleString()} images · ${archive.inspected.classes.length.toLocaleString()} classes`
+                        : 'Inspect formats and classes before importing.'}</span>
+                    <button className="plain-button ingest-button ingest-primary" type="button" disabled={!archive || picking || operation !== null || writing}
+                        onClick={() => archive?.inspected ? openPreview(archive.inspected) : void inspectArchive()}>
+                        <ChevronRight size={15} aria-hidden="true" />{archive?.inspected ? 'Review classes' : 'Inspect archive'}
+                    </button>
+                </div>
+            </section>
 
-            <form className="grid items-end gap-2 sm:grid-cols-[10rem_minmax(0,1fr)_minmax(0,1fr)_auto]" onSubmit={submitSearch}>
+            <section className="ingest-source-content space-y-3" aria-label="Online catalogs" hidden={mode !== 'catalog'}>
+                <IngestSteps steps={['Search catalog', 'Download and inspect', 'Review classes', 'Import']}
+                    current={operation === 'import' ? 3 : outstanding.some(([, job]) => job.status === 'ready') ? 2 : search ? 1 : 0} />
+                <form className="ingest-catalog-form" onSubmit={submitSearch}>
                 <Select
                     label="Catalog"
                     aria-label="Dataset catalog"
@@ -547,9 +630,10 @@ export const LabeledDatasetImport = ({
                     value={classQuery}
                     onChange={(event) => setClassQuery(event.target.value)}
                 />
-                <Button type="submit" variant="secondary" disabled={(!query.trim() && !parseClasses(classQuery).length) || pendingPage === 1}>
-                    {pendingPage === 1 ? 'Searching…' : 'Search datasets'}
-                </Button>
+                <button className="plain-button ingest-button ingest-primary" type="submit"
+                    disabled={(!query.trim() && !parseClasses(classQuery).length) || pendingPage === 1}>
+                    <Search size={15} aria-hidden="true" />{pendingPage === 1 ? 'Searching…' : 'Search datasets'}
+                </button>
             </form>
 
             <div className="flex flex-wrap items-start justify-between gap-3 text-xs text-secondary">
@@ -559,46 +643,10 @@ export const LabeledDatasetImport = ({
                 </a>
             </div>
 
-            {pendingPage === 1 && provider === 'kaggle' && (
-                <p role="status" className="text-xs text-secondary">Searching and checking file listings…</p>
+            {pendingPage === 1 && (
+                <p role="status" className="ingest-muted">{provider === 'kaggle' ? 'Searching and checking file listings…' : 'Searching the catalog…'}</p>
             )}
-            {operation === 'preview' && <p role="status" className="text-xs text-secondary">Preparing dataset…</p>}
-            {searchError && <p role="alert" className="text-xs text-error">{searchError}</p>}
-            {error && !preview && <p role="alert" className="text-xs text-error">{error}</p>}
-            {notice && <p role="status" className="text-xs text-accent-success">{notice}</p>}
-            <section aria-labelledby="dataset-import-history" className="rounded-xl border border-graphite-700/70 px-3 py-2">
-                <h4 id="dataset-import-history" className="text-sm font-semibold">Datasets imported in this project</h4>
-                {history.length === 0 ? (
-                    <p className="mt-1 text-xs text-secondary">No datasets imported yet.</p>
-                ) : (
-                    <ul className="mt-1 max-h-44 divide-y divide-graphite-700/70 overflow-y-auto">
-                        {history.map(({ name, origin, catalog, source, imageCount }, index) => (
-                            <li key={`${source.path}:${index}`} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2 text-xs">
-                                {catalog ? (
-                                    <a className="break-all text-accent-primary hover:underline" href={catalog.url} target="_blank" rel="noreferrer">
-                                        {name}
-                                    </a>
-                                ) : <span className="break-all">{name}</span>}
-                                <span className="text-secondary">
-                                    {origin}{imageCount != null && ` · ${imageCount.toLocaleString()} ${imageCount === 1 ? 'image' : 'images'}`}
-                                    {source.added_at && <> · <time dateTime={source.added_at}>{source.added_at.slice(0, 10)}</time></>}
-                                </span>
-                            </li>
-                        ))}
-                    </ul>
-                )}
-            </section>
-            {(history.length > 0 || revision > 0) && (
-                <TrainingCompatibility projectId={projectId} revision={revision} onChanged={onImported} />
-            )}
-            {otherDownloads.length > 0 && (
-                <section aria-label="Other dataset downloads" className="rounded-xl border border-graphite-700/70 px-3">
-                    <h4 className="pt-2 text-sm font-semibold">Downloads</h4>
-                    <ul className="divide-y divide-graphite-700/70">
-                        {otherDownloads.map(([, job]) => renderResult(job.dataset, job.provider))}
-                    </ul>
-                </section>
-            )}
+            {searchError && <p role="alert" className="ingest-issues">{searchError}</p>}
             {search && rows.length === 0 && !search.nextPage && !pendingPage && !searchError && (
                 <p className="text-sm text-secondary">No datasets found for this search.</p>
             )}
@@ -619,9 +667,52 @@ export const LabeledDatasetImport = ({
                 </div>
             )}
 
-            {preview && (
+            </section>
+
+            {notice && <p role="status" className="ingest-message ingest-success">{notice}</p>}
+            {(sources?.some(source => source.labeled_dataset || isLabeledArchive(source.path)) || revision > 0) && (
+                <details className="ingest-message" onToggle={event => setCompatibilityOpen(event.currentTarget.open)}>
+                    <summary className="cursor-pointer">Training compatibility</summary>
+                    {compatibilityOpen && active && <TrainingCompatibility projectId={projectId} revision={revision} onChanged={onImported} />}
+                </details>
+            )}
+            {activityOutlet && createPortal(
+                <>
+                    {operation === 'preview' && mode !== 'archive' && <IngestProgress label="Inspecting local archive…" startedAt={startedAt} />}
+                    {operation === 'import' && <p className="ingest-muted">Importing labeled dataset…</p>}
+                    {outstanding.length > 0 ? <ul className="ingest-history" aria-label="Catalog downloads">
+                        {outstanding.map(([key, job]) => <li key={key} className="!block">
+                            <strong>{job.dataset.name}</strong>
+                            <p>{DATASET_CATALOGS[job.provider].label}</p>
+                            {job.status === 'downloading' ? <IngestProgress label="Downloading and inspecting…" startedAt={job.startedAt} />
+                                : job.status === 'ready' ? (
+                                    <div className="ingest-actions mt-1">
+                                        <span className="ingest-tag">Downloaded · review required</span>
+                                        <button type="button" className="plain-button ingest-button" disabled={writing || operation !== null}
+                                            onClick={() => openPreview(job.preview, key)}>Review classes</button>
+                                        <button type="button" className="plain-button ingest-button ingest-icon-button"
+                                            aria-label={`Dismiss download for ${job.dataset.name}`} onClick={() => updateDownload(downloadScope, key)}>
+                                            <X size={13} aria-hidden="true" />
+                                        </button>
+                                    </div>
+                                ) : (
+                                    <>
+                                        <p role="alert" className="ingest-issues">{job.message}</p>
+                                        <button type="button" className="plain-button ingest-button mt-1" disabled={writing}
+                                            onClick={() => void download(job.provider, job.dataset)}>Retry download</button>
+                                    </>
+                                )}
+                        </li>)}
+                    </ul> : !operation && <p className="ingest-muted">No pending catalog downloads.</p>}
+                </>,
+                activityOutlet,
+            )}
+
+            {preview && active && (
                 <ClassMappingDialog
-                    title="Map dataset classes"
+                    key={preview.signature + preview.path}
+                    native
+                    title="Review dataset classes"
                     subtitle={`${preview.name} · ${FORMAT_NAMES[preview.format]} · ${preview.image_count.toLocaleString()}` +
                         `${preview.image_count === 1 ? ' image' : ' images'}` +
                         (task === 'detection' ? ` · ${preview.box_count.toLocaleString()} ${preview.box_count === 1 ? 'box' : 'boxes'}` : '')}
@@ -630,11 +721,11 @@ export const LabeledDatasetImport = ({
                     action="Import dataset"
                     error={error}
                     filterImages
-                    progress={operation === 'import' && <DatasetImportProgress progress={importProgress} />}
+                    progress={operation === 'import' && <DatasetImportProgress progress={importProgress} startedAt={startedAt} />}
                     onClose={() => setPreview(null)}
                     onSave={(mapping) => void importDataset(mapping)}
                 />
             )}
-        </Card>
+        </>
     );
 };

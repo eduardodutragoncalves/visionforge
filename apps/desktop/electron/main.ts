@@ -180,6 +180,18 @@ async function handleOpenFiles() {
     return filePaths
 }
 
+async function handleOpenMedia() {
+    const options: OpenDialogOptions = {
+        title: 'Select images and videos',
+        properties: ['openFile', 'multiSelections'],
+    }
+    if (process.platform !== 'darwin') {
+        options.filters = [{ name: 'Images and videos', extensions: ['jpg', 'jpeg', 'png', 'bmp', 'webp', ...VIDEO_EXTENSIONS] }]
+    }
+    const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
+    return result.canceled ? [] : result.filePaths
+}
+
 async function handleOpenLabeledDataset() {
     const options: OpenDialogOptions = {
         title: 'Select a labeled dataset',
@@ -365,6 +377,7 @@ app.whenReady().then(() => {
     app.dock?.setIcon(APP_ICON)
     ipcMain.handle('dialog:openDirectory', handleOpenDirectory)
     ipcMain.handle('dialog:openFiles', handleOpenFiles)
+    ipcMain.handle('dialog:openMedia', handleOpenMedia)
     ipcMain.handle('dialog:openLabeledDataset', handleOpenLabeledDataset)
     ipcMain.handle('dialog:openModelWeights', handleOpenModelWeights)
     ipcMain.handle('dialog:openVideos', handleOpenVideos)

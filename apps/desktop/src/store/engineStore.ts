@@ -7,6 +7,7 @@ interface GpuState {
     memoryTotal: number;
     utilization: number;
     temperature: number;
+    reported?: { utilization: boolean; memoryUsed: boolean; memoryTotal: boolean; temperature: boolean };
 }
 
 interface GpuTimelineEntry {

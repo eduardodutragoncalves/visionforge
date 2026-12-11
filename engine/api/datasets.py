@@ -461,9 +461,9 @@ async def import_labeled_dataset(project_id: str, request: LabeledDatasetImportR
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @router.post("/projects/{project_id}/dataset/validate")
-async def validate_dataset(project_id: str):
+async def validate_dataset(project_id: str, request_id: Annotated[str | None, Query(max_length=64)] = None):
     try:
-        return await dataset_service.validate_current_dataset(project_id)
+        return await dataset_service.validate_current_dataset(project_id, request_id)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

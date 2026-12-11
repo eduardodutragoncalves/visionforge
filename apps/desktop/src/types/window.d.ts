@@ -8,6 +8,8 @@ declare global {
             onMaximizeChanged: (callback: (isMaximized: boolean) => void) => () => void;
             openDirectory: () => Promise<string | null>;
             openFiles: () => Promise<string[]>;
+            openMedia?: () => Promise<string[]>;
+            getPathForDroppedFile?: (file: File) => string;
             openLabeledDataset: () => Promise<string | null>;
             openModelWeights: () => Promise<string | null>;
             catalogTokenStatus: () => Promise<CatalogTokenStatus>;

@@ -49,7 +49,13 @@ export const useEngineConnection = () => {
                             utilization: gpu.utilization ?? 0,
                             memoryUsed: gpu.memory_used ?? gpu.memoryUsed ?? 0,
                             memoryTotal: gpu.memory_total ?? gpu.memoryTotal ?? 0,
-                            temperature: gpu.temperature ?? 0
+                            temperature: gpu.temperature ?? 0,
+                            reported: {
+                                utilization: Number.isFinite(gpu.utilization),
+                                memoryUsed: Number.isFinite(gpu.memory_used ?? gpu.memoryUsed),
+                                memoryTotal: Number.isFinite(gpu.memory_total ?? gpu.memoryTotal),
+                                temperature: Number.isFinite(gpu.temperature)
+                            }
                         }));
                         gpus.sort((a: any, b: any) => a.index - b.index);
                         setGpuStats(gpus, msg.data?.timestamp ?? Date.now() / 1000);
@@ -87,6 +93,8 @@ export const useEngineConnection = () => {
                         window.dispatchEvent(new CustomEvent('vf-export-failed', { detail: msg.data }));
                     } else if (msg.event === 'dataset/labeled_import_progress') {
                         window.dispatchEvent(new CustomEvent('vf-labeled-import-progress', { detail: msg.data }));
+                    } else if (msg.event === 'project/delete_progress') {
+                        window.dispatchEvent(new CustomEvent('vf-project-delete-progress', { detail: msg.data }));
                     }
                 } catch {
                     console.error("Failed to parse WS msg", event.data);

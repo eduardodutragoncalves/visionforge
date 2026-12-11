@@ -1,207 +1,156 @@
-import React from 'react';
-import clsx from 'clsx';
-import { motion, useMotionValue, useReducedMotion, useSpring, useTransform } from 'framer-motion';
-import { ArrowUpRight, Trash2 } from 'lucide-react';
-import classificationCover from '../../assets/project-covers/classification.svg';
-import detectionCover from '../../assets/project-covers/detection.svg';
+import { memo, useState, type MouseEvent } from 'react';
+import { Link } from 'react-router-dom';
+import { BarChart3, CalendarDays, PlayCircle, FolderOpen, Image as ImageIcon, Layers3, MoreHorizontal,
+    ScanLine, Shapes, Tag, Target } from 'lucide-react';
+import { ENGINE_HTTP_URL } from '../../lib/engine';
+import { displayCoverage, formatLabelCoverage, labelCoverage, labelStatuses, projectCount, projectPaths,
+    projectTimestamp, projectType, projectTypes, type LabelCoverage, type ProjectSummary } from '../../lib/projects';
+import { useDatasetPreferences } from '../../store/datasetPreferences';
 
-export type ProjectCardType = 'classification' | 'detection';
+const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' });
 
-/** Illustration used until a project has images of its own. */
-export const DEFAULT_PROJECT_COVERS: Record<ProjectCardType, string> = {
-    classification: classificationCover,
-    detection: detectionCover,
-};
-
-/** Drifting lines drawn over the cover while the card is hovered. */
-const GenerativeArtCanvas = ({ active }: { active: boolean }) => {
-    const canvasRef = React.useRef<HTMLCanvasElement>(null);
-
-    React.useEffect(() => {
-        const canvas = canvasRef.current;
-        const context = canvas?.getContext('2d');
-        if (!canvas || !context) return;
-        canvas.width = 400;
-        canvas.height = 400;
-        context.clearRect(0, 0, canvas.width, canvas.height);
-        // Nothing is animated (and no frame is requested) unless the card is hovered.
-        if (!active) return;
-
-        const lines = Array.from({ length: 30 }, () => ({
-            x: Math.random() * canvas.width,
-            y: Math.random() * canvas.height,
-            speed: Math.random() * 0.5 + 0.1,
-            angle: Math.random() * Math.PI * 2,
-            length: Math.random() * 20 + 5,
-        }));
-        let frame = 0;
-        const animate = () => {
-            context.clearRect(0, 0, canvas.width, canvas.height);
-            for (const line of lines) {
-                line.x += Math.cos(line.angle) * line.speed;
-                line.y += Math.sin(line.angle) * line.speed;
-                if (line.x < 0 || line.x > canvas.width || line.y < 0 || line.y > canvas.height) {
-                    line.x = Math.random() * canvas.width;
-                    line.y = Math.random() * canvas.height;
-                }
-                context.beginPath();
-                context.moveTo(line.x, line.y);
-                context.lineTo(line.x - Math.cos(line.angle) * line.length, line.y - Math.sin(line.angle) * line.length);
-                context.strokeStyle = `rgba(47, 184, 255, ${Math.random() * 0.3 + 0.15})`;
-                context.lineWidth = 1;
-                context.stroke();
-            }
-            frame = requestAnimationFrame(animate);
-        };
-        animate();
-        return () => cancelAnimationFrame(frame);
-    }, [active]);
-
-    return (
-        <canvas
-            ref={canvasRef}
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 h-full w-full opacity-0 transition-opacity duration-500 group-hover:opacity-100"
-        />
-    );
-};
-
-export interface ProjectCardProps {
-    title: string;
-    subtitle?: string;
-    description?: string;
-    type: ProjectCardType;
-    /** A dataset image of the project; the type's default cover is used when absent or broken. */
-    image?: string | null;
-    stats?: { label: string; value: React.ReactNode }[];
-    footnote?: string;
-    /** Position in the grid, used to stagger the entrance. */
-    index?: number;
-    onOpen: () => void;
-    onDelete?: () => void;
-    deleteDisabled?: boolean;
+interface ProjectViewProps {
+    project: ProjectSummary;
+    training: boolean;
+    openMenu: (project: ProjectSummary, anchor: HTMLButtonElement) => void;
 }
 
-/** Project card with a cover image, 3D tilt and generative lines on hover. */
-export const ProjectCard = ({
-    title, subtitle, description, type, image, stats = [], footnote, index = 0, onOpen, onDelete, deleteDisabled,
-}: ProjectCardProps) => {
-    const reducedMotion = useReducedMotion();
-    const [hovered, setHovered] = React.useState(false);
-    const [broken, setBroken] = React.useState<string | null>(null);
-    const x = useMotionValue(0);
-    const y = useMotionValue(0);
-    const rotateX = useTransform(useSpring(y), [-0.5, 0.5], ['8deg', '-8deg']);
-    const rotateY = useTransform(useSpring(x), [-0.5, 0.5], ['-8deg', '8deg']);
+const formatUpdated = (project: ProjectSummary) => {
+    const time = projectTimestamp(project.updated_at);
+    return time === null ? '—' : dateTime.format(time);
+};
 
-    const isDetection = type === 'detection';
-    const fallback = DEFAULT_PROJECT_COVERS[type];
-    const usesOwnImage = Boolean(image) && broken !== image;
-    const cover = usesOwnImage ? image! : fallback;
+export const ProjectThumbnail = memo(function ProjectThumbnail({ project, compact = false }: {
+    project: ProjectSummary; compact?: boolean;
+}) {
+    const [failedUrl, setFailedUrl] = useState<string | null>(null);
+    const source = project.cover_image_id
+        ? ENGINE_HTTP_URL + projectPaths(project.id).dataset + '/images/' +
+        encodeURIComponent(project.cover_image_id) + '/thumbnail?size=' + (compact ? 128 : 512)
+        : null;
+    return (
+        <div className={compact ? 'project-cover project-cover-small' : 'project-cover'} aria-hidden="true">
+            {source && failedUrl !== source
+                ? <img src={source} alt="" loading="lazy" decoding="async" draggable={false} onError={() => setFailedUrl(source)} />
+                : <ImageIcon size={compact ? 19 : 29} />}
+        </div>
+    );
+});
 
-    const handleMouseMove = (event: React.MouseEvent<HTMLDivElement>) => {
-        // Also covers a pointer that was already over the card when it mounted.
-        setHovered(true);
-        if (reducedMotion) return;
-        const rect = event.currentTarget.getBoundingClientRect();
-        x.set((event.clientX - rect.left) / rect.width - 0.5);
-        y.set((event.clientY - rect.top) / rect.height - 0.5);
-    };
-    const resetTilt = () => {
-        x.set(0);
-        y.set(0);
+function ProjectBadges({ project, training }: Pick<ProjectViewProps, 'project' | 'training'>) {
+    const type = projectType(project.analysis_type);
+    const Icon = type === 'detection' ? Target : type === 'classification' ? Layers3 : Shapes;
+    return (
+        <>
+            <span className={`project-tag project-type-${type}`}><Icon size={14} aria-hidden="true" />{projectTypes[type]}</span>
+            {training && <span className="project-tag project-training"><PlayCircle size={13} aria-hidden="true" />Training</span>}
+        </>
+    );
+}
+
+function ProjectCoverage({ coverage, compact = false }: { coverage: LabelCoverage; compact?: boolean }) {
+    const value = displayCoverage(coverage);
+    const label = formatLabelCoverage(coverage);
+    return (
+        <div className="project-coverage">
+            <div className="project-coverage-info">
+                <span title={coverage.inconsistent ? 'Image and label counts are inconsistent.' : undefined}>
+                    {compact ? labelStatuses[coverage.status] : 'Label coverage'}
+                </span>
+                <strong title={coverage.inconsistent ? 'Image and label counts are inconsistent.' : undefined}>
+                    {compact && value === null ? null : label}
+                </strong>
+            </div>
+            {value !== null && (
+                <div className={`project-progress project-progress-${coverage.status}`} role="progressbar"
+                    aria-label="Label coverage" aria-valuenow={value} aria-valuetext={label}>
+                    <span style={{ width: `${value}%` }} />
+                </div>
+            )}
+            {coverage.inconsistent && <span className="project-count-warning">Image counts are inconsistent</span>}
+            {!compact && value !== null && <span className={`project-label-state state-${coverage.status}`}>{labelStatuses[coverage.status]}</span>}
+        </div>
+    );
+}
+
+function ProjectActions({ project, compact = false }: { project: ProjectSummary; compact?: boolean }) {
+    const paths = projectPaths(project.id);
+    const onLabel = (event: MouseEvent<HTMLAnchorElement>) => {
+        if (!event.defaultPrevented) useDatasetPreferences.getState().setDatasetTab(project.id, 'labeling');
     };
 
     return (
-        <motion.div
-            initial={reducedMotion ? false : { y: 40, opacity: 0 }}
-            animate={{ y: 0, opacity: 1 }}
-            transition={{ type: 'spring', bounce: 0.3, duration: 0.7, delay: Math.min(index, 8) * 0.06 }}
-            onMouseMove={handleMouseMove}
-            onMouseLeave={() => { resetTilt(); setHovered(false); }}
-            onMouseEnter={() => setHovered(true)}
-            onFocusCapture={() => setHovered(true)}
-            onBlurCapture={() => setHovered(false)}
-            style={reducedMotion ? undefined : { rotateX, rotateY, transformStyle: 'preserve-3d' }}
-            className="group relative h-80 w-full rounded-xl border border-graphite-700/70 bg-graphite-900 transition-colors hover:border-accent-primary/60 focus-within:border-accent-primary/60"
-        >
-            <div
-                style={reducedMotion ? undefined : { transform: 'translateZ(40px)', transformStyle: 'preserve-3d' }}
-                className="absolute inset-3 flex flex-col justify-end overflow-hidden rounded-lg p-4"
-            >
-                <img
-                    src={cover}
-                    alt=""
-                    loading="lazy"
-                    draggable={false}
-                    onError={() => { if (usesOwnImage) setBroken(image!); }}
-                    className="absolute inset-0 h-full w-full object-cover object-center transition-transform duration-500 group-hover:scale-110"
-                />
-                <GenerativeArtCanvas active={hovered && !reducedMotion} />
-                <div className="absolute inset-0 bg-gradient-to-t from-graphite-950 via-graphite-950/70 to-graphite-950/10" />
+        <div className={`project-actions${compact ? ' project-actions-compact' : ''}`} aria-label={`Actions for ${project.name}`}>
+            <Link className="project-button project-primary" to={paths.dataset} aria-label={`Open project ${project.name}`}>
+                <FolderOpen size={15} aria-hidden="true" />{compact ? 'Open' : 'Open Project'}</Link>
+            <Link className="project-button" to={paths.train} aria-label={`Train ${project.name}`}>
+                <PlayCircle size={15} aria-hidden="true" />Train</Link>
+            <Link className="project-button" to={paths.dataset} onClick={onLabel} aria-label={`Label ${project.name}`}>
+                <Tag size={15} aria-hidden="true" />Label</Link>
+            <Link className="project-button" to={paths.results} aria-label={`Results for ${project.name}`}>
+                <BarChart3 size={15} aria-hidden="true" />Results</Link>
+        </div>
+    );
+}
 
-                {/* The whole cover opens the project; the real controls sit above it. */}
-                <button
-                    type="button"
-                    onClick={onOpen}
-                    aria-label={`Open project ${title}`}
-                    className="plain-button absolute inset-0 z-10 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
-                />
+function MenuButton({ project, openMenu }: Pick<ProjectViewProps, 'project' | 'openMenu'>) {
+    return <button className="plain-button project-menu-trigger" type="button" aria-label={`More actions for ${project.name}`} aria-haspopup="menu"
+        onClick={event => openMenu(project, event.currentTarget)}><MoreHorizontal size={17} aria-hidden="true" /></button>;
+}
 
-                <span
-                    className={clsx(
-                        'absolute left-3 top-3 z-20 rounded-full border px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.18em] backdrop-blur-sm',
-                        isDetection
-                            ? 'border-accent-warning/60 bg-graphite-950/70 text-accent-warning'
-                            : 'border-accent-primary/60 bg-graphite-950/70 text-accent-primary'
-                    )}
-                >
-                    {isDetection ? 'Object detection' : 'Classification'}
-                </span>
-
-                <div className="absolute right-3 top-3 z-20 flex items-center gap-1.5">
-                    {onDelete && (
-                        <button
-                            type="button"
-                            onClick={onDelete}
-                            disabled={deleteDisabled}
-                            aria-label={`Delete project ${title}`}
-                            title="Delete project"
-                            className="plain-button rounded-full border border-graphite-700/70 bg-graphite-950/70 p-1.5 text-secondary opacity-0 backdrop-blur-sm transition hover:border-accent-error/70 hover:text-accent-error focus:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-error group-hover:opacity-100"
-                        >
-                            <Trash2 size={14} aria-hidden="true" />
-                        </button>
-                    )}
-                    <span aria-hidden="true" className="pointer-events-none text-bone opacity-0 transition-opacity duration-300 group-hover:opacity-100">
-                        <ArrowUpRight size={20} />
-                    </span>
-                </div>
-
-                <div className="pointer-events-none relative z-20">
-                    <h3 className="truncate text-xl font-bold text-bone" title={title}>{title}</h3>
-                    {subtitle && <div className="truncate font-mono text-[11px] text-haze">{subtitle}</div>}
-                    {stats.length > 0 && (
-                        <dl className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
-                            {stats.map((stat) => (
-                                <div key={stat.label} className="flex items-baseline gap-1.5">
-                                    <dd className="font-semibold tabular-nums text-bone">{stat.value}</dd>
-                                    <dt className="uppercase tracking-[0.16em] text-haze">{stat.label}</dt>
-                                </div>
-                            ))}
-                        </dl>
-                    )}
-                    {/* Revealed on hover/focus, like the caption of the original gallery card. */}
-                    <motion.div
-                        initial={false}
-                        animate={{ height: hovered ? 'auto' : 0, opacity: hovered ? 1 : 0, y: hovered ? 0 : 12 }}
-                        transition={reducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 200, damping: 22 }}
-                        className="overflow-hidden"
-                    >
-                        <p className="mt-2 line-clamp-2 text-sm text-secondary">{description || 'No description.'}</p>
-                        {footnote && <p className="mt-1 text-[11px] text-haze">{footnote}</p>}
-                    </motion.div>
+export const ProjectCard = memo(function ProjectCard({ project, training, openMenu }: ProjectViewProps) {
+    const coverage = labelCoverage(project.images_total, project.labeled_images);
+    return (
+        <article className="project-tile">
+            <div className="project-tile-hero">
+                <ProjectThumbnail project={project} />
+                <div className="project-tile-badges">
+                    <ProjectBadges project={project} training={training} />
+                    <MenuButton project={project} openMenu={openMenu} />
                 </div>
             </div>
-        </motion.div>
+            <div className="project-tile-body">
+                <h3><Link to={projectPaths(project.id).dataset}>{project.name}</Link></h3>
+                {project.description?.trim() && <p className="project-description">{project.description}</p>}
+                <ProjectCoverage coverage={coverage} />
+                <dl className="project-metrics">
+                    <div><dt><ImageIcon size={15} aria-hidden="true" />Images</dt><dd>{projectCount(project.images_total)}</dd></div>
+                    <div><dt><Tag size={15} aria-hidden="true" />Labeled</dt><dd>{projectCount(project.labeled_images)}</dd></div>
+                    <div><dt><ScanLine size={15} aria-hidden="true" />Pending</dt><dd>{projectCount(coverage.pending)}</dd></div>
+                    <div><dt><Layers3 size={15} aria-hidden="true" />Classes</dt><dd>{projectCount(project.classes_total)}</dd></div>
+                    <div><dt><PlayCircle size={15} aria-hidden="true" />Runs</dt><dd>{projectCount(project.runs_total)}</dd></div>
+                    <div className="project-updated"><dt><CalendarDays size={15} aria-hidden="true" />Updated</dt><dd>{formatUpdated(project)}</dd></div>
+                </dl>
+                <ProjectActions project={project} />
+            </div>
+        </article>
     );
-};
+});
+
+export function ProjectTable({ projects, activeProjectId, openMenu }: {
+    projects: ProjectSummary[]; activeProjectId: string | null; openMenu: ProjectViewProps['openMenu'];
+}) {
+    return (
+        <div className="project-table-scroll" role="region" aria-label="Project list" tabIndex={0}>
+            <table className="project-table">
+                <thead><tr>{['Project', 'Type', 'Images', 'Labeled', 'Pending', 'Label coverage', 'Classes', 'Runs', 'Updated', 'Actions']
+                    .map(column => <th key={column} scope="col">{column}</th>)}</tr></thead>
+                <tbody>{projects.map(project => {
+                    const coverage = labelCoverage(project.images_total, project.labeled_images);
+                    return <tr key={project.id}>
+                        <th scope="row"><div className="project-table-identity"><ProjectThumbnail project={project} compact />
+                            <div><Link to={projectPaths(project.id).dataset}>{project.name}</Link>
+                                {project.description?.trim() && <p>{project.description}</p>}</div></div></th>
+                        <td><div className="project-table-badges"><ProjectBadges project={project} training={activeProjectId === project.id} /></div></td>
+                        <td>{projectCount(project.images_total)}</td><td>{projectCount(project.labeled_images)}</td>
+                        <td>{projectCount(coverage.pending)}</td><td><ProjectCoverage coverage={coverage} compact /></td>
+                        <td>{projectCount(project.classes_total)}</td><td>{projectCount(project.runs_total)}</td>
+                        <td className="project-table-updated">{formatUpdated(project)}</td>
+                        <td><div className="project-table-actions"><ProjectActions project={project} compact />
+                            <MenuButton project={project} openMenu={openMenu} /></div></td>
+                    </tr>;
+                })}</tbody>
+            </table>
+        </div>
+    );
+}

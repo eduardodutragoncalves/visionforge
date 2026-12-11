@@ -7,7 +7,7 @@ import re
 import shutil
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
-from datetime import datetime
+from datetime import datetime, timezone
 
 from engine.core.events import manager
 from engine.core.tasks import spawn
@@ -189,14 +189,15 @@ class Orchestrator:
             return
         self.queued_run_ids.discard(run_id)
         self.queued_jobs.pop(run_id, None)
+        job["started_at"] = datetime.now(timezone.utc).isoformat()
         self.active_jobs[run_id] = job
         await self._run_job(job)
 
-    def get_training_queue(self) -> dict:
+    def get_training_queue(self, *, overview: bool = False) -> dict:
         def describe(job: dict, status: str, position: int | None = None) -> dict:
             config = job["config"]
             requirement = job.get("gpu_memory") or {}
-            return {
+            row = {
                 "run_id": job["run_id"],
                 "project_id": job["project_id"],
                 "name": job.get("name") or job["run_id"],
@@ -209,16 +210,23 @@ class Orchestrator:
                 "min_free_vram_mib": requirement.get("minimum_mib"),
                 "free_vram_mib": job.get("free_vram_mib", {}),
             }
+            if overview:
+                row["started_at"] = job.get("started_at")
+                row["target"] = config.get("target") or config.get("runtime") or "local"
+            return row
 
-        active = next((job for job in self.active_jobs.values() if job["config"].get("type") != "export"), None)
+        active = [job for job in self.active_jobs.values() if job["config"].get("type") != "export"]
         waiting = [job for job in self.queued_jobs.values() if job["config"].get("type") != "export"]
-        return {
-            "active": describe(active, "running") if active else None,
+        result = {
+            "active": [describe(job, "running") for job in active] if overview else (describe(active[0], "running") if active else None),
             "pending": [
                 describe(job, "waiting_for_vram" if "free_vram_mib" in job else "queued", position)
                 for position, job in enumerate(waiting, 1)
             ],
         }
+        if overview:
+            result["processing"] = len(self.active_jobs) - len(active)
+        return result
 
     def cancel_queued_training(self, project_id: str, run_id: str) -> bool:
         job = self.queued_jobs.get(run_id)

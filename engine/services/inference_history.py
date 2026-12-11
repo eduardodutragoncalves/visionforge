@@ -1,14 +1,18 @@
 import hashlib
 import logging
+import math
 import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, List
 
 from engine.io import paths, manifests
+from engine.services.inference_service import inference_service
 
 logger = logging.getLogger("VisionForge.InferenceHistory")
 LABELED_FEEDBACK = {"correct", "incorrect"}
+BOX_VERDICTS = {"correct", "wrong_class", "wrong_position"}
+BOX_REVIEW_IOU = 0.5
 
 
 class InferenceHistoryService:
@@ -107,29 +111,16 @@ class InferenceHistoryService:
         normalized = "".join(ch for ch in normalized if ch.isalnum() or ch == " ")
         return normalized.strip()
 
-    def _prediction_identity(self, task: str | None, predictions: List[Dict[str, Any]]) -> str:
+    def _classification_identity(self, predictions: List[Dict[str, Any]]) -> str:
         if not isinstance(predictions, list) or len(predictions) == 0:
             return "none"
-
-        normalized_task = str(task or "").strip().lower()
-        if normalized_task == "classify":
-            top = predictions[0] if predictions else None
-            if not top:
-                return "none"
-            normalized_label = self._normalize_class_key(top.get("class_name"))
-            if normalized_label:
-                return f"cls:{normalized_label}"
-            class_id = top.get("class_id")
-            return f"id:{class_id}" if class_id is not None else "none"
-
-        ranked = sorted(predictions, key=lambda item: float(item.get("confidence", 0.0)), reverse=True)
-        top_detection = ranked[0] if ranked else None
-        if not top_detection:
+        top = predictions[0]
+        if not top:
             return "none"
-        normalized_label = self._normalize_class_key(top_detection.get("class_name"))
+        normalized_label = self._normalize_class_key(top.get("class_name"))
         if normalized_label:
-            return f"det:{normalized_label}"
-        class_id = top_detection.get("class_id")
+            return f"cls:{normalized_label}"
+        class_id = top.get("class_id")
         return f"id:{class_id}" if class_id is not None else "none"
 
     def _infer_reference_identity(self, entry: Dict[str, Any], exclude_variant_id: str = "") -> str | None:
@@ -139,10 +130,12 @@ class InferenceHistoryService:
         for variant_id, variant_data in variants.items():
             if exclude_variant_id and variant_id == exclude_variant_id:
                 continue
+            if variant_data.get("task") != "classify":
+                continue
             feedback = variant_data.get("feedback")
             if feedback != "correct":
                 continue
-            identity = self._prediction_identity(variant_data.get("task"), variant_data.get("predictions") or [])
+            identity = self._classification_identity(variant_data.get("predictions") or [])
             if identity == "none":
                 continue
             positive_votes[identity] = positive_votes.get(identity, 0) + 1
@@ -150,6 +143,49 @@ class InferenceHistoryService:
         if not positive_votes:
             return None
         return sorted(positive_votes.items(), key=lambda item: (-item[1], item[0]))[0][0]
+
+    @staticmethod
+    def _valid_box(prediction):
+        box = prediction.get("box")
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            return None
+        if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in box):
+            return None
+        return list(box) if box[0] < box[2] and box[1] < box[3] else None
+
+    def _box_class(self, prediction):
+        name = self._normalize_class_key(prediction.get("class_name"))
+        return f"name:{name}" if name else f"id:{prediction.get('class_id')}"
+
+    def _matching_box_review(self, prediction, box, reviews):
+        class_key = self._box_class(prediction)
+        # The most recent review takes precedence when overlapping areas were reviewed again.
+        return next((review for review in reversed(reviews)
+                     if review["class_key"] == class_key
+                     and inference_service._box_iou_xyxy(box, review["box"]) >= BOX_REVIEW_IOU), None)
+
+    def _apply_box_reviews(self, variant, reviews):
+        if variant.get("task") == "classify":
+            return
+        feedback = {}
+        total = 0
+        for index, prediction in enumerate(variant.get("predictions") or []):
+            box = self._valid_box(prediction)
+            if box is None:
+                continue
+            total += 1
+            match = self._matching_box_review(prediction, box, reviews)
+            if match:
+                feedback[str(index)] = match["verdict"]
+
+        if not feedback and "box_feedback" not in variant:
+            return
+        verdict = None
+        if any(value != "correct" for value in feedback.values()):
+            verdict = "incorrect"
+        elif total > 0 and len(feedback) == total:
+            verdict = "correct"
+        variant.update(box_feedback=feedback, feedback=verdict, feedback_origin="box_review" if verdict else None)
 
     def record_inference(
         self,
@@ -189,23 +225,66 @@ class InferenceHistoryService:
 
         entry["last_tested_at"] = now
         variants = entry.setdefault("variants", {})
-        previous_feedback = variants.get(variant_id, {}).get("feedback")
-        reference_identity = self._infer_reference_identity(entry, exclude_variant_id=variant_id)
-        current_identity = self._prediction_identity(result.get("task"), result.get("predictions", []))
+        previous = variants.get(variant_id, {})
+        task = result.get("task")
+        predictions = result.get("predictions", [])
+        previous_feedback = previous.get("feedback") if previous.get("task") == task else None
         auto_feedback = None
-        if previous_feedback not in LABELED_FEEDBACK and reference_identity and current_identity != "none":
-            auto_feedback = "correct" if current_identity == reference_identity else "incorrect"
-        variants[variant_id] = {
+        if task == "classify" and previous_feedback not in LABELED_FEEDBACK:
+            reference_identity = self._infer_reference_identity(entry, exclude_variant_id=variant_id)
+            current_identity = self._classification_identity(predictions)
+            if reference_identity and current_identity != "none":
+                auto_feedback = "correct" if current_identity == reference_identity else "incorrect"
+        elif task != "classify" and ("box_feedback" in previous or previous.get("predictions") != predictions):
+            previous_feedback = None
+        variant = {
             "variant_id": variant_id,
             "tested_at": now,
-            "task": result.get("task"),
-            "predictions": result.get("predictions", []),
+            "task": task,
+            "predictions": predictions,
             "latency_ms": result.get("latency_ms"),
             "fps_est": result.get("fps_est"),
             "feedback": previous_feedback if previous_feedback in LABELED_FEEDBACK else auto_feedback,
-            "feedback_origin": "manual" if previous_feedback in LABELED_FEEDBACK else ("auto" if auto_feedback else None)
+            "feedback_origin": previous.get("feedback_origin") if previous_feedback in LABELED_FEEDBACK else ("auto" if auto_feedback else None)
         }
+        self._apply_box_reviews(variant, entry.get("detection_reviews") or [])
+        variants[variant_id] = variant
 
+        self._save_history(project_id, history)
+        return entry
+
+    def set_box_feedback(self, project_id, image_id, variant_id, prediction_index, verdict, tested_at):
+        if verdict is not None and verdict not in BOX_VERDICTS:
+            raise ValueError("Invalid detection box verdict")
+        history = self._load_history(project_id)
+        entry = next((item for item in history.get("items", []) if item.get("image_id") == image_id), None)
+        if not entry:
+            raise ValueError("History item not found")
+        variants = entry.get("variants") or {}
+        variant = variants.get(variant_id)
+        if not variant or variant.get("task") == "classify":
+            raise ValueError("Detection result not found")
+        if tested_at is not None and tested_at != variant.get("tested_at"):
+            raise ValueError("This model result changed. Refresh the image and choose the box again.")
+        predictions = variant.get("predictions") or []
+        if not 0 <= prediction_index < len(predictions):
+            raise ValueError("Detection box not found")
+        prediction = predictions[prediction_index]
+        box = self._valid_box(prediction)
+        if box is None:
+            raise ValueError("Detection box not found")
+
+        reviews = entry.setdefault("detection_reviews", [])
+        if verdict is None:
+            match = self._matching_box_review(prediction, box, reviews)
+            if match:
+                reviews.remove(match)
+        else:
+            class_key = self._box_class(prediction)
+            reviews[:] = [review for review in reviews if review["class_key"] != class_key or review["box"] != box]
+            reviews.append({"class_key": class_key, "box": box, "verdict": verdict})
+        for result in variants.values():
+            self._apply_box_reviews(result, reviews)
         self._save_history(project_id, history)
         return entry
 
@@ -218,6 +297,8 @@ class InferenceHistoryService:
         variants = entry.setdefault("variants", {})
         if variant_id not in variants:
             raise ValueError("Variant result not found")
+        if variants[variant_id].get("box_feedback"):
+            raise ValueError("Review detection boxes individually.")
         variants[variant_id]["feedback"] = verdict
         variants[variant_id]["feedback_origin"] = "manual" if verdict in LABELED_FEEDBACK else None
         self._save_history(project_id, history)
@@ -235,6 +316,8 @@ class InferenceHistoryService:
         for variant_id, verdict in updates.items():
             if variant_id not in variants:
                 continue
+            if variants[variant_id].get("box_feedback"):
+                raise ValueError("Review detection boxes individually.")
             variants[variant_id]["feedback"] = verdict
             variants[variant_id]["feedback_origin"] = "manual" if verdict in LABELED_FEEDBACK else None
             updated[variant_id] = variants[variant_id]

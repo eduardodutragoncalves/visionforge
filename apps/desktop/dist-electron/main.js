@@ -249,6 +249,17 @@ async function handleOpenFiles() {
   }
   return filePaths;
 }
+async function handleOpenMedia() {
+  const options = {
+    title: "Select images and videos",
+    properties: ["openFile", "multiSelections"]
+  };
+  if (process.platform !== "darwin") {
+    options.filters = [{ name: "Images and videos", extensions: ["jpg", "jpeg", "png", "bmp", "webp", ...VIDEO_EXTENSIONS] }];
+  }
+  const result = win ? await electron.dialog.showOpenDialog(win, options) : await electron.dialog.showOpenDialog(options);
+  return result.canceled ? [] : result.filePaths;
+}
 async function handleOpenLabeledDataset() {
   const options = {
     title: "Select a labeled dataset",
@@ -401,6 +412,7 @@ electron.app.whenReady().then(() => {
   electron.app.dock?.setIcon(APP_ICON);
   electron.ipcMain.handle("dialog:openDirectory", handleOpenDirectory);
   electron.ipcMain.handle("dialog:openFiles", handleOpenFiles);
+  electron.ipcMain.handle("dialog:openMedia", handleOpenMedia);
   electron.ipcMain.handle("dialog:openLabeledDataset", handleOpenLabeledDataset);
   electron.ipcMain.handle("dialog:openModelWeights", handleOpenModelWeights);
   electron.ipcMain.handle("dialog:openVideos", handleOpenVideos);

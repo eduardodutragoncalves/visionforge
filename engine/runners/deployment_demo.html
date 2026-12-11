@@ -49,6 +49,7 @@
         .secondary { background: white; border-color: #b5c7e8; color: var(--accent); }
         .secondary:hover { background: #eff5ff; }
         .device-picker { margin-top: 17px; }
+        .device-controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
         .device-picker label { display: block; margin-bottom: 5px; font-size: .9rem; font-weight: 650; }
         .device-picker select { max-width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: white; color: inherit; font: inherit; font-size: .9rem; }
         .device-picker p { margin-top: 6px; color: var(--muted); font-size: .83rem; }
@@ -121,11 +122,21 @@
             <input type="file" id="files" accept="{{ (image_extensions + video_extensions) | join(',') }}" multiple hidden>
         </div>
         <div class="device-picker">
-            <label for="inference-device">Inference device</label>
-            <select id="inference-device" aria-describedby="device-hint">
-                <option value="auto">Automatic</option>
-            </select>
-            <p id="device-hint" hidden>With both GPUs selected, multiple files can run in parallel. A single video shares its frames across both GPUs.</p>
+            <div class="device-controls">
+                <div>
+                    <label for="inference-device">Inference device</label>
+                    <select id="inference-device" aria-describedby="device-hint">
+                        <option value="auto">Automatic</option>
+                    </select>
+                </div>
+                <div id="worker-picker" hidden>
+                    <label for="workers-per-gpu">Workers per GPU</label>
+                    <select id="workers-per-gpu" aria-describedby="device-hint">
+                        <option value="1">1</option>
+                    </select>
+                </div>
+            </div>
+            <p id="device-hint" hidden></p>
         </div>
         <div class="toolbar">
             <p class="summary" id="summary" role="status">No files selected</p>
@@ -164,6 +175,8 @@
     const runButton = document.querySelector('#run');
     const deviceSelect = document.querySelector('#inference-device');
     const deviceHint = document.querySelector('#device-hint');
+    const workerPicker = document.querySelector('#worker-picker');
+    const workerSelect = document.querySelector('#workers-per-gpu');
     const queue = document.querySelector('#queue');
     const summary = document.querySelector('#summary');
     const feedback = document.querySelector('#feedback');
@@ -181,7 +194,9 @@
     const statusesToPoll = ['restoring', 'queued', 'processing'];
     const storageKey = 'visionforge-demo-jobs';
     const deviceStorageKey = 'visionforge-demo-device';
+    const workerStorageKey = 'visionforge-demo-gpu-workers';
     const deviceOptions = new Map([['auto', ['auto']]]);
+    let gpuCount = 0;
     let uploading = false;
     let polling = false;
     let lastUpdate;
@@ -209,27 +224,54 @@
         }).join(' + ');
     }
 
+    function formatJobDevices(job) {
+        const devices = formatDevices(job?.devices);
+        return job?.workers > 1 ? `${devices} · ${job.workers} workers` : devices;
+    }
+
+    function updateDeviceControls() {
+        const devices = deviceOptions.get(deviceSelect.value);
+        const gpuSelected = !devices.includes('auto') && !devices.includes('cpu');
+        workerPicker.hidden = !gpuSelected || workerSelect.options.length === 1;
+        deviceHint.hidden = !gpuCount;
+        if (gpuSelected) {
+            const workers = workerPicker.hidden ? 1 : Number(workerSelect.value);
+            const total = devices.length * workers;
+            deviceHint.textContent = `${total} model ${total === 1 ? 'instance' : 'instances'} across ` +
+                `${devices.length} ${devices.length === 1 ? 'GPU' : 'GPUs'}.`;
+            if (total > 1) deviceHint.textContent += ' Workers process files in parallel or share the frames of a single video.';
+        } else {
+            deviceHint.textContent = 'Select a GPU to configure workers and run model instances in parallel.';
+        }
+    }
+
     async function loadDevices() {
         try {
             const response = await fetch('/api/jobs', { cache: 'no-store' });
             if (!response.ok) return;
-            const { devices = [] } = await response.json();
+            const { devices = [], max_workers_per_gpu = 1 } = await response.json();
             for (const device of devices) {
                 deviceOptions.set(device.id, [device.id]);
                 deviceSelect.add(new Option(device.label, device.id));
             }
             const gpus = devices.filter(device => device.id !== 'cpu');
+            gpuCount = gpus.length;
             if (gpus.length > 1) {
                 deviceOptions.set('parallel', gpus.map(device => device.id));
                 const label = gpus.length === 2 ? 'Both GPUs (parallel)' : 'All GPUs (parallel)';
                 deviceSelect.add(new Option(label, 'parallel'));
-                deviceHint.textContent = 'With multiple GPUs selected, files can run in parallel. A single video shares its frames across the selected GPUs.';
-                deviceHint.hidden = false;
             }
+            for (let workers = 2; workers <= max_workers_per_gpu; workers++) workerSelect.add(new Option(workers, workers));
             const saved = localStorage.getItem(deviceStorageKey);
             if (deviceOptions.has(saved)) deviceSelect.value = saved;
+            const savedWorkers = Number(localStorage.getItem(workerStorageKey));
+            if (Number.isInteger(savedWorkers) && savedWorkers > 0 && savedWorkers <= max_workers_per_gpu) {
+                workerSelect.value = savedWorkers;
+            }
         } catch {
             // Automatic mode remains available when device detection or storage is unavailable.
+        } finally {
+            updateDeviceControls();
         }
     }
 
@@ -250,7 +292,7 @@
             activity.dataset.state = status;
             activityName.textContent = job && !job.filename && !current.file ? (current.size ? formatSize(current.size) : '') : name;
             activityDetail.textContent = current.detail.textContent;
-            activityDevice.textContent = formatDevices(job?.devices);
+            activityDevice.textContent = formatJobDevices(job);
             activityTime.textContent = job?.started_at
                 ? formatElapsed(Math.max(0, Math.floor((job.finished_at || Date.now() / 1000) - job.started_at))) + ' elapsed'
                 : '';
@@ -375,7 +417,7 @@
 
     function applyJob(item, job) {
         item.job = job;
-        item.row.querySelector('.file-device').textContent = formatDevices(job.devices);
+        item.row.querySelector('.file-device').textContent = formatJobDevices(job);
         if (!item.kind) updateFileDetails(item, job.filename || (job.kind === 'video' ? 'Video inference' : 'Image inference'), job.size, job.kind);
         if (job.status === 'completed') {
             const frames = job.frames ? `${job.frames.toLocaleString()} frames processed` : '';
@@ -449,7 +491,7 @@
         window.setTimeout(poll, 750);
     }
 
-    function upload(item, devices, splitVideo) {
+    function upload(item, devices, workersPerGpu, splitVideo) {
         return new Promise(resolve => {
             const request = new XMLHttpRequest();
             display(item, 'uploading', 'Uploading', `0 B / ${formatSize(item.size)} · 0%`, 0);
@@ -478,6 +520,7 @@
             });
             const query = new URLSearchParams({ filename: item.file.name });
             devices.forEach(device => query.append('device', device));
+            if (workersPerGpu > 1) query.set('workers_per_gpu', workersPerGpu);
             if (splitVideo) query.set('split_video', '1');
             request.open('POST', '/api/jobs?' + query.toString());
             request.setRequestHeader('Content-Type', 'application/octet-stream');
@@ -508,20 +551,32 @@
     runButton.addEventListener('click', async () => {
         const batch = Array.from(entries).filter(item => item.status === 'ready');
         const devices = deviceOptions.get(deviceSelect.value);
-        const splitVideo = batch.length === 1 && batch[0].kind === 'video' && devices.length > 1;
+        const workersPerGpu = workerPicker.hidden ? 1 : Number(workerSelect.value);
+        const splitVideo = batch.length === 1 && batch[0].kind === 'video' && devices.length * workersPerGpu > 1;
         uploading = true;
         deviceSelect.disabled = true;
+        workerSelect.disabled = true;
         batch.forEach(item => display(item, 'pending', 'Waiting to upload'));
-        for (const item of batch) await upload(item, devices, splitVideo);
+        for (const item of batch) await upload(item, devices, workersPerGpu, splitVideo);
         uploading = false;
         deviceSelect.disabled = false;
+        workerSelect.disabled = false;
         refreshSummary();
     });
     deviceSelect.addEventListener('change', () => {
+        updateDeviceControls();
         try {
             localStorage.setItem(deviceStorageKey, deviceSelect.value);
         } catch {
             // Device selection still applies to this page.
+        }
+    });
+    workerSelect.addEventListener('change', () => {
+        updateDeviceControls();
+        try {
+            localStorage.setItem(workerStorageKey, workerSelect.value);
+        } catch {
+            // The worker count still applies to this page.
         }
     });
     if (!document.body.hasAttribute('data-monitor')) void loadDevices();

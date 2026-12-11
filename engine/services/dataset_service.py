@@ -1185,13 +1185,13 @@ class DatasetService:
             "cleanup_failed_ids": cleanup_failed_ids,
         }
 
-    async def validate_current_dataset(self, project_id: str):
+    async def validate_current_dataset(self, project_id: str, request_id: str | None = None):
         dataset = self._load_or_create_dataset(project_id)
         root_path = dataset.get("root_path")
         if not root_path:
             raise ValueError("Dataset root path not configured")
-        scan_report, files = await self.scan_dataset(project_id, root_path)
-        validation_report = await self.validate_dataset(project_id, files)
+        scan_report, files = await self.scan_dataset(project_id, root_path, request_id)
+        validation_report = await self.validate_dataset(project_id, files, request_id)
         return {
             **validation_report,
             "scan": scan_report
@@ -1215,7 +1215,7 @@ class DatasetService:
         result = await self.ingest_directories(project_id, [str(path)])
         return {"status": "imported", "access_path": str(path), "count": result["count"]}
 
-    async def scan_dataset(self, project_id: str, directory_path: str):
+    async def scan_dataset(self, project_id: str, directory_path: str, request_id: str | None = None):
         """Scans directory and reports file counts."""
         path = Path(directory_path)
         
@@ -1226,6 +1226,8 @@ class DatasetService:
         # For large datasets, use run_in_executor
         
         await manager.broadcast("dataset/scan_progress", {
+            "project_id": project_id,
+            "request_id": request_id,
             "phase": "scan",
             "status": "starting",
             "path": str(path),
@@ -1246,6 +1248,8 @@ class DatasetService:
                     
                     if total_files % 25 == 0:
                         await manager.broadcast("dataset/scan_progress", {
+                            "project_id": project_id,
+                            "request_id": request_id,
                             "phase": "scan",
                             "status": "scanning",
                             "count": total_files,
@@ -1260,16 +1264,18 @@ class DatasetService:
         }
         
         await manager.broadcast("dataset/scan_progress", {
+            "project_id": project_id,
+            "request_id": request_id,
             "phase": "scan",
             "status": "completed",
             "count": total_files,
             "progress": 100,
             "message": f"Scan completed with {total_files} image(s). Starting validation..."
         })
-        await manager.broadcast("dataset/scan_completed", report)
+        await manager.broadcast("dataset/scan_completed", {**report, "project_id": project_id, "request_id": request_id})
         return report, files_found
 
-    async def validate_dataset(self, project_id: str, files_list: List[str]):
+    async def validate_dataset(self, project_id: str, files_list: List[str], request_id: str | None = None):
         """Validates images and computes hash."""
         dataset = self._load_or_create_dataset(project_id)
         images = dataset.get("images", [])
@@ -1325,6 +1331,8 @@ class DatasetService:
                 processed = idx + 1 if total > 0 else 0
                 progress = round((processed / total) * 100, 1) if total > 0 else 100.0
                 await manager.broadcast("dataset/validate_progress", {
+                    "project_id": project_id,
+                    "request_id": request_id,
                     "phase": "validate",
                     "status": "running",
                     "progress": progress,
@@ -1371,6 +1379,8 @@ class DatasetService:
             f.write(final_report["dataset_hash"])
 
         await manager.broadcast("dataset/validate_progress", {
+            "project_id": project_id,
+            "request_id": request_id,
             "phase": "validate",
             "status": "completed",
             "progress": 100,
@@ -1378,7 +1388,7 @@ class DatasetService:
             "total": total,
             "message": "Validation completed. Finalizing report..."
         })
-        await manager.broadcast("dataset/validated", final_report)
+        await manager.broadcast("dataset/validated", {**final_report, "project_id": project_id, "request_id": request_id})
         return final_report
 
 dataset_service = DatasetService()

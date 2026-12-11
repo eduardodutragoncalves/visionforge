@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { useParams } from 'react-router-dom';
 import {
     Camera,
@@ -23,6 +23,14 @@ import { StatusPill } from '../../components/ui/StatusPill';
 import { ENGINE_HTTP_URL } from '../../lib/engine';
 
 type Verdict = 'correct' | 'incorrect' | null;
+type BoxVerdict = 'correct' | 'wrong_class' | 'wrong_position';
+type ReviewStatus = 'reviewed' | 'partial' | 'pending';
+
+const BOX_VERDICT_LABELS: Record<BoxVerdict, string> = {
+    correct: 'Correct',
+    wrong_class: 'Wrong class',
+    wrong_position: 'Wrong position'
+};
 
 interface Prediction {
     box?: number[];
@@ -46,6 +54,7 @@ interface HistoryVariantResult {
     latency_ms?: number;
     fps_est?: number;
     feedback?: Verdict;
+    box_feedback?: Partial<Record<number, BoxVerdict>>;
 }
 
 interface HistoryItem {
@@ -183,12 +192,30 @@ const getPredictionIdentity = (variantResult?: HistoryVariantResult | null): Pre
 const sortHistoryItems = (items: HistoryItem[]) =>
     [...items].sort((a, b) => String(b.last_tested_at || '').localeCompare(String(a.last_tested_at || '')));
 
+const isDetectionBox = (box?: number[]): box is [number, number, number, number] =>
+    Boolean(box?.length === 4 && box.every(Number.isFinite) && box[0] < box[2] && box[1] < box[3]);
+
+const getModelReviewStatus = (result?: HistoryVariantResult): ReviewStatus => {
+    if (result?.task !== 'classify' && result?.box_feedback) {
+        const boxes = result.predictions.flatMap(({ box }, index) => isDetectionBox(box) ? [index] : []);
+        if (boxes.length) {
+            const reviewed = boxes.filter((index) => Boolean(result.box_feedback?.[index])).length;
+            if (reviewed === boxes.length) return 'reviewed';
+            return reviewed > 0 ? 'partial' : 'pending';
+        }
+    }
+    return result?.feedback === 'correct' || result?.feedback === 'incorrect' ? 'reviewed' : 'pending';
+};
+
 export const ProjectTest = () => {
     const { projectId } = useParams();
 
     const [variants, setVariants] = useState<VariantMeta[]>([]);
     const [datasetClasses, setDatasetClasses] = useState<string[]>([]);
+    const [isDetectionProject, setIsDetectionProject] = useState(false);
     const [focusVariantId, setFocusVariantId] = useState<string>('');
+    const [selectedBox, setSelectedBox] = useState<{ imageId: string; variantId: string; testedAt?: string; index: number } | null>(null);
+    const [isolateFocusedModel, setIsolateFocusedModel] = useState(false);
     const [history, setHistory] = useState<HistoryItem[]>([]);
     const [historyLoading, setHistoryLoading] = useState(false);
     const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
@@ -234,6 +261,7 @@ export const ProjectTest = () => {
             const res = await fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/dataset`);
             if (!res.ok) return;
             const dataset = await res.json();
+            setIsDetectionProject(dataset?.task === 'detection');
             const classes = Array.isArray(dataset?.classes) ? dataset.classes : [];
             setDatasetClasses(classes.map((cls: any) => String(cls?.name || cls?.id || '')).filter(Boolean));
         } catch (error) {
@@ -678,6 +706,68 @@ export const ProjectTest = () => {
         [activeVariantResult, matchesClassFilter]
     );
 
+    const activeDetectionBoxes = useMemo(() => {
+        if (!activeVariantResult || activeVariantResult.task === 'classify') return [];
+        return activeVariantResult.predictions
+            .map((prediction, index) => ({ prediction, index }))
+            .filter(({ prediction }) => isDetectionBox(prediction.box) && matchesClassFilter(prediction))
+            .sort((a, b) => b.prediction.confidence - a.prediction.confidence);
+    }, [activeVariantResult, matchesClassFilter]);
+
+    const hasDetectionResults = activeHistoryCurrentEntries.some(([, result]) => result.task !== 'classify');
+    const selectedBoxIsCurrent = selectedBox?.imageId === activeHistory?.image_id &&
+        selectedBox?.variantId === focusVariantId && selectedBox?.testedAt === activeVariantResult?.tested_at;
+    const activeBoxIndex = (selectedBoxIsCurrent && activeDetectionBoxes.find(({ index }) => index === selectedBox?.index)
+        || activeDetectionBoxes[0])?.index;
+
+    const focusModel = (variantId: string) => {
+        setFocusVariantId(variantId);
+        setHiddenOverlayVariantIds((previous) => previous.filter((id) => id !== variantId));
+    };
+
+    const selectDetectionBox = (index: number) => {
+        if (!activeHistory || !activeVariantResult) return;
+        setSelectedBox({ imageId: activeHistory.image_id, variantId: focusVariantId, testedAt: activeVariantResult.tested_at, index });
+    };
+
+    const selectBoxOnImage = (event: MouseEvent<HTMLCanvasElement>) => {
+        const img = imgRef.current;
+        const bounds = event.currentTarget.getBoundingClientRect();
+        if (!img || !bounds.width || !bounds.height) return;
+        const x = (event.clientX - bounds.left) * img.naturalWidth / bounds.width;
+        const y = (event.clientY - bounds.top) * img.naturalHeight / bounds.height;
+        let target: { index: number; area: number } | undefined;
+        for (const { prediction, index } of activeDetectionBoxes) {
+            if (!isDetectionBox(prediction.box)) continue;
+            const [left, top, right, bottom] = prediction.box;
+            const area = (right - left) * (bottom - top);
+            if (x >= left && x <= right && y >= top && y <= bottom && (!target || area < target.area)) {
+                target = { index, area };
+            }
+        }
+        if (target) selectDetectionBox(target.index);
+    };
+
+    const saveBoxFeedback = async (verdict: BoxVerdict | null) => {
+        if (!projectId || !activeHistory || !activeVariantResult || activeBoxIndex === undefined || feedbackBusy) return;
+        setFeedbackBusy(true);
+        setNotice(null);
+        try {
+            const response = await fetch(`${ENGINE_HTTP_URL}/projects/${projectId}/inference/history/${activeHistory.image_id}/feedback/box`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ variant_id: focusVariantId, prediction_index: activeBoxIndex, verdict, tested_at: activeVariantResult.tested_at })
+            });
+            if (response.status === 404) throw new Error('Box feedback requires the updated inference engine. Restart the application after active training finishes.');
+            if (!response.ok) throw new Error((await response.json()).detail || 'Could not save box feedback.');
+            upsertHistoryItem(await response.json());
+        } catch (error) {
+            setNotice({ kind: 'error', text: error instanceof Error ? error.message : 'Could not save box feedback.' });
+        } finally {
+            setFeedbackBusy(false);
+        }
+    };
+
     const drawOverlay = useCallback(() => {
         const img = imgRef.current;
         const canvas = canvasRef.current;
@@ -705,34 +795,60 @@ export const ProjectTest = () => {
         const scaleX = displayWidth / (img.naturalWidth || displayWidth || 1);
         const scaleY = displayHeight / (img.naturalHeight || displayHeight || 1);
 
-        activeHistoryCurrentEntries.forEach(([variantId, variantResult]) => {
+        const focusedResult = activeBoxIndex === undefined || hiddenOverlayVariantIds.includes(focusVariantId)
+            ? undefined : activeHistoryCurrentEntries.find(([id]) => id === focusVariantId);
+        const otherResults = activeHistoryCurrentEntries.filter(([id]) => id !== focusVariantId);
+        const orderedResults = focusedResult ? [...otherResults, focusedResult] : otherResults;
+        orderedResults.forEach(([variantId, variantResult]) => {
             if (variantResult.task === 'classify') return;
             if (hiddenOverlayVariantIds.includes(variantId)) return;
+            const isFocused = variantId === focusVariantId;
+            if (isolateFocusedModel && !isFocused) return;
             const variantColor = variantColorMap.get(variantId) || '#2fb8ff';
             const variantName = variantNameMap.get(variantId) || variantId;
+            const predictionIndices = variantResult.predictions.map((_, index) => index);
+            if (isFocused && activeBoxIndex !== undefined) {
+                predictionIndices.splice(activeBoxIndex, 1);
+                predictionIndices.push(activeBoxIndex);
+            }
+            ctx.globalAlpha = isFocused || !focusedResult ? 1 : 0.3;
 
-            variantResult.predictions.forEach((prediction) => {
-                if (!prediction.box || !matchesClassFilter(prediction)) return;
+            predictionIndices.forEach((index) => {
+                const prediction = variantResult.predictions[index];
+                if (!isDetectionBox(prediction.box) || !matchesClassFilter(prediction)) return;
                 const [x1, y1, x2, y2] = prediction.box;
                 const sx1 = x1 * scaleX;
                 const sy1 = y1 * scaleY;
                 const sw = (x2 - x1) * scaleX;
                 const sh = (y2 - y1) * scaleY;
 
+                const selected = isFocused && activeBoxIndex === index;
+                const verdict = variantResult.box_feedback?.[index];
+                if (selected) {
+                    ctx.strokeStyle = '#0c141a';
+                    ctx.lineWidth = 6;
+                    ctx.strokeRect(sx1, sy1, sw, sh);
+                }
                 ctx.strokeStyle = variantColor;
-                ctx.lineWidth = variantId === focusVariantId ? 2.5 : 1.8;
+                ctx.lineWidth = selected ? 3.5 : isFocused ? 2 : 1.5;
+                ctx.setLineDash(verdict && verdict !== 'correct' ? [5, 3] : []);
                 ctx.strokeRect(sx1, sy1, sw, sh);
+                ctx.setLineDash([]);
 
-                const label = `${variantName}: ${prediction.class_name} ${(prediction.confidence * 100).toFixed(1)}%`;
+                if (!isFocused && focusedResult) return;
+                const reviewLabel = verdict ? ` · ${BOX_VERDICT_LABELS[verdict]}` : '';
+                const label = `${variantName}: ${prediction.class_name} ${(prediction.confidence * 100).toFixed(1)}%${reviewLabel}`;
                 ctx.font = '12px Sora, sans-serif';
-                const textWidth = ctx.measureText(label).width;
+                const labelWidth = Math.min(ctx.measureText(label).width + 10, displayWidth);
+                const labelX = Math.max(0, Math.min(sx1, displayWidth - labelWidth));
                 ctx.fillStyle = variantColor;
-                ctx.fillRect(sx1, Math.max(0, sy1 - 20), textWidth + 10, 18);
+                ctx.fillRect(labelX, Math.max(0, sy1 - 20), labelWidth, 18);
                 ctx.fillStyle = '#0c141a';
-                ctx.fillText(label, sx1 + 5, Math.max(11, sy1 - 6));
+                ctx.fillText(label, labelX + 5, Math.max(11, sy1 - 6), Math.max(1, labelWidth - 10));
             });
         });
-    }, [activeHistory, activeHistoryCurrentEntries, focusVariantId, hiddenOverlayVariantIds, matchesClassFilter, variantColorMap, variantNameMap]);
+        ctx.globalAlpha = 1;
+    }, [activeBoxIndex, activeHistory, activeHistoryCurrentEntries, focusVariantId, hiddenOverlayVariantIds, isolateFocusedModel, matchesClassFilter, variantColorMap, variantNameMap]);
 
     useEffect(() => {
         drawOverlay();
@@ -822,10 +938,20 @@ export const ProjectTest = () => {
         const sourceResult = activeHistory.variants?.[variantId];
         if (!sourceResult) return;
 
+        if (sourceResult.task !== 'classify') {
+            try {
+                await applyFeedbackBatch(activeHistory.image_id, [{ variant_id: variantId, verdict }]);
+            } catch {
+                setNotice({ kind: 'error', text: 'Could not save feedback for this model.' });
+            }
+            return;
+        }
+
         const sourceIdentity = getPredictionIdentity(sourceResult);
         const updatesMap = new Map<string, Verdict>();
+        const classificationResults = activeHistoryCurrentEntries.filter(([, result]) => result.task === 'classify');
 
-        activeHistoryCurrentEntries.forEach(([candidateVariantId, candidateResult]) => {
+        classificationResults.forEach(([candidateVariantId, candidateResult]) => {
             const candidateIdentity = getPredictionIdentity(candidateResult);
             if (candidateIdentity.key === sourceIdentity.key) {
                 updatesMap.set(candidateVariantId, verdict);
@@ -833,13 +959,13 @@ export const ProjectTest = () => {
         });
 
         const distinctPredictedKeys = new Set(
-            activeHistoryCurrentEntries
+            classificationResults
                 .map(([, candidateResult]) => getPredictionIdentity(candidateResult).key)
                 .filter((key) => key !== 'none')
         );
 
         if (isBinaryProject && verdict && distinctPredictedKeys.size === 2) {
-            activeHistoryCurrentEntries.forEach(([candidateVariantId, candidateResult]) => {
+            classificationResults.forEach(([candidateVariantId, candidateResult]) => {
                 const candidateIdentity = getPredictionIdentity(candidateResult);
                 if (candidateIdentity.key === sourceIdentity.key) return;
                 if (candidateIdentity.key === 'none') return;
@@ -865,7 +991,8 @@ export const ProjectTest = () => {
         if (classKey === 'none') return;
 
         const updatesMap = new Map<string, Verdict>();
-        activeHistoryCurrentEntries.forEach(([variantId, variantResult]) => {
+        const classificationResults = activeHistoryCurrentEntries.filter(([, result]) => result.task === 'classify');
+        classificationResults.forEach(([variantId, variantResult]) => {
             const identity = getPredictionIdentity(variantResult);
             if (identity.key === classKey) {
                 updatesMap.set(variantId, 'correct');
@@ -873,13 +1000,13 @@ export const ProjectTest = () => {
         });
 
         const distinctPredictedKeys = new Set(
-            activeHistoryCurrentEntries
+            classificationResults
                 .map(([, variantResult]) => getPredictionIdentity(variantResult).key)
                 .filter((key) => key !== 'none')
         );
 
         if (isBinaryProject && distinctPredictedKeys.size === 2) {
-            activeHistoryCurrentEntries.forEach(([variantId, variantResult]) => {
+            classificationResults.forEach(([variantId, variantResult]) => {
                 const identity = getPredictionIdentity(variantResult);
                 if (identity.key !== classKey && identity.key !== 'none') {
                     updatesMap.set(variantId, 'incorrect');
@@ -906,21 +1033,20 @@ export const ProjectTest = () => {
             const testedModels = variants.reduce((count, variant) => (
                 item.variants?.[variant.id] ? count + 1 : count
             ), 0);
-            const evaluatedModels = variants.reduce((count, variant) => {
-                const verdict = item.variants?.[variant.id]?.feedback;
-                return verdict === 'correct' || verdict === 'incorrect' ? count + 1 : count;
-            }, 0);
-            const expectedModels = totalModels;
-            const isDone = expectedModels > 0 && evaluatedModels >= expectedModels;
+            const modelReviews = variants.map(({ id }) => getModelReviewStatus(item.variants?.[id]));
+            const evaluatedModels = modelReviews.filter((status) => status === 'reviewed').length;
+            const reviewStatus = totalModels > 0 && evaluatedModels === totalModels
+                ? 'reviewed'
+                : modelReviews.some((status) => status !== 'pending') ? 'partial' : 'pending';
             return {
                 ...item,
                 testedModels,
                 evaluatedModels,
-                isDone,
+                reviewStatus,
                 coveragePct: totalModels > 0 ? (testedModels / totalModels) * 100 : 0
             };
         });
-    }, [history, variants, variants.length]);
+    }, [history, variants]);
 
     const activeCoverage = useMemo(() => {
         if (!activeHistory) return { tested: 0, total: variants.length };
@@ -1020,20 +1146,24 @@ export const ProjectTest = () => {
                     <div className="mt-1 text-xs text-secondary">Pending image x model combinations</div>
                 </Card>
 
-                <Card className={`border p-4 ${isBinaryProject ? 'border-accent-success/35 bg-accent-success/5' : 'border-graphite-700/70 bg-graphite-900/55'}`}>
+                <Card className={`border p-4 ${!isDetectionProject && isBinaryProject ? 'border-accent-success/35 bg-accent-success/5' : 'border-graphite-700/70 bg-graphite-900/55'}`}>
                     <div className="flex items-center justify-between text-[10px] uppercase tracking-[0.32em] text-secondary">
-                        <span>Class Rules</span>
+                        <span>Review rules</span>
                         <CheckCircle2 size={14} />
                     </div>
-                    <div className="mt-2 text-sm font-semibold">{isBinaryProject ? 'Binary propagation ON' : 'Multi-class mode'}</div>
+                    <div className="mt-2 text-sm font-semibold">
+                        {isDetectionProject ? 'Bounding box review' : isBinaryProject ? 'Binary propagation ON' : 'Multi-class mode'}
+                    </div>
                     <div className="mt-1 text-xs text-secondary">
-                        {isBinaryProject
+                        {isDetectionProject ? 'Feedback follows boxes of the same class in the same area.' : isBinaryProject
                             ? 'Correct/wrong feedback is automatically propagated to the opposite class.'
                             : 'Automatic opposite-class propagation disabled (3+ classes).'}
                     </div>
-                    <div className="mt-1 text-xs text-secondary">
-                        From the second model onward, feedback is auto-assigned when this image already has a validated reference.
-                    </div>
+                    {!isDetectionProject && (
+                        <div className="mt-1 text-xs text-secondary">
+                            New classification results inherit feedback when the image has a validated reference class.
+                        </div>
+                    )}
                 </Card>
             </div>
 
@@ -1232,6 +1362,9 @@ export const ProjectTest = () => {
                                     <button
                                         key={item.image_id}
                                         type="button"
+                                        aria-current={activeHistoryId === item.image_id ? 'true' : undefined}
+                                        aria-label={`${item.original_name || item.image_id} — ${item.reviewStatus === 'reviewed'
+                                            ? 'Reviewed' : item.reviewStatus === 'partial' ? 'Partially reviewed' : 'Needs review'}, ${item.evaluatedModels} of ${variants.length} models reviewed`}
                                         onClick={() => setActiveHistoryId(item.image_id)}
                                         className={`plain-button block w-full rounded border p-1 text-left transition-all ${
                                             activeHistoryId === item.image_id
@@ -1239,16 +1372,23 @@ export const ProjectTest = () => {
                                                 : 'border-graphite-700/70 bg-graphite-900/60'
                                         } ${classFilter && classFilterCounts.get(item.image_id) === 0 ? 'opacity-45' : ''}`}
                                     >
-                                        {item.isDone && (
-                                            <span className="absolute right-1 top-1 rounded border border-accent-success/60 bg-accent-success/20 px-1.5 py-0.5 text-[9px] uppercase tracking-[0.18em] text-accent-success">
-                                                Done
-                                            </span>
-                                        )}
-                                        <img
-                                            src={historyImageUrl(item)}
-                                            alt={item.original_name || item.image_id}
-                                            className="h-16 w-full rounded object-cover"
-                                        />
+                                        <div className="relative">
+                                            <img
+                                                src={historyImageUrl(item)}
+                                                alt=""
+                                                className="h-16 w-full rounded object-cover"
+                                            />
+                                            {item.reviewStatus !== 'pending' && (
+                                                <span className={`absolute right-1 top-1 inline-flex items-center gap-1 rounded border bg-graphite-950/95 px-1.5 py-0.5 text-[10px] font-semibold ${
+                                                    item.reviewStatus === 'reviewed'
+                                                        ? 'border-accent-success/60 text-accent-success'
+                                                        : 'border-accent-warning/60 text-accent-warning'
+                                                }`}>
+                                                    {item.reviewStatus === 'reviewed' ? <CheckCircle2 size={11} aria-hidden="true" /> : <Clock3 size={11} aria-hidden="true" />}
+                                                    {item.reviewStatus === 'reviewed' ? 'Reviewed' : 'Partial'}
+                                                </span>
+                                            )}
+                                        </div>
                                         <div className="mt-1 h-1 w-full overflow-hidden rounded bg-graphite-700">
                                             <div className="h-full bg-accent-primary" style={{ width: `${item.coveragePct}%` }} />
                                         </div>
@@ -1286,7 +1426,7 @@ export const ProjectTest = () => {
                                     label="Preview model"
                                     options={variants.map((variant) => ({ value: variant.id, label: variant.name }))}
                                     value={focusVariantId}
-                                    onChange={(event) => setFocusVariantId(event.target.value)}
+                                    onChange={(event) => focusModel(event.target.value)}
                                 />
                                 <Select
                                     label="Class"
@@ -1296,6 +1436,14 @@ export const ProjectTest = () => {
                                 />
                             </div>
                         </div>
+                        {hasDetectionResults && (
+                            <div className="mb-3">
+                                <Button size="sm" variant="secondary" aria-pressed={isolateFocusedModel}
+                                    onClick={() => setIsolateFocusedModel((previous) => !previous)}>
+                                    {isolateFocusedModel ? 'Show all models' : 'Show only selected model'}
+                                </Button>
+                            </div>
+                        )}
                         {classFilter && (
                             <p className="mb-3 text-xs text-secondary">
                                 Preview model found this class in {classFilterSummary.found} of {classFilterSummary.tested} tested
@@ -1329,7 +1477,8 @@ export const ProjectTest = () => {
                                                     className="block max-h-[700px] max-w-full rounded object-contain"
                                                     onLoad={drawOverlay}
                                                 />
-                                                <canvas ref={canvasRef} className="pointer-events-none absolute left-0 top-0 h-full w-full" />
+                                                <canvas ref={canvasRef} aria-hidden="true" onClick={selectBoxOnImage}
+                                                    className={`absolute left-0 top-0 h-full w-full ${activeDetectionBoxes.length ? 'cursor-crosshair' : 'pointer-events-none'}`} />
                                             </div>
                                         </div>
                                     )}
@@ -1390,7 +1539,11 @@ export const ProjectTest = () => {
                                         <div className="text-xs text-secondary">No inferences to consolidate.</div>
                                     ) : (
                                         <div className="flex flex-wrap gap-2">
-                                            {activeImageGroups.map((group) => (
+                                            {activeImageGroups.map((group) => hasDetectionResults ? (
+                                                <span key={group.key} className="rounded border border-graphite-700 px-2 py-1 text-xs">
+                                                    {group.label} ({group.variantIds.length})
+                                                </span>
+                                            ) : (
                                                 <button
                                                     key={group.key}
                                                     type="button"
@@ -1404,7 +1557,7 @@ export const ProjectTest = () => {
                                             ))}
                                         </div>
                                     )}
-                                    {isBinaryProject && (
+                                    {!hasDetectionResults && isBinaryProject && (
                                         <div className="mt-2 text-xs text-secondary">
                                             Binary project: when one class is marked as correct, the other class is automatically marked as incorrect.
                                         </div>
@@ -1449,10 +1602,16 @@ export const ProjectTest = () => {
                                             const neverValidated = (modelCoverage[variant.id] || 0) === 0;
                                             const runningSingle = singleRunBusy === variant.id;
                                             const variantColor = variantColorMap.get(variant.id) || '#2fb8ff';
-                                            const isDetectionResult = variantResult?.task === 'detect';
+                                            const isDetectionResult = variantResult != null && variantResult.task !== 'classify';
+                                            const boxCount = isDetectionResult ? variantResult.predictions.filter(({ box }) => isDetectionBox(box)).length : 0;
+                                            const isFocused = focusVariantId === variant.id;
+                                            const boxVerdicts = Object.values(variantResult?.box_feedback || {});
+                                            const wrongPositionCount = boxVerdicts.filter((verdict) => verdict === 'wrong_position').length;
+                                            const wrongClassCount = boxVerdicts.filter((verdict) => verdict === 'wrong_class').length;
+                                            const boxVerdict = activeBoxIndex === undefined ? undefined : variantResult?.box_feedback?.[activeBoxIndex];
                                             const isHidden = hiddenOverlayVariantIds.includes(variant.id);
                                             return (
-                                                <tr key={variant.id} className="border-b border-graphite-700/30">
+                                                <tr key={variant.id} className={`border-b border-graphite-700/30 ${isFocused ? 'bg-graphite-700/30' : ''}`}>
                                                     <td className="px-3 py-3">
                                                         <div className="flex items-center gap-2">
                                                             <span
@@ -1463,8 +1622,9 @@ export const ProjectTest = () => {
                                                             <button
                                                                 type="button"
                                                                 className="plain-button text-left"
-                                                                style={{ color: focusVariantId === variant.id ? variantColor : '#f6f2de' }}
-                                                                onClick={() => setFocusVariantId(variant.id)}
+                                                                style={{ color: isFocused ? variantColor : '#f6f2de' }}
+                                                                aria-pressed={isFocused}
+                                                                onClick={() => focusModel(variant.id)}
                                                             >
                                                                 {variant.name}
                                                             </button>
@@ -1487,7 +1647,51 @@ export const ProjectTest = () => {
                                                     </td>
                                                     <td className="px-3 py-3 text-xs text-secondary">{formatLatency(variantResult?.latency_ms)}</td>
                                                     <td className="px-3 py-3">
-                                                        {variantResult ? (
+                                                        {boxCount > 0 ? (
+                                                            <div className="space-y-2">
+                                                                <div className="flex flex-wrap gap-x-2 text-xs text-secondary">
+                                                                    <span>{boxVerdicts.length}/{boxCount} boxes reviewed</span>
+                                                                    {wrongPositionCount > 0 && <span className="text-accent-error">{wrongPositionCount} wrong position</span>}
+                                                                    {wrongClassCount > 0 && <span className="text-accent-error">{wrongClassCount} wrong class</span>}
+                                                                    {!variantResult?.box_feedback && feedback && <span>Previous image review</span>}
+                                                                </div>
+                                                                {isFocused && activeBoxIndex !== undefined && (
+                                                                    <>
+                                                                        {activeDetectionBoxes.length > 1 && (
+                                                                            <Select
+                                                                                aria-label="Bounding box to review"
+                                                                                className="max-w-60 py-1 text-xs"
+                                                                                value={String(activeBoxIndex)}
+                                                                                options={activeDetectionBoxes.map(({ index, prediction }) => ({
+                                                                                    value: String(index),
+                                                                                    label: `Box ${index + 1} · ${prediction.class_name} · ${(prediction.confidence * 100).toFixed(1)}%`
+                                                                                }))}
+                                                                                onChange={(event) => selectDetectionBox(Number(event.target.value))}
+                                                                            />
+                                                                        )}
+                                                                        <div className="flex flex-wrap gap-2">
+                                                                            {(Object.entries(BOX_VERDICT_LABELS) as [BoxVerdict, string][]).map(([verdict, label]) => (
+                                                                                <Button
+                                                                                    key={verdict}
+                                                                                    size="sm"
+                                                                                    variant="secondary"
+                                                                                    aria-pressed={boxVerdict === verdict}
+                                                                                    className={boxVerdict === verdict ? verdict === 'correct'
+                                                                                        ? 'border-accent-success text-accent-success'
+                                                                                        : 'border-accent-error text-accent-error' : ''}
+                                                                                    title={verdict === 'wrong_position' ? 'Class is correct, but the box is in the wrong position' : undefined}
+                                                                                    disabled={feedbackBusy}
+                                                                                    onClick={() => void saveBoxFeedback(boxVerdict === verdict ? null : verdict)}
+                                                                                >
+                                                                                    {label}
+                                                                                </Button>
+                                                                            ))}
+                                                                        </div>
+                                                                    </>
+                                                                )}
+                                                                {isFocused && activeBoxIndex === undefined && <p className="text-xs text-secondary">No boxes match the class filter.</p>}
+                                                            </div>
+                                                        ) : variantResult ? (
                                                             <div className="flex items-center gap-2">
                                                                 <Button
                                                                     size="sm"
@@ -1559,13 +1763,12 @@ export const ProjectTest = () => {
                             </div>
                         )}
 
-                        <div className="mt-4 rounded border border-graphite-700/70 bg-graphite-900/60 px-3 py-2 text-xs text-secondary">
-                            <div className="font-semibold text-bone mb-1">Active propagation rules</div>
-                            <div>1) When marking a result as correct/incorrect, all models that predicted the same class for this image receive the same feedback.</div>
-                            <div>2) In a 2-class project, the opposite class automatically receives inverse feedback.</div>
-                            <div>3) In projects with 3 or more classes, the opposite class is not marked automatically.</div>
-                            <div>4) New model runs auto-receive feedback when this image already has at least one correct validated prediction.</div>
-                        </div>
+                        {hasDetectionResults && (
+                            <p className="mt-4 text-xs text-secondary">
+                                Select a model, then choose a box on the image or in the list. Use Wrong position when the class is correct
+                                and the box is misplaced. Feedback also applies to boxes of the same class with at least 50% intersection over union.
+                            </p>
+                        )}
                     </Card>
                 </div>
             </div>

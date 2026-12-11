@@ -86,6 +86,27 @@ def _normalize_box(values, classes: dict[int, str], filename: str) -> dict[str, 
     return {"class_id": int(source_id), "x": x, "y": y, "w": right - x, "h": bottom - y}
 
 
+def _normalize_yolo_label(line: str, classes: dict[int, str], filename: str, allow_polygons: bool) -> dict[str, Any]:
+    values = line.split()
+    if not allow_polygons or len(values) == 5:
+        return _normalize_box(values, classes, filename)
+
+    source_id, *vertices = values
+    try:
+        coordinates = list(map(float, vertices))
+        if len(coordinates) < 6 or len(coordinates) % 2 or not all(0 <= value <= 1 for value in coordinates):
+            raise ValueError()
+    except ValueError as exc:
+        raise ValueError(f"Invalid YOLO label in {filename}. Expected a box or at least three normalized polygon points.") from exc
+
+    xs, ys = coordinates[::2], coordinates[1::2]
+    left, right = min(xs), max(xs)
+    top, bottom = min(ys), max(ys)
+    return _normalize_box(
+        (source_id, (left + right) / 2, (top + bottom) / 2, right - left, bottom - top), classes, filename,
+    )
+
+
 def _split(value: str | None) -> str:
     if not isinstance(value, str):
         return "unassigned"
@@ -146,6 +167,7 @@ def _read_yolo(members, read) -> tuple[dict[int, str], list[LabeledImage]] | Non
     )
     classes = None
     archive_root = None
+    allow_polygons = True
     for member in configurations:
         try:
             data = yaml.safe_load(read(member, MAX_METADATA_BYTES))
@@ -154,6 +176,7 @@ def _read_yolo(members, read) -> tuple[dict[int, str], list[LabeledImage]] | Non
         if isinstance(data, dict) and "names" in data:
             classes = _metadata_classes(data["names"])
             archive_root = member.parent
+            allow_polygons = "kpt_shape" not in data and data.get("task") != "pose"
             break
     if classes is None:
         text_classes = next((member for member in members if member.name == "classes.txt"), None)
@@ -176,7 +199,8 @@ def _read_yolo(members, read) -> tuple[dict[int, str], list[LabeledImage]] | Non
             label = member.with_suffix(".txt")
         reviewed = label in members
         rows = read(label, MAX_METADATA_BYTES).splitlines() if reviewed else []
-        boxes = [_normalize_box(line.split(), classes, str(label)) for line in rows if line.strip()]
+        filename = str(label)
+        boxes = [_normalize_yolo_label(line, classes, filename, allow_polygons) for line in rows if line.strip()]
         split = _image_split(relative)
         images.append(LabeledImage(member, split, boxes, reviewed, archive_name=members[member].filename))
     return classes, images

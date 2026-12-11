@@ -12,3 +12,6 @@ opencv-python>=4.9.0
 # (engine "football-onnx"); the default football .pt uses Ultralytics.
 onnxruntime>=1.17.0
 flask>=3.0,<4
+
+# Used for read-only system telemetry; drivers and NVML bindings remain optional.
+psutil>=5.9

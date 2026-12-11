@@ -3,6 +3,7 @@ import asyncio
 from fastapi import APIRouter
 from pydantic import BaseModel
 from typing import List
+from engine.services.hardware import HardwareSnapshot, hardware_collector
 from engine.services.training_devices import get_training_accelerators
 
 router = APIRouter()
@@ -40,3 +41,8 @@ async def get_capabilities():
         "frameworks": ["ultralytics"],
         "version": "0.1.0"
     }
+
+
+@router.get("/hardware/snapshot", response_model=HardwareSnapshot)
+async def get_hardware_snapshot():
+    return await asyncio.to_thread(hardware_collector.collect)

@@ -23,6 +23,7 @@ from engine.services.training_devices import (
     is_mps_available,
     is_multi_gpu_device,
     resolve_training_device,
+    training_execution_metrics,
 )
 
 # Redirect stdout to ensure we catch everything, though we will print specifically for events
@@ -510,61 +511,82 @@ def main():
 
     # 2. Callback Definition
     def _safe_loss_value(trainer):
-        loss_items = getattr(trainer, "loss_items", None)
+        loss_items = getattr(trainer, "tloss", None)
+        if loss_items is None:
+            loss_items = getattr(trainer, "loss_items", None)
         if loss_items is None:
             return None
+        if isinstance(loss_items, dict):
+            loss_items = list(loss_items.values())
         if isinstance(loss_items, torch.Tensor):
             if loss_items.ndim == 0:
                 return float(loss_items.item())
             flat = loss_items.detach().cpu().flatten()
-            return float(flat[0].item()) if flat.numel() > 0 else None
+            return float(flat.sum().item()) if flat.numel() > 0 else None
         if isinstance(loss_items, (list, tuple)):
             if not loss_items:
                 return None
-            first = loss_items[0]
-            return float(first.item()) if isinstance(first, torch.Tensor) else float(first)
+            return sum(float(value) for value in loss_items)
         try:
             return float(loss_items)
         except Exception:
             return None
 
+    finished_epoch = 0
+    finished_loss = None
+
     def on_train_epoch_end(trainer):
-        """Called at end of training epoch"""
+        nonlocal finished_epoch, finished_loss
+        finished_epoch = trainer.epoch + 1
+        finished_loss = _safe_loss_value(trainer)
+
+    def on_fit_epoch_end(trainer):
+        """Publish validation results only for an epoch the worker trained."""
         epoch = trainer.epoch + 1
+        if epoch != finished_epoch:
+            return
         
         # Extract relevant metrics
         # keys like 'metrics/mAP50(B)', 'val/box_loss', etc.
         # Ultralytics 8 structure:
         
-        loss_value = _safe_loss_value(trainer)
+        loss_value = finished_loss
         parsed_metrics = {
             "epoch": epoch,
             "total_epochs": args.epochs,
-            "loss": loss_value if loss_value is not None else 0.0,
-            # Detailed metrics from trainer.metrics which is populated after validation
-            # For intermediate, we might only have loss
         }
+        if loss_value is not None:
+            parsed_metrics["loss"] = loss_value
+        execution = training_execution_metrics(torch, str(getattr(trainer, "device", "")))
+        if execution is not None:
+            parsed_metrics["execution"] = execution
         
         # If validation ran
         if hasattr(trainer, "metrics") and trainer.metrics:
             if task == "classify":
                 parsed_metrics.update({
-                    "accuracy": trainer.metrics.get("metrics/accuracy_top1", trainer.metrics.get("metrics/accuracy", 0)),
-                    "accuracy_top5": trainer.metrics.get("metrics/accuracy_top5", 0)
+                    "accuracy": trainer.metrics.get("metrics/accuracy_top1", trainer.metrics.get("metrics/accuracy")),
+                    "accuracy_top5": trainer.metrics.get("metrics/accuracy_top5")
                 })
             else:
                 parsed_metrics.update({
-                    "map50": trainer.metrics.get("metrics/mAP50(B)", 0),
-                    "map5095": trainer.metrics.get("metrics/mAP50-95(B)", 0),
-                    "precision": trainer.metrics.get("metrics/precision(B)", 0),
-                    "recall": trainer.metrics.get("metrics/recall(B)", 0)
+                    "map50": trainer.metrics.get("metrics/mAP50(B)"),
+                    "map5095": trainer.metrics.get("metrics/mAP50-95(B)"),
+                    "precision": trainer.metrics.get("metrics/precision(B)"),
+                    "recall": trainer.metrics.get("metrics/recall(B)")
                 })
+            validation = [value for key, value in trainer.metrics.items()
+                          if key.startswith("val/") and key.endswith("_loss") and isinstance(value, (int, float))]
+            if validation:
+                parsed_metrics["val_loss"] = sum(validation)
+
+        parsed_metrics = {key: value for key, value in parsed_metrics.items() if value is not None}
 
         emit_event("train/metrics", parsed_metrics)
         
         # Log entry
         emit_event("train/logs", {
-            "message": f"Epoch {epoch} completed. Loss: {parsed_metrics['loss']:.4f}",
+            "message": f"Epoch {epoch} completed." + (f" Loss: {loss_value:.4f}" if loss_value is not None else ""),
             "level": "INFO"
         })
 
@@ -597,13 +619,23 @@ def main():
             epoch = _csv_number(row, "epoch")
             if epoch is None or int(epoch) <= csv_epochs_emitted:
                 continue
-            loss_key = next((key for key in row if key.startswith("train/")), None)
-            loss_value = _csv_number(row, loss_key)
+            training = [value for key in row if key.startswith("train/") and key.endswith("_loss")
+                        and (value := _csv_number(row, key)) is not None]
+            loss_value = sum(training) if training else None
             parsed_metrics = {
                 "epoch": int(epoch),
                 "total_epochs": args.epochs,
-                "loss": loss_value if loss_value is not None else 0.0,
             }
+            if loss_value is not None:
+                parsed_metrics["loss"] = loss_value
+            if multi_gpu:
+                execution = training_execution_metrics(torch, "cuda:" + args.device)
+                if execution:
+                    parsed_metrics["execution"] = execution
+            validation = [value for key in row if key.startswith("val/") and key.endswith("_loss")
+                          and (value := _csv_number(row, key)) is not None]
+            if validation:
+                parsed_metrics["val_loss"] = sum(validation)
             if task == "classify":
                 names = {
                     "accuracy": ("metrics/accuracy_top1", "metrics/accuracy"),
@@ -618,12 +650,13 @@ def main():
                 }
             for name, keys in names.items():
                 value = _csv_number(row, *keys)
-                parsed_metrics[name] = value if value is not None else 0
+                if value is not None:
+                    parsed_metrics[name] = value
             csv_epochs_emitted = int(epoch)
             csv_last_metrics = parsed_metrics
             emit_event("train/metrics", parsed_metrics)
             emit_event("train/logs", {
-                "message": f"Epoch {int(epoch)} completed. Loss: {parsed_metrics['loss']:.4f}",
+                "message": f"Epoch {int(epoch)} completed." + (f" Loss: {loss_value:.4f}" if loss_value is not None else ""),
                 "level": "INFO"
             })
 
@@ -672,6 +705,7 @@ def main():
             csv_watcher.start()
         else:
             model.add_callback("on_train_epoch_end", on_train_epoch_end)
+            model.add_callback("on_fit_epoch_end", on_fit_epoch_end)
 
         print("Starting Ultralytics Training...", flush=True)
 

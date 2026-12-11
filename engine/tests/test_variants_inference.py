@@ -163,6 +163,63 @@ def test_manual_feedback_drives_auto_feedback_for_other_variants(client, project
     assert disagreeing["variants"]["var_c"]["feedback"] == "incorrect"
 
 
+def test_detection_feedback_follows_geometry_and_preserves_other_boxes(client, project):
+    from engine.services.inference_history import inference_history_service
+
+    project_id = project["id"]
+    image = _jpeg_bytes()
+    field = [2, 4, 12, 24]
+    sideline = [35, 30, 45, 50]
+    close = [36, 30, 46, 50]
+
+    def record(variant_id, *boxes, label="goalkeeper"):
+        return inference_history_service.record_inference(project_id, variant_id, "pitch.jpg", image, {
+            "task": "detect",
+            "predictions": [{"class_id": 0, "class_name": label, "confidence": .8, "box": box} for box in boxes],
+        })
+
+    entry = record("source", field, sideline)
+    url = f"/projects/{project_id}/inference/history/{entry['image_id']}/feedback/box"
+    tested_at = entry["variants"]["source"]["tested_at"]
+    record("field", field)
+    record("overlap", close)
+    record("other_class", close, label="referee")
+
+    def review(index, verdict):
+        response = client.post(url, json={"variant_id": "source", "prediction_index": index,
+                                          "verdict": verdict, "tested_at": tested_at})
+        assert response.status_code == 200, response.text
+        return response.json()["variants"]
+
+    correct = review(0, "correct")
+    assert correct["source"]["feedback"] is None  # One of two boxes has been reviewed.
+    assert correct["field"]["feedback"] == "correct"
+    assert correct["overlap"]["feedback"] is None
+
+    wrong = review(1, "wrong_position")
+    assert wrong["source"]["box_feedback"] == {"0": "correct", "1": "wrong_position"}
+    assert wrong["source"]["feedback"] == wrong["overlap"]["feedback"] == "incorrect"
+    assert wrong["overlap"]["box_feedback"] == {"0": "wrong_position"}
+    assert wrong["field"]["feedback"] == "correct"
+    assert wrong["other_class"]["feedback"] is None
+
+    rerun = record("overlap", field, close)["variants"]["overlap"]
+    assert rerun["box_feedback"] == {"0": "correct", "1": "wrong_position"}
+    assert record("unrelated", [50, 50, 60, 60])["variants"]["unrelated"]["feedback"] is None
+    assert record("new", close)["variants"]["new"]["feedback"] == "incorrect"
+
+    cleared = review(1, None)
+    assert cleared["source"]["box_feedback"] == {"0": "correct"}
+    assert cleared["source"]["feedback"] is None
+    assert cleared["new"]["feedback"] is None
+    assert cleared["field"]["feedback"] == "correct"
+
+    record("source", sideline, field)
+    stale = client.post(url, json={"variant_id": "source", "prediction_index": 1,
+                                    "verdict": "wrong_position", "tested_at": tested_at})
+    assert stale.status_code == 400
+
+
 def test_feedback_for_unknown_image_is_400(client, project):
     response = client.post(
         f"/projects/{project['id']}/inference/history/deadbeef/feedback",

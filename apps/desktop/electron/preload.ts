@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { CatalogProvider, CatalogRequest } from '../src/types/datasetCatalog'
 
 // --------- Expose some API to the Renderer process ---------
@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld('ipcRenderer', {
     },
     openDirectory: () => ipcRenderer.invoke('dialog:openDirectory'),
     openFiles: () => ipcRenderer.invoke('dialog:openFiles'),
+    openMedia: () => ipcRenderer.invoke('dialog:openMedia'),
+    getPathForDroppedFile: (file: File) => webUtils.getPathForFile(file),
     openLabeledDataset: () => ipcRenderer.invoke('dialog:openLabeledDataset'),
     openModelWeights: () => ipcRenderer.invoke('dialog:openModelWeights'),
     catalogTokenStatus: () => ipcRenderer.invoke('dataset-catalog:status'),

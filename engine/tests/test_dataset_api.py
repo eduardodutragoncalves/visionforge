@@ -113,6 +113,23 @@ def test_trained_detection_model_can_preannotate_its_project(client, sample_imag
     assert client.get(f"{api}/suggestions").json()["count"] == 0
     assert client.post(f"{api}/apply", json=request).status_code == 200
     assert _images(client, project_id)[0]["boxes"] == [{"class_id": 42, "x": .1, "y": .1, "w": .4, "h": .4}]
+
+    manual_box = {"class_id": 42, "x": .7, "y": .7, "w": .1, "h": .2}
+    image_url = f"{dataset}/images/{image_id}"
+    assert client.put(f"{image_url}/boxes", json={"boxes": [manual_box]}).status_code == 200
+    assert client.put(f"{image_url}/status", json={"detection_done": True}).status_code == 200
+    assert client.post(f"{api}/run", json=request).json()["processed"] == 0
+    response = client.post(f"{api}/run", json={**request, "only_unlabeled": False})
+    assert response.status_code == 200, response.text
+    assert (response.json()["processed"], response.json()["boxes"]) == (1, 1)
+    assert _images(client, project_id)[0]["boxes"] == [manual_box]
+    reviewer = {"engine": "project", "model_size": "trained", "class_names": ["goalkeeper"]}
+    response = client.get(f"{api}/suggestions", params={**reviewer, "only_unlabeled": False})
+    assert response.json()["suggestions"][image_id]["status"] == "pending"
+    reviewed = client.put(f"{image_url}/review", json=reviewer)
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["image"]["boxes"] == [manual_box, {"class_id": 42, "x": .1, "y": .1, "w": .4, "h": .4}]
+
     response = client.post(f"{dataset}/classes/use-model", json={
         "engine": "project", "model_size": "trained", "expected_classes": [{"id": 42, "name": "goalkeeper"}],
     })

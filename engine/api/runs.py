@@ -13,6 +13,7 @@ from engine.orchestrator.core import orchestrator
 from engine.orchestrator.gpu_memory import build_gpu_memory_requirement
 from engine.io import paths, manifests
 from engine.services.sqlite_cache_service import sqlite_cache_service
+from engine.services.training_activity import attach_latest_metrics
 
 router = APIRouter()
 
@@ -104,6 +105,11 @@ async def create_run(project_id: str, request: CreateRunRequest):
 @router.get("/training/queue")
 async def get_training_queue():
     return orchestrator.get_training_queue()
+
+@router.get("/training/activity")
+async def get_training_activity():
+    return await asyncio.to_thread(attach_latest_metrics, orchestrator.get_training_queue(overview=True))
+
 
 @router.post("/projects/{project_id}/runs/{run_id}/cancel-queued")
 async def cancel_queued_run(project_id: str, run_id: str):

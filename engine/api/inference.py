@@ -1,8 +1,8 @@
 from fastapi import APIRouter, UploadFile, File, HTTPException, Form
 from fastapi.responses import FileResponse
-from typing import Optional
+from typing import Literal, Optional
 import mimetypes
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List
 from engine.io import paths
 from engine.services.inference_service import inference_service
@@ -18,6 +18,13 @@ class FeedbackUpdateInput(BaseModel):
 
 class FeedbackBatchRequest(BaseModel):
     updates: List[FeedbackUpdateInput]
+
+
+class BoxFeedbackRequest(BaseModel):
+    variant_id: str
+    prediction_index: int = Field(ge=0)
+    verdict: Literal["correct", "wrong_class", "wrong_position"] | None
+    tested_at: str | None = None
 
 @router.post("/variants/{variant_id}/infer")
 async def run_infer(
@@ -140,3 +147,13 @@ async def set_inference_feedback_batch(
         return inference_history_service.set_feedback_batch(project_id, image_id, updates)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/projects/{project_id}/inference/history/{image_id}/feedback/box")
+async def set_inference_box_feedback(project_id: str, image_id: str, request: BoxFeedbackRequest):
+    try:
+        return inference_history_service.set_box_feedback(
+            project_id, image_id, request.variant_id, request.prediction_index, request.verdict, request.tested_at,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

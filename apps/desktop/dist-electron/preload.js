@@ -11,6 +11,8 @@ electron.contextBridge.exposeInMainWorld("ipcRenderer", {
   },
   openDirectory: () => electron.ipcRenderer.invoke("dialog:openDirectory"),
   openFiles: () => electron.ipcRenderer.invoke("dialog:openFiles"),
+  openMedia: () => electron.ipcRenderer.invoke("dialog:openMedia"),
+  getPathForDroppedFile: (file) => electron.webUtils.getPathForFile(file),
   openLabeledDataset: () => electron.ipcRenderer.invoke("dialog:openLabeledDataset"),
   openModelWeights: () => electron.ipcRenderer.invoke("dialog:openModelWeights"),
   catalogTokenStatus: () => electron.ipcRenderer.invoke("dataset-catalog:status"),

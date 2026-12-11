@@ -275,6 +275,45 @@ class LabeledDatasetImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["slug"] for page in pages for row in page["datasets"]], [f"item-{i}" for i in range(21)])
         self.assertEqual([page["next_page"] for page in pages], [2, 3, None])
 
+    async def test_kaggle_download_converts_polygon_labels_alongside_detection_boxes(self):
+        source = io.BytesIO()
+        with ZipFile(source, "w") as archive:
+            archive.writestr("data.yaml", "names: [player, referee]\n")
+            archive.writestr("valid/images/frame.png", self.image)
+            archive.writestr("valid/labels/frame.txt", "0 .5 .5 .25 .125\n1 .125 .25 .5 .25 .375 .75\n")
+        source.seek(0)
+        with patch.object(import_module.opener, "open", return_value=source):
+            preview = importer.download(self.project, "kaggle", "club", "match", None)
+
+        self.assertEqual((preview["format"], preview["image_count"], preview["box_count"]), ("yolo", 1, 2))
+        result = await importer.import_file(
+            self.project, preview["path"], preview["signature"], {0: "player", 1: "player"},
+        )
+
+        self.assertEqual(result, {"count": 1, "boxes": 2})
+        frame, = dataset_service.get_dataset(self.project)["images"]
+        self.assertEqual(frame["split"], "val")
+        self.assertEqual(frame["boxes"], [
+            {"class_id": 17, "x": .375, "y": .4375, "w": .25, "h": .125},
+            {"class_id": 17, "x": .125, "y": .25, "w": .375, "h": .5},
+        ])
+
+    def test_yolo_preview_rejects_invalid_polygons_and_pose_annotations(self):
+        source = self.root / "labels.zip"
+        for config, label in (
+            ("", "0 .125 .25 .5 .25 .375"),
+            ("", "0 .125 .25 50 .25 .375 .75"),
+            ("", "0 .125 .25 .125 .5 .125 .75"),
+            ("kpt_shape: [2, 2]\n", "0 .5 .5 .25 .25 .125 .25 .375 .75"),
+        ):
+            with self.subTest(config=config, label=label):
+                with ZipFile(source, "w") as archive:
+                    archive.writestr("data.yaml", "names: [player]\n" + config)
+                    archive.writestr("images/frame.png", self.image)
+                    archive.writestr("labels/frame.txt", label)
+                with self.assertRaisesRegex(ValueError, "labels/frame.txt"):
+                    importer.preview(str(source))
+
     async def test_catalog_history_is_saved_only_after_import_and_is_project_scoped(self):
         source = io.BytesIO()
         with ZipFile(source, "w") as archive:
