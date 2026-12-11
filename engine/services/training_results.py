@@ -1,6 +1,7 @@
 """Read the per-epoch metrics that Ultralytics writes to `results.csv`."""
 
 import csv
+import io
 from pathlib import Path
 
 CLASSIFICATION_METRICS = {
@@ -33,10 +34,15 @@ def _loss(row: dict, prefix: str) -> float | None:
 def read_epoch_metrics(results_csv: Path, task: str, total_epochs: int) -> list[dict]:
     """Return one `train/metrics` payload per epoch, in the shape the training runner emits."""
     with open(results_csv, newline="") as handle:
-        rows = [
-            {(key or "").strip(): (value or "").strip() for key, value in row.items()}
-            for row in csv.DictReader(handle)
-        ]
+        return parse_epoch_metrics(handle.read(), task, total_epochs)
+
+
+def parse_epoch_metrics(text: str, task: str, total_epochs: int) -> list[dict]:
+    """Same as `read_epoch_metrics`, for the text of a `results.csv` read from elsewhere."""
+    rows = [
+        {(key or "").strip(): (value or "").strip() for key, value in row.items()}
+        for row in csv.DictReader(io.StringIO(text))
+    ]
     names = CLASSIFICATION_METRICS if task in {"classify", "classification"} else DETECTION_METRICS
     epochs = []
     for row in rows:

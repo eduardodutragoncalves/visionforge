@@ -49,6 +49,26 @@ def extract_results(archive: Path, run_dir: Path) -> int:
     return count
 
 
+def import_archive(archive: Path, run_dir: Path, task: str, total_epochs: int) -> tuple[int, list[dict]]:
+    """Unpack a results archive into the run directory. Return the file count and the epoch metrics."""
+    if not archive.is_file() or not zipfile.is_zipfile(archive):
+        raise ValueError(f"The results archive was not found or is not a zip file: {archive}")
+    files = extract_results(archive, run_dir)
+    results_dir = run_dir / RESULTS_FOLDER
+    if not (results_dir / "weights" / "best.pt").is_file():
+        raise ValueError("The results archive has no trained model (yolo_run/weights/best.pt).")
+    checkpoints = run_dir / "checkpoints"
+    checkpoints.mkdir(parents=True, exist_ok=True)
+    for name in ("best.pt", "last.pt"):
+        if (results_dir / "weights" / name).is_file():
+            shutil.copy(results_dir / "weights" / name, checkpoints / name)
+    results_csv = results_dir / "results.csv"
+    epochs = read_epoch_metrics(results_csv, task, total_epochs) if results_csv.is_file() else []
+    if not epochs:
+        raise ValueError("The results archive has no epoch metrics (yolo_run/results.csv).")
+    return files, epochs
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-id", required=True)
@@ -58,32 +78,14 @@ def main():
     parser.add_argument("--epochs", type=int, default=0)
     args = parser.parse_args()
 
-    run_dir = Path(args.run_dir)
     archive = Path(args.archive)
     emit_event("train/started", {
         "run_id": args.run_id,
         "total_epochs": args.epochs,
         "metrics_source": "runner",
     })
-    if not archive.is_file() or not zipfile.is_zipfile(archive):
-        raise ValueError(f"The results archive was not found or is not a zip file: {archive}")
-
     log(f"Importing training results from {archive.name}.")
-    files = extract_results(archive, run_dir)
-    results_dir = run_dir / RESULTS_FOLDER
-    best = results_dir / "weights" / "best.pt"
-    if not best.is_file():
-        raise ValueError("The results archive has no trained model (yolo_run/weights/best.pt).")
-    checkpoints = run_dir / "checkpoints"
-    checkpoints.mkdir(parents=True, exist_ok=True)
-    for name in ("best.pt", "last.pt"):
-        if (results_dir / "weights" / name).is_file():
-            shutil.copy(results_dir / "weights" / name, checkpoints / name)
-
-    results_csv = results_dir / "results.csv"
-    epochs = read_epoch_metrics(results_csv, args.task, args.epochs) if results_csv.is_file() else []
-    if not epochs:
-        raise ValueError("The results archive has no epoch metrics (yolo_run/results.csv).")
+    files, epochs = import_archive(archive, Path(args.run_dir), args.task, args.epochs)
     for metrics in epochs:
         emit_event("train/metrics", metrics)
     log(f"Imported {files} file(s) and {len(epochs)} epoch(s).")

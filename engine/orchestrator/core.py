@@ -137,7 +137,7 @@ class Orchestrator:
         try:
             # Importing a result trained elsewhere needs no GPU, so it does not
             # wait behind the local training queue.
-            if job["config"].get("type") == "export" or job["config"].get("remote_result"):
+            if job["config"].get("type") == "export" or job["config"].get("remote_result") or job["config"].get("runpod"):
                 async with self.semaphore:
                     await self._start_job(job)
             else:
@@ -412,7 +412,25 @@ class Orchestrator:
         script_args = []
         
         remote_result = config.get("remote_result")
-        if remote_result:
+        runpod = config.get("runpod")
+        runner_env = {}
+        if runpod:
+            # The model trains on a rented pod. The runner creates it, follows the
+            # training and deletes it; the key reaches it through the environment only.
+            from engine.services import runpod_settings
+
+            try:
+                runner_env["RUNPOD_API_KEY"] = runpod_settings.api_key()
+            except ValueError as error:
+                await self._fail_training_run(run_json_path, project_id, run_id, str(error))
+                return
+            runtime, runtime_config = "local", {}
+            job_file = os.path.join(run_dir, "runpod_job.json")
+            with open(job_file, "w", encoding="utf-8") as handle:
+                json.dump({**runpod, "task": str(config.get("task") or "detect"), "epochs": config.get("epochs", 10)}, handle)
+            script_path = os.path.join(os.path.dirname(__file__), "../runners/runpod_train.py")
+            script_args = ["--run-id", run_id, "--run-dir", run_dir, "--job", job_file]
+        elif remote_result:
             # The model was trained outside this machine (Colab, Kaggle, RunPod);
             # the runner replays its results so the run is recorded like a local one.
             runtime, runtime_config = "local", {}
@@ -521,7 +539,7 @@ class Orchestrator:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
-            env=env,
+            env={**(env or os.environ), **runner_env} if runner_env else env,
             limit=_STREAM_LINE_LIMIT,
             **({"start_new_session": True} if os.name != "nt" and runtime != "docker" else {}),
         )
@@ -715,6 +733,15 @@ class Orchestrator:
 
             exit_code = await process.wait()
             self.active_processes.pop(run_id, None)
+            if runpod:
+                # The runner deletes its pod, but it can be killed before it does.
+                from engine.services.runpod_training import delete_leftover_pod
+
+                leftover = await asyncio.to_thread(delete_leftover_pod, Path(run_dir), runner_env["RUNPOD_API_KEY"])
+                if leftover:
+                    await manager.broadcast("train/logs", {
+                        "run_id": run_id, "project_id": project_id, "level": "ERROR", "message": leftover,
+                    })
             if job.get("stop_requested") and exit_code != 0:
                 self._update_run_status(run_json_path, "stopped", {
                     "stopped_at": datetime.now(timezone.utc).isoformat(), "stop_reason": "requested",

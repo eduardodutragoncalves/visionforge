@@ -8,7 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from engine.api import endpoints, websocket, runs, run_actions, projects, datasets, variants, inference, settings, model_catalog, remote_training
+from engine.api import endpoints, websocket, runs, run_actions, projects, datasets, variants, inference, settings, model_catalog, remote_training, runpod
 from engine.db import bootstrap_database
 from engine.core.version import VISIONFORGE_VERSION
 from engine.services.heartbeat import start_heartbeat_service
@@ -131,6 +131,7 @@ app.include_router(datasets.router, tags=["Datasets"])
 app.include_router(runs.router, tags=["Runs"])
 app.include_router(run_actions.router, tags=["Runs"])
 app.include_router(remote_training.router, tags=["Runs"])
+app.include_router(runpod.router, tags=["Runpod"])
 app.include_router(variants.router, tags=["Variants"])
 app.include_router(model_catalog.router, tags=["Models"])
 app.include_router(inference.router, tags=["Inference"])
