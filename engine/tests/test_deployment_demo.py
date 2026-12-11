@@ -6,11 +6,11 @@ from threading import Event, Lock
 from time import monotonic, sleep
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
 pytest.importorskip("cv2")
 pytest.importorskip("flask")
+np = pytest.importorskip("numpy")
 
 from engine.runners import deployment_demo  # noqa: E402
 
