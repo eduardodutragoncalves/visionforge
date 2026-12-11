@@ -8,6 +8,19 @@ The workflow is local by default. Use your own CPU or GPU, rent compute on Runpo
 
 *The screenshots use an example workspace.*
 
+## What you gain
+
+| Capability | What it changes in day-to-day work |
+| --- | --- |
+| **One project from media to package** | Dataset, labels, runs, model variants, validation and deployment packages stay in the same project. You do not move files between a labeling tool, training scripts and export scripts, and every package can be traced back to the run that produced it. |
+| **Model-assisted labeling** | A compatible detector or a model already trained in the project pre-annotates images. You review and correct boxes instead of drawing every one by hand. |
+| **Checks before GPU time is spent** | Dataset compatibility, split totals and eligible images are checked by the Engine before a run is queued. A detection image without boxes is reported in setup, not after the run fails. |
+| **A queue that shares the GPU safely** | Runs start in the order they were submitted. A CUDA run can wait until each selected GPU has the free VRAM you set, so several runs can be queued on a shared machine without out-of-memory failures at start. |
+| **Monitoring that survives a restart** | Metrics, logs and status are written to disk for each run. Close the app, reopen it and the monitor and history show the same run. |
+| **Cloud GPUs without managing servers** | Runpod training rents the GPU, shows the estimated cost before you confirm, follows the epochs and deletes the pod when the run ends. Colab and Kaggle use the same training package, so free notebook GPUs also feed results back into the project. |
+| **Test what you ship** | **Run Locally** starts the deployment package's own inference server. The model, runtime and code you test are the ones in the package you send. |
+| **Faster video inference** | Annotated video is encoded to H.264 by a separate `ffmpeg` process while workers keep running. On a 1080p test video, the read-and-encode ceiling rose from about 7 to about 127 frames per second, so adding GPU workers now increases throughput. |
+
 ## Build, train and deploy
 
 | Stage | What you can do in VisionForge |
@@ -132,8 +145,46 @@ flowchart LR
     Engine --> Workspace["SQLite and workspace files"]
     Engine --> Local["Local Ultralytics worker"]
     Engine -->|"Optional API + SSH"| Pod["Runpod training pod"]
+    Engine -->|"Training package"| Notebook["Colab or Kaggle notebook"]
+    Notebook -->|"Results archive"| Engine
     Engine --> Package["Target-specific deployment package"]
 ```
+
+### Stack
+
+| Layer | Technology |
+| --- | --- |
+| Desktop | Electron 40, React 18, TypeScript, Vite, Tailwind CSS, Zustand, Recharts, Lucide icons |
+| Engine | Python 3.10+, FastAPI, Uvicorn, asyncio |
+| Training and inference | Ultralytics YOLO and PyTorch (CUDA, Apple Metal or CPU), ONNX Runtime, OpenCV, `ffmpeg` |
+| Storage | SQLite in WAL mode with numbered migrations, plus workspace files for media, weights, logs and packages |
+| Cloud | Runpod REST API v2 with SSH file transfer; Colab and Kaggle through exported notebooks |
+
+### How a run works
+
+1. The Desktop sends the configuration. The Engine validates the dataset and split, writes `run.json` and queues the job.
+2. The orchestrator starts training jobs one at a time, in submission order. A job with a VRAM requirement waits until each selected GPU reports enough free memory.
+3. Each job runs in its own process. The runner prints `VF_EVENT: {json}` lines for start, logs, per-epoch metrics, completion and failure. The orchestrator appends them to `logs.txt` and `metrics.jsonl` and broadcasts them over WebSocket.
+4. On completion, the best checkpoint becomes a model variant and the project keeps the best-scoring variant as primary.
+
+Local training, Runpod training and imported Colab or Kaggle results all use this event protocol, so they share the same monitor, history and model registry. Multi-GPU training runs in a DDP subprocess; its epochs are read from the `results.csv` it writes.
+
+### Training on other machines
+
+- **Training package.** The dataset is built by the same runner as a local run (`yolo_train.py --prepare-only`), so a package trains on the images, labels and split that a local run would use. The zip contains the dataset, `vf_package.json`, a standalone `vf_train.py`, notebooks for Colab and Kaggle and a Runpod shell script. Training resumes from `last.pt` when restarted with the same output folder.
+- **Import.** A results archive is accepted only by the project that exported its package, and only once. Paths inside the zip are confined to the run folder. The run keeps the configuration stored on this machine, not the one in the archive.
+- **Runpod.** The Engine creates one pod per run, named `visionforge-<run>`, with the GPU, cloud and disk chosen in Settings. Commands run through the Runpod exec API; SSH is used only to upload the package and download the results. Training runs detached in the pod under a supervisor that stops the pod if the results are not collected in the configured time. The pod is deleted when the run completes, fails or is cancelled, unless you stopped it from the monitor to inspect it. Pods are tied to the workspace and Runpod account so ones left without a run can be found and removed.
+- **Credentials.** The Runpod API key is write-only. The Desktop encrypts it with the operating system's credential store (Electron `safeStorage`), SQLite keeps only the ciphertext, and the Engine holds the plain key in memory while the app is open. To change it, save a new key. The renderer reaches the main process through named IPC calls only.
+
+### Deployment packages and the demo
+
+`yolo_export.py` builds a package per target with the weights, an HTTP inference server, a browser demo, validation samples and an integration guide. The runtime tries the backends in the package's order (Ultralytics, ONNX with CUDA, ONNX on CPU) and falls back when one is unavailable.
+
+In the demo, video frames go to GPU workers through a sliding window and are written in order by a separate thread. Each worker is loaded only while the GPU has free memory for it: the memory one worker uses is measured on the first frame, and idle extra workers release their memory when a job ends. Image and video jobs are queued and report progress to the page.
+
+### Quality checks
+
+GitHub Actions runs `ruff` and the Engine `pytest` suite, ESLint and `tsc` for the Desktop, and Dashboard contract checks on Windows and macOS. Training, export and remote-training tests run real Ultralytics jobs on small datasets when PyTorch is installed. Runpod tests use a simulated account, pod and SSH transfer, so they make no network calls and cost nothing.
 
 ### Check the Engine
 
@@ -164,10 +215,16 @@ python -m engine.db.migrator
 
 ## Repository Structure
 
-- `apps/desktop`: Electron + React + TypeScript UI
-- `engine`: FastAPI services, orchestration, runners
-- `shared`: shared assets/schemas
-- `workspace`: local data, project artifacts, logs
+- `apps/desktop`: Electron + React + TypeScript UI (`electron/` main process and preload, `src/` renderer)
+- `engine/api`: FastAPI routes
+- `engine/orchestrator`: training and export queue, runtime selection, post-processing
+- `engine/runners`: training, export, remote import, Runpod and deployment demo processes
+- `engine/services`: dataset, hardware, Runpod and inference services
+- `engine/db`: SQLite connection, repositories and migrations
+- `shared`: shared assets and JSON schemas
+- `docs`: specifications, validation records and screenshots
+- `scripts`: installers, release tooling and UI verification
+- `workspace`: local data, project artifacts and logs (not versioned)
 
 ## Automatic Commits (Autosync)
 
