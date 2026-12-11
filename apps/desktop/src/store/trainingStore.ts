@@ -3,6 +3,7 @@ import { create } from 'zustand';
 export interface MetricPoint {
     epoch: number;
     loss?: number;
+    val_loss?: number;
     accuracy?: number;
     map50?: number;
     map5095?: number;
@@ -10,6 +11,12 @@ export interface MetricPoint {
     recall?: number;
     lr?: number;
     total_epochs?: number;
+    recorded_at?: string;
+    execution?: {
+        device: string;
+        backend: string;
+        mps_memory?: { tensor_bytes?: number; driver_bytes?: number; recommended_bytes?: number };
+    };
 }
 
 export interface LogEntry {
@@ -86,12 +93,17 @@ export const useTrainingStore = create<TrainingState>((set) => ({
 
     addMetric: (runId, metric) => set((state) => {
         const run = state.runs[runId] ?? createRunState(runId, metric.total_epochs || 0);
+        if (run.endedAt || !Number.isFinite(metric.epoch) || metric.epoch < run.currentEpoch) return state;
+        const last = run.metrics[run.metrics.length - 1];
+        const metrics = last?.epoch === metric.epoch
+            ? [...run.metrics.slice(0, -1), { ...last, ...metric }]
+            : [...run.metrics.slice(-2047), metric];
         return {
             runs: {
                 ...state.runs,
                 [runId]: {
                     ...run,
-                    metrics: [...run.metrics, metric],
+                    metrics,
                     currentEpoch: metric.epoch,
                     totalEpochs: metric.total_epochs || run.totalEpochs,
                     status: run.status === 'starting' ? 'training' : run.status,

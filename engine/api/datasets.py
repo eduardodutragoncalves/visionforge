@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, SecretStr
 from typing import Annotated, List, Optional, Literal
 
 from engine.services.dataset_service import dataset_service
-from engine.services.dataset_compatibility import check_compatibility
+from engine.services.dataset_compatibility import check_project_compatibility
 from engine.services.dataset_autolabel_service import dataset_autolabel_service
 from engine.services.dataset_autolabel_detection_service import dataset_autolabel_detection_service
 from engine.services.dataset_labeled_import_service import dataset_labeled_import_service
@@ -319,12 +319,10 @@ async def rename_dataset_class(project_id: str, class_id: int, request: RenameDa
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @router.get("/projects/{project_id}/dataset/compatibility")
-async def get_dataset_training_compatibility(project_id: str):
+async def get_dataset_training_compatibility(project_id: str, version_id: str | None = None):
     """Whether the dataset can be trained with the models offered today, and why not."""
     try:
-        return await asyncio.to_thread(
-            lambda: check_compatibility(dataset_service.get_dataset(project_id))
-        )
+        return await asyncio.to_thread(check_project_compatibility, project_id, version_id)
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

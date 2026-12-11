@@ -5,6 +5,7 @@ import math
 import os
 import re
 import shutil
+import signal
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
 from datetime import datetime, timezone
@@ -148,6 +149,8 @@ class Orchestrator:
             logger.exception("Job %s failed", run_id)
             await self._handle_job_failure(job, str(error))
         finally:
+            if job.get("stop_deadline"):
+                job["stop_deadline"].cancel()
             self.active_jobs.pop(run_id, None)
             self.queued_run_ids.discard(run_id)
             self.queued_jobs.pop(run_id, None)
@@ -235,10 +238,58 @@ class Orchestrator:
         if not job or job["project_id"] != project_id or job["config"].get("type") == "export":
             return False
         run_manifest = Path(self.workspace_root) / "projects" / project_id / "runs" / run_id / "run.json"
-        self._update_run_status(run_manifest, "stopped")
+        self._update_run_status(run_manifest, "stopped", {
+            "stopped_at": datetime.now(timezone.utc).isoformat(), "stop_reason": "cancelled_queued",
+        })
         job["cancelled"] = True
         self.queued_jobs.pop(run_id)
         self.queued_run_ids.discard(run_id)
+        return True
+
+    def can_stop_training(self, project_id: str, run_id: str) -> bool:
+        job = self.active_jobs.get(run_id)
+        process = self.active_processes.get(run_id)
+        return bool(
+            job and job["project_id"] == project_id
+            and job["config"].get("type", "train") == "train"
+            and job["config"].get("runtime", "local") in {"local", "conda"}
+            and not job.get("stop_requested") and process and process.returncode is None
+        )
+
+    async def request_training_stop(self, run_id: str) -> bool:
+        job = self.active_jobs.get(run_id)
+        if not job or not self.can_stop_training(job["project_id"], run_id):
+            return False
+        project_id = job["project_id"]
+        process = self.active_processes[run_id]
+        run_manifest = paths.get_run_dir(project_id, run_id) / "run.json"
+        job["stop_requested"] = True
+        self._update_run_status(run_manifest, "stopping")
+        try:
+            if os.name == "nt":
+                taskkill = await asyncio.create_subprocess_exec(
+                    "taskkill", "/T", "/F", "/PID", str(process.pid),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                if await taskkill.wait() != 0:
+                    raise ProcessLookupError("Could not stop the training process tree")
+            else:
+                os.killpg(process.pid, signal.SIGTERM)
+
+                async def enforce_deadline():
+                    await asyncio.sleep(5)
+                    if self.active_processes.get(run_id) is process:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+                job["stop_deadline"] = spawn(enforce_deadline(), name=f"stop-training-{run_id}")
+        except OSError:
+            if self.active_processes.get(run_id) is process and process.returncode is None:
+                job["stop_requested"] = False
+                self._update_run_status(run_manifest, "running")
+            return False
         return True
 
     def has_project_training(self, project_id: str) -> bool:
@@ -339,13 +390,15 @@ class Orchestrator:
                 run_name = None
 
         # Update run.json status to running
-        self._update_run_status(run_json_path, "running")
+        started_at = job.get("started_at") or datetime.now(timezone.utc).isoformat()
+        self._update_run_status(run_json_path, "running", {"started_at": started_at})
         
         # Broadcast start
         await manager.broadcast("train/started", {
             "run_id": run_id,
             "project_id": project_id,
             "total_epochs": config.get("epochs", 10),
+            "started_at": started_at,
             "config": config,
             "run_name": run_name
         })
@@ -402,8 +455,7 @@ class Orchestrator:
                      dataset_path = datasets[0]
             
              if not dataset_path:
-                 self._update_run_status(run_json_path, "failed")
-                 await self._broadcast_train_failure(run_id, project_id, "No dataset found in project")
+                 await self._fail_training_run(run_json_path, project_id, run_id, "No dataset found in project")
                  return
 
              script_args = [
@@ -447,17 +499,7 @@ class Orchestrator:
             script_path = os.path.join(os.path.dirname(__file__), "../runners/dummy_runner.py")
             script_args = ["--run-id", run_id, "--epochs", str(config.get("epochs", 10))]
         else:
-            self._update_run_status(run_json_path, "failed")
-            await manager.broadcast("train/logs", {
-                "run_id": run_id,
-                "level": "ERROR",
-                "message": f"Unsupported training framework: {framework}"
-            })
-            await manager.broadcast("train/failed", {
-                "run_id": run_id,
-                "project_id": project_id,
-                "error": f"unsupported_framework:{framework}"
-            })
+            await self._fail_training_run(run_json_path, project_id, run_id, f"Unsupported training framework: {framework}")
             return
         
         # Build Command via RuntimeBuilder
@@ -471,8 +513,7 @@ class Orchestrator:
             )
             logger.info(f"Command[{runtime}]: {cmd}")
         except Exception as e:
-             self._update_run_status(run_json_path, "failed")
-             await self._broadcast_train_failure(run_id, project_id, f"Runtime Error: {e}")
+             await self._fail_training_run(run_json_path, project_id, run_id, f"Runtime Error: {e}")
              return
 
         process = await asyncio.create_subprocess_exec(
@@ -480,8 +521,11 @@ class Orchestrator:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
+            env=env,
             limit=_STREAM_LINE_LIMIT,
+            **({"start_new_session": True} if os.name != "nt" and runtime != "docker" else {}),
         )
+        self.active_processes[run_id] = process
 
         # In some multi-GPU Ultralytics modes, python callbacks that emit VF_EVENT metrics
         # may not run in the parent process. Keep a log-based fallback parser for progress.
@@ -510,8 +554,13 @@ class Orchestrator:
         )
 
         # File handles
-        with open(logs_path, "a") as f_log, open(metrics_path, "a") as f_metrics:
-            
+        with open(logs_path, "a", encoding="utf-8") as f_log, open(metrics_path, "a", encoding="utf-8") as f_metrics:
+            def write_log(message, level):
+                timestamp = datetime.now(timezone.utc).isoformat()
+                single_line = " ".join(str(message).splitlines())
+                f_log.write(f"[{timestamp}] [{level}] {single_line}\n")
+                f_log.flush()
+
             async def read_stream(stream, is_stderr=False):
                 nonlocal saw_vf_metrics, fallback_last_epoch, fallback_last_loss, fallback_last_accuracy
                 nonlocal runner_error, memory_error_seen
@@ -525,10 +574,6 @@ class Orchestrator:
                     if not decoded_line:
                         continue
                     
-                    # Persist to logs.txt
-                    f_log.write(f"[{datetime.now().isoformat()}] {decoded_line}\n")
-                    f_log.flush()
-
                     if decoded_line.startswith("VF_EVENT:"):
                         try:
                             # Parse Event
@@ -543,6 +588,7 @@ class Orchestrator:
                             # Persist metrics specifically
                             if event_type == "train/metrics":
                                 saw_vf_metrics = True
+                                payload["recorded_at"] = datetime.now(timezone.utc).isoformat()
                                 f_metrics.write(json.dumps(payload) + "\n")
                                 f_metrics.flush()
                             elif event_type == "train/started" and payload.get("metrics_source") == "runner":
@@ -553,13 +599,17 @@ class Orchestrator:
                                     payload["config"] = {**(payload.get("config") or {}), **config}
                             elif event_type == "train/failed" and payload.get("error"):
                                 runner_error = str(payload["error"])
+                            elif event_type == "train/logs":
+                                write_log(payload.get("message", ""), payload.get("level", "INFO"))
 
-                            # Broadcast to UI
-                            await manager.broadcast(event_type, payload)
+                            # The process exit and persisted manifest determine the terminal state.
+                            if event_type not in {"train/failed", "train/completed"}:
+                                await manager.broadcast(event_type, payload)
                             
                         except json.JSONDecodeError:
                             logger.error(f"Failed to parse event: {decoded_line}")
                     else:
+                        write_log(decoded_line, "ERROR" if is_stderr else "INFO")
                         if is_cuda_memory_error(decoded_line):
                             memory_error_seen = True
                         # Broadcast inputs from stdout (YOLO logs) to UI logs too
@@ -635,6 +685,7 @@ class Orchestrator:
                                             parsed_metric["map5095"] = fallback_last_map5095
                                     fallback_last_epoch = epoch
 
+                                    parsed_metric["recorded_at"] = datetime.now(timezone.utc).isoformat()
                                     f_metrics.write(json.dumps(parsed_metric) + "\n")
                                     f_metrics.flush()
                                     await manager.broadcast("train/metrics", parsed_metric)
@@ -653,10 +704,23 @@ class Orchestrator:
             except BaseException:
                 # Nobody drains the pipes any more; a surviving child would block
                 # on a full pipe while still holding the GPU.
-                _kill_quietly(process)
+                if os.name != "nt" and runtime != "docker":
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    _kill_quietly(process)
                 raise
 
             exit_code = await process.wait()
+            self.active_processes.pop(run_id, None)
+            if job.get("stop_requested") and exit_code != 0:
+                self._update_run_status(run_json_path, "stopped", {
+                    "stopped_at": datetime.now(timezone.utc).isoformat(), "stop_reason": "requested",
+                })
+                await manager.broadcast("train/stopped", {"run_id": run_id, "project_id": project_id})
+                return
             if exit_code == 0:
                 # Retrieve final metrics
                 final_metrics = {}
@@ -697,18 +761,19 @@ class Orchestrator:
                             except Exception:
                                 pass
 
-                self._update_run_status(run_json_path, "completed", {
-                    "completed_at": datetime.now().isoformat(),
-                    "final_metrics": final_metrics
-                })
-
                 # Execute Post Processor
+                variant_id = None
                 try:
-                    handle_training_completion(project_id, run_id, final_metrics, config)
+                    variant_id = handle_training_completion(project_id, run_id, final_metrics, config)
                 except Exception as e:
                     logger.error(f"Post-processing failed: {e}")
 
-                await manager.broadcast("train/completed", {"run_id": run_id, "exit_code": 0})
+                self._update_run_status(run_json_path, "completed", {
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                    "final_metrics": final_metrics,
+                    "result_variant_id": variant_id,
+                })
+                await manager.broadcast("train/completed", {"run_id": run_id, "project_id": project_id, "exit_code": 0})
             else:
                 error = runner_error or f"exit_code={exit_code}"
                 if memory_error_seen and error != CUDA_MEMORY_ERROR:
@@ -938,6 +1003,12 @@ class Orchestrator:
         await manager.broadcast("train/logs", {"run_id": run_id, "level": "ERROR", "message": error})
         await manager.broadcast("train/failed", {"run_id": run_id, "project_id": project_id, "error": error})
 
+    async def _fail_training_run(self, run_path, project_id: str, run_id: str, error: str) -> None:
+        self._update_run_status(run_path, "failed", {
+            "failed_at": datetime.now(timezone.utc).isoformat(), "error": error,
+        })
+        await self._broadcast_train_failure(run_id, project_id, error)
+
     async def _handle_job_failure(self, job, error_msg):
         # Fallback to ensure run.json is updated if python crash
         project_id = job.get("project_id")
@@ -1000,7 +1071,7 @@ class Orchestrator:
                     continue
 
                 status = str(data.get("status", "")).lower()
-                if status not in {"queued", "starting", "running"}:
+                if status not in {"queued", "starting", "running", "stopping"}:
                     continue
 
                 run_id = data.get("id") or run_dir_name

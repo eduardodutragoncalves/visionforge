@@ -4,6 +4,7 @@ import { ENGINE_HTTP_URL } from '../../lib/engine';
 import { Button } from '../ui/Button';
 import { Card } from '../ui/Card';
 import { StatusPill } from '../ui/StatusPill';
+import { TrainingSectionHeading } from './TrainingLayout';
 
 interface QueuedTraining {
     run_id: string;
@@ -72,11 +73,13 @@ export const TrainingQueue = ({ revision, onRunsChanged, onOpenRun }: {
     }, [revision, refresh, onRunsChanged]);
 
     const cancel = async (job: QueuedTraining) => {
+        if (!window.confirm(`Cancel queued run ${job.name}?`)) return;
         setCancelError(null);
         setCancelling(job.run_id);
         try {
             const response = await fetch(
-                `${ENGINE_HTTP_URL}/projects/${job.project_id}/runs/${job.run_id}/cancel-queued`, { method: 'POST' }
+                `${ENGINE_HTTP_URL}/projects/${job.project_id}/runs/${job.run_id}/cancel-queued`,
+                { method: 'POST', signal: AbortSignal.timeout(10000) }
             );
             if (!response.ok) {
                 const result = await response.json();
@@ -95,12 +98,8 @@ export const TrainingQueue = ({ revision, onRunsChanged, onOpenRun }: {
     const jobs = queue?.active ? [queue.active, ...pending] : pending;
 
     return (
-        <Card className="space-y-4" id="training-queue">
-            <div className="flex items-center gap-2">
-                <ListOrdered size={18} className="text-accent-primary" aria-hidden="true" />
-                <h3 className="text-xl font-semibold">Training Queue</h3>
-            </div>
-            <p className="text-sm text-secondary">Trainings start one at a time in the order they were queued.</p>
+        <Card className="training-panel" id="training-queue">
+            <TrainingSectionHeading title="Training queue" icon={ListOrdered} description="All projects on this Engine." />
             {jobs.length > 0 ? (
                 <ul className="divide-y divide-graphite-700/70">
                     {jobs.map((job) => {
@@ -110,14 +109,15 @@ export const TrainingQueue = ({ revision, onRunsChanged, onOpenRun }: {
                             <li key={job.run_id} className="flex flex-wrap items-center justify-between gap-3 py-3">
                                 <div className="min-w-0 space-y-1">
                                     <div className="flex flex-wrap items-center gap-2">
-                                        <span className="break-all text-sm font-semibold">{job.name}</span>
+                                        <span className="break-words text-sm font-semibold">{job.name}</span>
                                         <StatusPill
                                             status={running ? 'running' : waitingForVram ? 'warning' : 'idle'}
-                                            label={running ? 'Running' : waitingForVram ? 'Waiting for VRAM' : `Queued · ${job.position}`}
+                                            label={running ? 'Running' : waitingForVram ? 'Waiting for VRAM' : job.position === null ? 'Queued' : `Queued · ${job.position}`}
                                         />
                                     </div>
                                     <div className="text-xs text-secondary">
                                         {[
+                                            `Project ${job.project_id}`,
                                             deviceLabel(job.device),
                                             job.model,
                                             job.epochs && `${job.epochs} epochs`,
@@ -133,12 +133,11 @@ export const TrainingQueue = ({ revision, onRunsChanged, onOpenRun }: {
                                         </div>
                                     )}
                                 </div>
-                                {running ? (
+                                <div className="flex flex-wrap gap-2">
                                     <Button size="sm" variant="secondary" onClick={() => onOpenRun(job.project_id, job.run_id)}>
                                         <ArrowUpRight size={14} /> Open
                                     </Button>
-                                ) : (
-                                    <Button
+                                    {!running && <Button
                                         size="sm"
                                         variant="ghost"
                                         aria-label={`Cancel ${job.name}`}
@@ -146,14 +145,14 @@ export const TrainingQueue = ({ revision, onRunsChanged, onOpenRun }: {
                                         onClick={() => void cancel(job)}
                                     >
                                         {cancelling === job.run_id ? 'Cancelling…' : 'Cancel'}
-                                    </Button>
-                                )}
+                                    </Button>}
+                                </div>
                             </li>
                         );
                     })}
                 </ul>
             ) : (
-                <p className="text-sm text-secondary">{queue ? 'No training queued.' : refreshError ? '' : 'Loading queue…'}</p>
+                <p className="text-sm text-secondary">{queue ? 'No active or queued runs.' : refreshError ? '' : 'Loading queue…'}</p>
             )}
             {(cancelError || refreshError) && <p className="text-sm text-error" role="alert">{cancelError || refreshError}</p>}
         </Card>

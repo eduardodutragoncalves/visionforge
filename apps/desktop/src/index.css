@@ -121,7 +121,7 @@
   .nav-link:focus-visible { outline: 2px solid #87dcff; outline-offset: -2px; }
   .sidebar-compact .nav-label { @apply hidden; }
   .sidebar-compact :is(.nav-link, .sidebar-brand) { @apply justify-center; }
-  .sidebar-footer { @apply mt-auto p-2; }
+  .sidebar-footer { @apply mt-auto flex shrink-0 flex-col gap-1 border-t border-graphite-700/70 p-2; }
   .sidebar-version { @apply block px-2 pb-1 pt-2 text-xs text-secondary; }
 
   @media (max-width: 760px) {

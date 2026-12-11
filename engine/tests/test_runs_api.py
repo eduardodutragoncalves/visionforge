@@ -5,6 +5,8 @@ the `client` fixture skips the app lifespan, so the dispatcher task is not runni
 and jobs simply accumulate in the queue. That is what makes these tests safe.
 """
 
+from uuid import uuid4
+
 import pytest
 
 
@@ -56,6 +58,29 @@ def test_create_run_enqueues_exactly_one_job(client, project):
 
     assert orchestrator.queue.qsize() == 1
     assert run["run_id"] in orchestrator.queued_run_ids
+
+
+def test_retry_with_same_request_id_recovers_the_existing_run(client, project):
+    from engine.orchestrator import orchestrator
+
+    endpoint = f"/projects/{project['id']}/runs"
+    request = {"request_id": str(uuid4()), "config": {"epochs": 2}}
+    first = client.post(endpoint, json=request)
+    assert first.status_code == 200
+    assert client.post(endpoint, json=request).json() == first.json()
+    assert client.post(endpoint, json={**request, "config": {"epochs": 4}}).status_code == 409
+    assert orchestrator.queue.qsize() == 1
+
+
+def test_preflight_rejects_invalid_split_and_empty_dataset(client, project):
+    endpoint = f"/projects/{project['id']}/runs"
+    config = {"split_train": 0, "split_val": 100, "split_test": 0}
+    request = {"validate_dataset": True, "request_id": str(uuid4()), "config": config}
+    invalid = client.post(endpoint, json=request)
+    assert invalid.status_code == 400 and "split" in invalid.json()["detail"]
+    empty = client.post(endpoint, json={**request, "config": {**config, "split_train": 80, "split_val": 20}})
+    assert empty.status_code == 400
+    assert client.get("/training/queue").json()["pending"] == []
 
 
 def test_queue_restores_vram_requirement_in_fifo_order_and_excludes_cancelled_jobs(client, project, monkeypatch):
@@ -117,6 +142,37 @@ def test_get_unknown_run_is_404(client, project):
     assert client.get(f"/projects/{project['id']}/runs/run_missing").status_code == 404
 
 
+def test_monitor_matches_queue_scope_and_recovers_saved_observations(client, project, monkeypatch):
+    from engine.api import runs
+    from engine.io import paths
+    from engine.orchestrator import orchestrator
+
+    project_id = project["id"]
+    memory = {"minimum_mib": 8192, "devices": [{"index": 0, "uuid": "GPU-fixture"}]}
+    monkeypatch.setattr(runs, "build_gpu_memory_requirement", lambda *args: memory)
+    run_id = client.post(f"/projects/{project_id}/runs", json={
+        "config": {"device": "0"}, "min_free_vram_mib": 8192,
+    }).json()["run_id"]
+    orchestrator.queued_jobs[run_id]["free_vram_mib"] = {0: 0}
+    run_dir = paths.get_run_dir(project_id, run_id)
+    (run_dir / "metrics.jsonl").write_text(
+        '{"epoch":1,"accuracy":0}\n{"epoch":1,"loss":1.2}\n{"epoch":2', encoding="utf-8",
+    )
+    (run_dir / "logs.txt").write_text(
+        "[2026-12-11T09:01:00] Legacy output\n[2026-12-11T09:02:00+00:00] [WARNING] New output\n",
+        encoding="utf-8",
+    )
+    monitor = client.get(f"/projects/{project_id}/runs/{run_id}/monitor")
+    assert monitor.status_code == 200
+    data = monitor.json()
+    assert data["queue_entry"]["status"] == "waiting_for_vram"
+    assert data["queue_entry"]["free_vram_mib"] == {"0": 0}
+    assert data["metrics"] == [{"epoch": 1, "accuracy": 0, "loss": 1.2}]
+    assert [record["level"] for record in data["logs"]] == [None, "WARNING"]
+    other = client.post("/projects", json={"name": "Other project"}).json()["id"]
+    assert client.get(f"/projects/{other}/runs/{run_id}/monitor").status_code == 404
+
+
 def test_list_runs_is_empty_for_new_project(client, project):
     assert client.get(f"/projects/{project['id']}/runs").json() == []
 
@@ -167,3 +223,13 @@ def test_capabilities_reports_ultralytics(client):
     body = client.get("/capabilities").json()
     assert body["frameworks"] == ["ultralytics"]
     assert isinstance(body["gpu_available"], bool)
+
+
+def test_engine_reports_the_repository_release_version(client):
+    import json
+    from pathlib import Path
+
+    release_manifest = Path(__file__).resolve().parents[2] / "package.json"
+    version = json.loads(release_manifest.read_text(encoding="utf-8"))["version"]
+    assert client.get("/capabilities").json()["version"] == version
+    assert client.get("/openapi.json").json()["info"]["version"] == version

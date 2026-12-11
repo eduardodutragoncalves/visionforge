@@ -108,17 +108,17 @@ export function RemoteTraining({ projectId, target, buildConfig, disabled, onImp
     };
 
     return (
-        <div className="space-y-3">
+        <div className="training-stack mt-3">
             <Button
                 variant="primary"
-                className="w-full h-12 text-lg"
+                className="w-full"
                 onClick={() => void exportPackage()}
                 disabled={disabled || busy !== null}
             >
                 <PackageOpen size={16} className="mr-2" />
                 {busy === 'export' ? 'Preparing package…' : 'Export training package'}
             </Button>
-            <ol className="list-decimal space-y-1 pl-5 text-xs text-secondary">
+            <ol className="training-muted list-decimal space-y-1 pl-5">
                 {REMOTE_TARGETS[target].steps.map((step) => <li key={step}>{step}</li>)}
             </ol>
             <input
@@ -144,25 +144,25 @@ export function RemoteTraining({ projectId, target, buildConfig, disabled, onImp
                 {busy === 'import' ? 'Importing…' : 'Import results'}
             </Button>
             {notice && (
-                <div className={`text-sm ${notice.failed ? 'text-error' : 'text-secondary'}`} role={notice.failed ? 'alert' : 'status'}>
+                <p className="training-note" data-tone={notice.failed ? 'error' : 'success'} role={notice.failed ? 'alert' : 'status'}>
                     {notice.message}
-                </div>
+                </p>
             )}
             {packages.length > 0 && (
-                <div className="space-y-2 border-t border-white/10 pt-3">
-                    <div className="text-xs uppercase tracking-[0.24em] text-secondary">Exported packages</div>
+                <div className="training-stack">
+                    <strong>Exported packages</strong>
                     {packages.slice(0, 5).map((item) => (
-                        <div key={item.package_id} className="rounded-lg border border-graphite-700/70 bg-graphite-900 px-3 py-2 text-xs">
+                        <div key={item.package_id} className="training-note">
                             <div className="flex items-center justify-between gap-2">
-                                <span className="font-mono text-bone">{item.package_id}</span>
-                                <span className="text-secondary">{REMOTE_TARGETS[item.target]?.label ?? item.target}</span>
+                                <strong className="font-mono">{item.package_id}</strong>
+                                <span className="training-muted">{REMOTE_TARGETS[item.target]?.label ?? item.target}</span>
                             </div>
-                            <div className="text-secondary">
+                            <div className="training-muted">
                                 {item.training.model} · {item.training.epochs} epochs · {formatSize(item.size_bytes)} ·{' '}
                                 {new Date(item.created_at).toLocaleString()}
                             </div>
                             <div className="mt-1 flex items-center justify-between gap-2">
-                                <span className="text-secondary">
+                                <span className="training-muted">
                                     {item.imported_run_id ? `Imported as ${item.imported_run_id}` : 'Waiting for results'}
                                 </span>
                                 <span className="flex gap-1">

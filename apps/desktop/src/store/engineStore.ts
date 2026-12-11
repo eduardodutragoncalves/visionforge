@@ -3,6 +3,7 @@ import { create } from 'zustand';
 interface GpuState {
     index: number;
     name: string;
+    uuid?: string;
     memoryUsed: number;
     memoryTotal: number;
     utilization: number;

@@ -1,12 +1,10 @@
-from fastapi import APIRouter
-from engine.core.events import manager
+from fastapi import APIRouter, HTTPException
+from engine.orchestrator.core import orchestrator
 
 router = APIRouter()
 
 @router.post("/runs/{run_id}/stop")
 async def stop_run(run_id: str):
-    await manager.broadcast("train/logs", {"level": "WARNING", "message": f"Stop requested for {run_id}"})
-    return {
-        "status": "not_supported",
-        "detail": "Stop signal is logged, but process interruption is not implemented yet."
-    }
+    if not await orchestrator.request_training_stop(run_id):
+        raise HTTPException(status_code=409, detail="This training worker can no longer be stopped from Training.")
+    return {"status": "stopping", "run_id": run_id}

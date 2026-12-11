@@ -1,280 +1,289 @@
-import { useMemo, useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
-import { useTrainingStore } from '../../store/trainingStore';
+import { useEffect, useRef, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
+import {
+    Activity, ArrowLeft, ArrowUpRight, BarChart3, Clock3, CopyPlus, Cpu, RefreshCcw, Square
+} from 'lucide-react';
 import { TrainingChart } from '../../components/training/TrainingChart';
 import { GpuCharts } from '../../components/training/GpuCharts';
 import { LogViewer } from '../../components/training/LogViewer';
+import { TrainingDetails, TrainingHeading, TrainingSectionHeading, VramCards } from '../../components/training/TrainingLayout';
+import { useRunMonitor, type RunMonitorSnapshot } from '../../components/training/useRunMonitor';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
-import { StatusPill } from '../../components/ui/StatusPill';
+import { StatusPill, type StatusType } from '../../components/ui/StatusPill';
 import { ENGINE_HTTP_URL } from '../../lib/engine';
 
-const deviceLabels: Record<string, string> = {
-    mps: 'Apple GPU (Metal/MPS)',
-    cpu: 'CPU',
-    cuda: 'CUDA',
-    auto: 'Automatic',
+const states: Record<string, [string, StatusType]> = {
+    queued: ['Queued', 'idle'],
+    waiting_for_vram: ['Waiting for VRAM', 'idle'],
+    starting: ['Preparing training', 'running'],
+    running: ['Training', 'running'],
+    stopping: ['Stop requested', 'running'],
+    completed: ['Completed', 'success'],
+    failed: ['Failed', 'error'],
+    error: ['Failed', 'error'],
+    stopped: ['Stopped', 'idle'],
+    cancelled: ['Cancelled', 'idle']
+};
+const activeStates = new Set(['starting', 'running', 'stopping']);
+const deviceLabel = (value: string | number | undefined) => {
+    if (value === undefined || value === '') return '—';
+    const device = String(value);
+    if (device === 'auto') return 'Automatic';
+    if (device === 'cpu') return 'CPU';
+    if (device === 'mps') return 'Apple GPU (Metal/MPS)';
+    if (/^\d+(,\s*\d+)*$/.test(device)) return device.split(',').map(index => `GPU ${index.trim()}`).join(', ');
+    return device;
+};
+const numeric = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+const timestamp = (value?: string) => value ? Date.parse(value) : NaN;
+const dateLabel = (value?: string) => numeric(timestamp(value)) ? new Date(value!).toLocaleString() : '—';
+const formatDuration = (ms: number) => {
+    if (!numeric(ms) || ms < 0) return '—';
+    const seconds = Math.floor(ms / 1000);
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    return hours ? `${hours}h ${minutes}m` : `${minutes}m ${String(seconds % 60).padStart(2,'0')}s`;
 };
 
-const formatDuration = (seconds: number | null | undefined) => {
-    if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '---';
-    const total = Math.max(0, Math.floor(seconds));
-    const hours = Math.floor(total / 3600);
-    const minutes = Math.floor((total % 3600) / 60);
-    const secs = total % 60;
-    const hh = String(hours).padStart(2, '0');
-    const mm = String(minutes).padStart(2, '0');
-    const ss = String(secs).padStart(2, '0');
-    return `${hh}:${mm}:${ss}`;
-};
-
-export const LiveRun = () => {
-    const { runId, projectId } = useParams();
-    const navigate = useNavigate();
-    const runsForProject = useTrainingStore(state =>
-        Object.values(state.runs).filter((run) => run.projectId === projectId)
-    );
-    const activeRuns = useMemo(
-        () => runsForProject.filter((run) => run.status === 'starting' || run.status === 'training'),
-        [runsForProject]
-    );
-    const visibleRuns = activeRuns.length > 0 ? activeRuns : runsForProject;
-    const run = useTrainingStore(state => (runId ? state.runs[runId] : undefined));
-    const [nowTs, setNowTs] = useState(() => Date.now());
-    const [stopBusy, setStopBusy] = useState(false);
-    const [stopNotice, setStopNotice] = useState<string | null>(null);
-
+function RunClocks({ started, finished, live, stale, lastUpdated, averageMs, remaining }: {
+    started: number;
+    finished: number;
+    live: boolean;
+    stale: boolean;
+    lastUpdated: number | null;
+    averageMs: number;
+    remaining: number;
+}) {
+    const [now, setNow] = useState(Date.now);
     useEffect(() => {
-        if (!projectId) return;
-        if (runId) return;
-        if (visibleRuns.length === 0) return;
-        navigate(`/projects/${projectId}/train/live/${visibleRuns[0].runId}`);
-    }, [projectId, runId, visibleRuns, navigate]);
-
-    useEffect(() => {
-        const timer = window.setInterval(() => setNowTs(Date.now()), 1000);
+        if (!live || stale) return;
+        const timer = window.setInterval(() => setNow(Date.now()), 1000);
         return () => window.clearInterval(timer);
-    }, []);
-
-    // Derived stats
-    const metrics = run?.metrics ?? [];
-    const lastMetric = metrics[metrics.length - 1];
-    const formatMetric = (value?: number) => (typeof value === 'number' ? value.toFixed(4) : '---');
-    const loss = formatMetric(lastMetric?.loss);
-    const lr = formatMetric(lastMetric?.lr);
-    const status = run?.status ?? 'idle';
-    const currentEpoch = run?.currentEpoch ?? 0;
-    const totalEpochs = run?.totalEpochs ?? 0;
-    const config = run?.config ?? {};
-    const device = config.device;
-    const deviceLabel = typeof device === 'string' ? deviceLabels[device] : undefined;
-    const runName = run?.name ?? '';
-    const modelName = String(config.base_model || config.model || '').toLowerCase();
-    const configuredTask = String(config.task || '').toLowerCase();
-    const hasMapMetric = typeof lastMetric?.map50 === 'number' && !Number.isNaN(lastMetric.map50);
-    const hasAccuracyMetric = typeof lastMetric?.accuracy === 'number' && !Number.isNaN(lastMetric.accuracy);
-    const isClassificationRun =
-        configuredTask === 'classification' ||
-        configuredTask === 'classify' ||
-        modelName.includes('-cls') ||
-        (!modelName && !hasMapMetric && hasAccuracyMetric);
-    const secondaryMetricLabel = isClassificationRun ? 'Accuracy' : 'mAP50';
-    const secondaryMetricKey = isClassificationRun ? 'accuracy' : 'map50';
-    const secondaryMetricValue = formatMetric(
-        isClassificationRun ? lastMetric?.accuracy : lastMetric?.map50
+    }, [live, stale]);
+    const end = live ? stale ? lastUpdated ?? NaN : Math.max(now, lastUpdated ?? 0) : finished;
+    const estimate = live && !stale && averageMs > 0 && remaining > 0 ? formatDuration(averageMs * remaining) : null;
+    return (
+        <>
+            <div className="training-stat"><span className="training-muted">Elapsed</span><strong>{formatDuration(end - started)}</strong></div>
+            <div className="training-stat"><span className="training-muted">Estimated remaining</span><strong>{estimate ? `≈ ${estimate}` : '—'}</strong></div>
+        </>
     );
-    const elapsedSec = useMemo(() => {
-        if (!run?.startedAt) return null;
-        const endTs = run.endedAt ?? nowTs;
-        return Math.max(0, Math.floor((endTs - run.startedAt) / 1000));
-    }, [run?.startedAt, run?.endedAt, nowTs]);
-    const etaSec = useMemo(() => {
-        if (!run?.startedAt) return null;
-        if (!totalEpochs || currentEpoch <= 0) return null;
-        if (currentEpoch >= totalEpochs || status === 'completed') return 0;
-        if (status !== 'training' && status !== 'starting') return null;
-        const elapsed = Math.max(1, Math.floor((nowTs - run.startedAt) / 1000));
-        const avgEpochDuration = elapsed / currentEpoch;
-        const remainingEpochs = Math.max(0, totalEpochs - currentEpoch);
-        return Math.round(remainingEpochs * avgEpochDuration);
-    }, [run?.startedAt, totalEpochs, currentEpoch, status, nowTs]);
-    const elapsedLabel = formatDuration(elapsedSec);
-    const etaLabel = formatDuration(etaSec);
-    const configItems = [
-        { label: 'Framework', value: config.framework },
-        { label: 'Model', value: config.base_model ?? config.model },
-        { label: 'Epochs', value: config.epochs },
-        { label: 'Batch', value: config.batch_size ?? config.batch },
-        { label: 'Image Size', value: config.img_size ?? config.imgsz },
-        { label: 'Target', value: config.target },
-        { label: 'Runtime', value: config.runtime },
-        {
-            label: 'Split',
-            value:
-                config.split_train !== undefined || config.split_val !== undefined || config.split_test !== undefined
-                    ? `${config.split_train ?? 0}% / ${config.split_val ?? 0}% / ${config.split_test ?? 0}%`
-                    : undefined
-        },
-        { label: 'Device', value: deviceLabel },
-        { label: 'CUDA GPUs', value: typeof device === 'string' && /^\d+(,\d+)*$/.test(device)
-            ? device : Array.isArray(config.gpu_devices) ? config.gpu_devices.join(', ') : undefined },
-        { label: 'Conda Env', value: config.runtime_config?.conda_env },
-        { label: 'Docker Image', value: config.runtime_config?.docker_image }
-    ].filter((item) => item.value !== undefined && item.value !== null && item.value !== '');
+}
 
-    const requestStopRun = async () => {
-        if (!runId) return;
-        setStopBusy(true);
-        setStopNotice(null);
+function readPhase(snapshot: RunMonitorSnapshot) {
+    const { run, queue_entry: queue, metrics } = snapshot;
+    if (run.status === 'stopped' && (run.stop_reason === 'cancelled_queued' || (!run.started_at && metrics.length === 0))) {
+        return 'cancelled';
+    }
+    if (run.status === 'queued') return queue?.status === 'waiting_for_vram' ? queue.status : 'queued';
+    if (run.status === 'running' || run.status === 'training' || run.status === 'starting') {
+        return metrics.length ? 'running' : 'starting';
+    }
+    return run.status;
+}
+
+export function LiveRun() {
+    const { projectId, runId } = useParams();
+    return projectId && runId ? <ProjectRunMonitor key={`${projectId}/${runId}`} projectId={projectId} runId={runId} /> : null;
+}
+
+function ProjectRunMonitor({ projectId, runId }: { projectId: string; runId: string }) {
+    const { snapshot, lastUpdated, error, refresh } = useRunMonitor(projectId, runId);
+    const [projectName, setProjectName] = useState<string>();
+    const [busy, setBusy] = useState(false);
+    const inFlight = useRef(false);
+    const [actionNotice, setActionNotice] = useState<{ message: string; failed?: boolean } | null>(null);
+    const dialog = useRef<HTMLDialogElement>(null);
+    const setupPath = `/projects/${projectId}/train/setup`;
+    const monitorPath = `/projects/${projectId}/train/live`;
+
+    useEffect(() => {
+        const request = new AbortController();
+        void fetch(`${ENGINE_HTTP_URL}/projects/${projectId}`, { signal: request.signal })
+            .then(response => response.ok ? response.json() : null)
+            .then(project => { if (!request.signal.aborted) setProjectName(project?.name); })
+            .catch(() => { /* The monitor remains available without the project name. */ });
+        return () => request.abort();
+    }, [projectId]);
+
+    const run = snapshot?.run;
+    const phase = snapshot ? readPhase(snapshot) : '';
+    const [statusLabel, statusType] = states[phase] ?? [phase || 'Loading', 'idle'];
+    const queued = phase === 'queued' || phase === 'waiting_for_vram';
+    const active = activeStates.has(phase);
+    const last = snapshot ? snapshot.metrics[snapshot.metrics.length - 1] : undefined;
+    const first = snapshot?.metrics[0];
+    const config = run?.config;
+    const qualityMetric = last ?? run?.final_metrics;
+    const task = config?.task;
+    const classification = task === 'classification' || task === 'classify' ||
+        Boolean((config?.base_model ?? config?.model)?.includes('-cls')) ||
+        (!task && numeric(qualityMetric?.accuracy) && !numeric(qualityMetric?.map50) && !numeric(qualityMetric?.map5095));
+    const qualityLabel = classification ? 'Accuracy' : numeric(qualityMetric?.map5095) ? 'mAP50–95' : 'mAP50';
+    const quality = classification ? qualityMetric?.accuracy : qualityMetric?.map5095 ?? qualityMetric?.map50;
+    const loss = last?.loss ?? run?.final_metrics?.loss;
+    const epoch = last?.epoch;
+    const total = last?.total_epochs ?? config?.epochs;
+    const totalReady = numeric(total) && total > 0;
+    const completeEpoch = numeric(epoch) && epoch > 0;
+    const percent = completeEpoch && totalReady ? Math.min(100, Math.round(epoch / total * 100)) : null;
+    const avgEpochMs = completeEpoch && first && last && epoch > first.epoch
+        ? (timestamp(last.recorded_at) - timestamp(first.recorded_at)) / (epoch - first.epoch) : NaN;
+    const started = run?.started_at ?? snapshot?.queue_entry?.started_at;
+    const finished = run?.completed_at ?? run?.failed_at ?? run?.stopped_at ?? (!active && !queued ? run?.updated_at : undefined);
+    const minimum = snapshot?.queue_entry?.min_free_vram_mib ?? run?.gpu_memory?.minimum_mib;
+    const readings = snapshot?.queue_entry?.free_vram_mib;
+    const selectedGpuIds = run?.gpu_memory?.devices?.map(item => item.index)
+        ?? Object.keys(readings ?? {}).map(Number);
+    const vramReadings = selectedGpuIds.map(id => ({ id: String(id), label: `GPU ${id}`, free: readings?.[id] ?? null }));
+    const showingStopNotice = busy || (actionNotice && (queued || active || actionNotice.failed));
+    const refreshNotice = error && snapshot ? `Connection interrupted. Last confirmed update ${lastUpdated ? new Date(lastUpdated).toLocaleTimeString() : '—'}.` : error?.message;
+
+    const requestAction = async () => {
+        if (inFlight.current || error || (!queued && !snapshot?.can_stop)) return;
+        dialog.current?.close();
+        inFlight.current = true;
+        setBusy(true);
+        setActionNotice(null);
         try {
-            const response = await fetch(`${ENGINE_HTTP_URL}/runs/${runId}/stop`, { method: 'POST' });
-            if (!response.ok) {
-                throw new Error('Failed to request stop.');
-            }
-            const payload = await response.json();
-            setStopNotice(payload?.detail || 'Stop request sent.');
-        } catch (error) {
-            setStopNotice(error instanceof Error ? error.message : 'Failed to request stop.');
+            const path = queued ? `/projects/${projectId}/runs/${runId}/cancel-queued` : `/runs/${runId}/stop`;
+            const response = await fetch(`${ENGINE_HTTP_URL}${path}`, { method: 'POST', signal: AbortSignal.timeout(10000) });
+            const result = await response.json();
+            if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Could not update the run.');
+            setActionNotice({ message: queued ? 'Cancellation confirmed by the Engine.' : 'Stop requested. Waiting for the worker to exit.' });
+        } catch (reason) {
+            setActionNotice({ failed: true, message: reason instanceof Error ? reason.message : 'Could not update the run.' });
         } finally {
-            setStopBusy(false);
+            inFlight.current = false;
+            setBusy(false);
+            refresh();
         }
     };
 
     return (
-        <div className="live-run animate-fade-in h-full min-h-0 flex flex-col gap-3">
-            {visibleRuns.length > 1 && (
-                <div className="flex flex-wrap gap-2 shrink-0">
-                    {visibleRuns.map((item) => (
-                        <button
-                            key={`run-tab-${item.runId}`}
-                            type="button"
-                            className={`tab-button ${item.runId === runId ? 'tab-button-active' : ''}`}
-                            onClick={() => {
-                                if (!projectId) return;
-                                navigate(`/projects/${projectId}/train/live/${item.runId}`);
-                            }}
-                        >
-                            {item.name ? item.name : item.runId.slice(0, 8)}
-                        </button>
-                    ))}
+        <div className="training-page">
+            <TrainingHeading title="Training monitor" description="Follow the run from the queue to its final result." projectName={projectName}
+                actions={<div className="training-tabs">
+                    <Link to={setupPath}><ArrowLeft size={15} /> Training setup</Link>
+                    <span className="training-current-view"><Activity size={15} /> Monitor</span>
+                </div>}
+            />
+            {refreshNotice && (
+                <div className="training-note training-inline" role="status" data-tone="warning">
+                    <span>{refreshNotice}</span>
+                    <Button variant="secondary" size="sm" onClick={refresh}><RefreshCcw size={14} /> Retry</Button>
                 </div>
             )}
-            <header className="flex flex-wrap justify-between items-center gap-3">
-                <div>
-                    <h2 className="text-2xl font-bold">
-                        Training Run <span className="text-accent">{runName || runId?.slice(0, 8)}</span>
-                    </h2>
-                    <p className="text-secondary">Project: {projectId}</p>
-                </div>
-                <div className="flex gap-4 items-center">
-                    <StatusPill
-                        status={status === 'training' ? 'running' : 'idle'}
-                        label={status.toUpperCase()}
-                        pulsing={status === 'training'}
-                    />
-                    <Button
-                        variant="secondary"
-                        onClick={requestStopRun}
-                        disabled={!runId || stopBusy || status === 'completed' || status === 'failed' || status === 'stopped'}
-                    >
-                        {stopBusy ? 'Requesting...' : 'Stop Training'}
-                    </Button>
-                </div>
-            </header>
-            {stopNotice && (
-                <div className="text-xs text-secondary">
-                    {stopNotice}
-                </div>
-            )}
-            {configItems.length > 0 && (
-                <Card className="shrink-0">
-                    <div className="flex gap-2 overflow-x-auto pb-1 text-xs uppercase tracking-[0.3em] text-secondary">
-                    {configItems.map((item) => (
-                        <div key={`config-${item.label}`} className="border border-graphite-700/70 bg-graphite-900 px-3 py-2 rounded shrink-0">
-                            <span className="text-haze">{item.label}:</span>{' '}
-                            <span className="text-bone">{String(item.value)}</span>
+            {!snapshot && !error && <Card className="training-panel"><p role="status">Loading run and saved metrics…</p></Card>}
+            {snapshot && run && (
+                <>
+                    {snapshot.project_jobs.some(job => job.id !== runId) && (
+                        <nav className="training-tabs" aria-label="Other runs in this project">
+                            {snapshot.project_jobs.map(job => (
+                                <Link key={job.id} to={`${monitorPath}/${job.id}`} aria-current={job.id === runId ? 'page' : undefined}>
+                                    {job.name}
+                                </Link>
+                            ))}
+                        </nav>
+                    )}
+                    <Card className="training-panel">
+                        <TrainingSectionHeading title={run.name || runId} description={`${runId} · ${deviceLabel(config?.device)} · ${config?.framework ?? 'Training'}`} icon={Activity}
+                            aside={(queued || snapshot.can_stop) && (
+                                <Button variant="secondary" className="text-accent-error" type="button" onClick={() => dialog.current?.showModal()}
+                                    disabled={Boolean(error || busy || (actionNotice && !actionNotice.failed))}>
+                                    <Square size={15} /> {queued ? 'Cancel queued run' : 'Stop training'}
+                                </Button>
+                            )} />
+                        <div className="training-inline mb-2">
+                            <div role="status" aria-live="polite"><StatusPill status={statusType} label={statusLabel} /></div>
+                            <span className="training-muted">
+                                {percent !== null ? `Epoch ${epoch} of ${total} · ${percent}%`
+                                    : completeEpoch ? `Epoch ${epoch}` : queued ? 'Pending worker start' : phase === 'starting' ? 'Waiting for first epoch' : '—'}
+                            </span>
                         </div>
-                    ))}
+                        {percent !== null ? (
+                            <div className="training-meter" role="progressbar" aria-label="Epoch progress" aria-valuenow={Math.min(epoch!, total!)} aria-valuemin={0} aria-valuemax={total}>
+                                <span style={{ width: `${percent}%` }} />
+                            </div>
+                        ) : phase === 'starting' && !error ? <div className="training-meter training-meter-indeterminate" aria-hidden="true"><span /></div> : null}
+                        <div className="training-stats mt-4">
+                            <RunClocks live={active} stale={Boolean(error)} lastUpdated={lastUpdated} started={timestamp(started)} finished={timestamp(finished)}
+                                averageMs={phase === 'running' ? avgEpochMs : NaN} remaining={percent !== null ? total! - epoch! : 0} />
+                            <div className="training-stat"><span className="training-muted">{qualityLabel}</span><strong className="text-accent-success">{numeric(quality) ? `${(quality * 100).toFixed(1)}%` : '—'}</strong></div>
+                            <div className="training-stat"><span className="training-muted">Training loss</span><strong className="text-accent-primary">{numeric(loss) ? loss.toFixed(4) : '—'}</strong></div>
+                        </div>
+                        {phase === 'waiting_for_vram' && <p className="training-note mt-3" data-tone="warning">
+                            The Engine checks available memory on every selected GPU before starting.
+                        </p>}
+                        {phase === 'queued' && snapshot.queue_entry?.position != null && <p className="training-note mt-3">Position {snapshot.queue_entry.position} in the Engine queue.</p>}
+                        {phase === 'starting' && <p className="training-note mt-3">The worker is preparing the dataset and model.</p>}
+                        {phase === 'stopping' && !showingStopNotice && <p className="training-note mt-3" role="status">Waiting for the worker to exit.</p>}
+                        {showingStopNotice && <p className="training-note mt-3" role="status" data-tone={actionNotice?.failed ? 'error' : 'warning'}>{busy ? 'Sending request…' : actionNotice?.message}</p>}
+                        {run.error && <p className="training-note mt-3 break-words" data-tone="error">{run.error}</p>}
+                        {phase === 'cancelled' && <p className="training-note mt-3">This run was cancelled before the worker started.</p>}
+                        {['failed', 'error', 'stopped', 'cancelled', 'completed'].includes(phase) && (
+                            <div className="training-actions">
+                                <p className="training-muted">{snapshot.checkpoints.length ? `Saved checkpoints: ${snapshot.checkpoints.join(', ')}` : 'No checkpoints were recorded.'}</p>
+                                <div className="flex flex-wrap gap-2">
+                                    <Link className="btn btn-secondary btn-sm" to={`${setupPath}?from=${encodeURIComponent(runId)}`}><CopyPlus size={15} /> Use configuration</Link>
+                                    {phase === 'completed' && run.result_variant_id !== null && snapshot.checkpoints.includes('best.pt') && (
+                                        <Link className="btn btn-primary btn-sm" to={`/projects/${projectId}/models`}><ArrowUpRight size={15} /> View models</Link>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+                    </Card>
+                    <div className="training-layout">
+                        <div className="training-stack">
+                            <Card className="training-panel">
+                                <TrainingSectionHeading title="Learning curves" icon={BarChart3} description="Metrics recorded by the training worker." />
+                                <TrainingChart metrics={snapshot.metrics} classification={classification} />
+                            </Card>
+                            <LogViewer logs={snapshot.logs} />
+                        </div>
+                        <aside className="training-stack" aria-label="Run activity and compute">
+                            <Card className="training-panel">
+                                <TrainingSectionHeading title="Run activity" icon={Clock3} />
+                                <ol className="training-timeline">
+                                    <li><strong>{statusLabel}</strong><small>{dateLabel(finished ?? last?.recorded_at)}</small></li>
+                                    {started && <li><strong>Worker admitted</strong><small>{dateLabel(started)}</small></li>}
+                                    <li><strong>Run accepted</strong><small>{dateLabel(run.queued_at ?? run.created_at)}</small></li>
+                                </ol>
+                            </Card>
+                            <Card className="training-panel">
+                                <TrainingSectionHeading title="Compute" icon={Cpu} />
+                                <TrainingDetails entries={[
+                                    ['Requested device', deviceLabel(config?.device)],
+                                    ['Observed device', deviceLabel(last?.execution?.device)],
+                                    ['Environment', config?.runtime === 'local' ? 'Engine Python' : config?.runtime],
+                                    ['Base weights', config?.base_model ?? config?.model],
+                                    ['Batch / image', config?.batch_size || config?.img_size ? `${config.batch_size ?? '—'} / ${config.img_size ?? '—'} px` : undefined],
+                                    ['VRAM condition', minimum ? `${minimum.toLocaleString()} MiB per GPU` : 'Standard queue']
+                                ]} />
+                                {minimum && queued && vramReadings.length > 0 ? <div className="mt-3"><VramCards readings={vramReadings} minimum={minimum} /></div> : null}
+                                {active && config?.runtime === 'docker' && <p className="training-muted mt-3">Stop the container using Docker controls.</p>}
+                                {active && config?.device !== 'cpu' && config?.device !== 'mps' && (
+                                    <details className="mt-3">
+                                        <summary className="cursor-pointer text-sm text-secondary">Host GPU telemetry</summary>
+                                        <div className="mt-2"><GpuCharts compact chartHeight={72} /></div>
+                                    </details>
+                                )}
+                            </Card>
+                        </aside>
                     </div>
-                </Card>
+                    <dialog ref={dialog} className="training-summary-dialog" aria-labelledby="training-action-title">
+                        <h2 id="training-action-title">{queued ? 'Cancel queued training?' : 'Stop training?'}</h2>
+                        <p className="training-muted">{run.name || runId}</p>
+                        <p className="mt-2">{queued ? 'The Engine will remove this pending request from the queue.' : 'The Engine will request that the worker exit. Only checkpoints already saved may be available afterward.'}</p>
+                        <div className="training-actions">
+                            <Button type="button" variant="secondary" onClick={() => dialog.current?.close()}>Go back</Button>
+                            <Button type="button" variant="secondary" className="text-accent-error" disabled={Boolean(error || busy || (!queued && !snapshot.can_stop))}
+                                onClick={() => void requestAction()}>{queued ? 'Cancel run' : 'Request stop'}</Button>
+                        </div>
+                    </dialog>
+                </>
             )}
-
-            <div className="grid grid-cols-2 gap-4 xl:grid-cols-6 shrink-0">
-                <Card>
-                    <div className="text-secondary text-sm">Epoch</div>
-                    <div className="text-2xl font-mono">{currentEpoch} <span className="text-sm text-secondary">/ {totalEpochs}</span></div>
-                </Card>
-                <Card>
-                    <div className="text-secondary text-sm">Current Loss</div>
-                    <div className="text-2xl font-mono text-error">{loss}</div>
-                </Card>
-                <Card>
-                    <div className="text-secondary text-sm">{secondaryMetricLabel}</div>
-                    <div className="text-2xl font-mono text-accent">{secondaryMetricValue}</div>
-                </Card>
-                <Card>
-                    <div className="text-secondary text-sm">LR</div>
-                    <div className="text-2xl font-mono">{lr}</div>
-                </Card>
-                <Card>
-                    <div className="text-secondary text-sm">Elapsed</div>
-                    <div className="text-2xl font-mono">{elapsedLabel}</div>
-                </Card>
-                <Card>
-                    <div className="text-secondary text-sm">ETA</div>
-                    <div className="text-2xl font-mono">{etaLabel}</div>
-                </Card>
-            </div>
-
-            <div
-                className="flex-1 min-h-0 grid gap-4"
-                style={{ gridTemplateRows: 'minmax(0, 0.9fr) minmax(0, 1.1fr)' }}
-            >
-                <div className="grid grid-cols-12 gap-4 min-h-0">
-                    <div className="col-span-12 xl:col-span-8 min-h-0">
-                        <Card className="h-full min-h-0 flex flex-col">
-                            <h3 className="mb-3">Loss & {secondaryMetricLabel}</h3>
-                            <div className="flex-1 min-h-0">
-                                {runId ? (
-                                    <TrainingChart
-                                        runId={runId}
-                                        compact
-                                        secondaryKey={secondaryMetricKey}
-                                        secondaryLabel={secondaryMetricLabel}
-                                    />
-                                ) : null}
-                            </div>
-                        </Card>
-                    </div>
-                    <div className="col-span-12 xl:col-span-4 min-h-0">
-                        <Card className="h-full min-h-0 flex flex-col">
-                            <h3 className="mb-3">Logs</h3>
-                            <div className="flex-1 min-h-0">
-                                {runId ? <LogViewer runId={runId} /> : null}
-                            </div>
-                        </Card>
-                    </div>
-                </div>
-
-                <Card className="h-full min-h-0 flex flex-col overflow-hidden">
-                    <h3 className="mb-3">GPU Usage</h3>
-                    <div className="flex-1 min-h-0">
-                        {device === 'mps' || device === 'cpu' ? (
-                            <p className="text-sm text-secondary">
-                                {device === 'mps' ? 'Live GPU utilization is unavailable for Metal.' : 'This run uses the CPU.'}
-                            </p>
-                        ) : <GpuCharts
-                            compact
-                            chartHeight={72}
-                            visibleGpuIndices={
-                                Array.isArray(config.gpu_devices) && config.gpu_devices.length > 0
-                                    ? config.gpu_devices.map((value: any) => Number(value)).filter((value: number) => Number.isFinite(value))
-                                    : undefined
-                            }
-                        />}
-                    </div>
-                </Card>
-            </div>
         </div>
     );
-};
+}
