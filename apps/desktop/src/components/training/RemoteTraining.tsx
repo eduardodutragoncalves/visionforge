@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FolderOpen, PackageOpen, Trash2, Upload } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { FolderOpen, PackageOpen, Rocket, Trash2, Upload } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { ENGINE_HTTP_URL } from '../../lib/engine';
 import { REMOTE_TARGETS, type RemoteTarget } from '../../lib/remoteTraining';
+import { CLOUDS, errorMessage, formatPrice, runpodRequest, type RunpodGpu, type RunpodRequirement, type RunpodState } from '../../lib/runpod';
+import { RunpodRequirements } from './RunpodRequirements';
 
 interface TrainingPackage {
     package_id: string;
@@ -35,7 +38,9 @@ async function readDetail(response: Response, fallback: string) {
 
 export function RemoteTraining({ projectId, target, buildConfig, disabled, onImported }: RemoteTrainingProps) {
     const [packages, setPackages] = useState<TrainingPackage[]>([]);
-    const [busy, setBusy] = useState<'export' | 'import' | null>(null);
+    const [busy, setBusy] = useState<'export' | 'import' | 'check' | 'runpod' | null>(null);
+    const [check, setCheck] = useState<{ ready: boolean; items: RunpodRequirement[]; state: RunpodState; gpu?: RunpodGpu } | null>(null);
+    const checkDialog = useRef<HTMLDialogElement>(null);
     const [notice, setNotice] = useState<{ message: string; failed: boolean } | null>(null);
     const fileInput = useRef<HTMLInputElement>(null);
     const base = `${ENGINE_HTTP_URL}/projects/${projectId}/remote-training`;
@@ -100,6 +105,59 @@ export function RemoteTraining({ projectId, target, buildConfig, disabled, onImp
         }
     };
 
+    // Tests everything Runpod needs and shows it before anything is rented.
+    const openRunpodCheck = async () => {
+        setBusy('check');
+        setNotice(null);
+        try {
+            await window.ipcRenderer?.unlockRunpodKey?.().catch(() => undefined);
+            const [result, state] = await Promise.all([
+                runpodRequest<{ ready: boolean; items: RunpodRequirement[] }>('/runpod/requirements'),
+                runpodRequest<RunpodState>('/settings/runpod'),
+            ]);
+            const { cloud, gpu_count: count, gpu_id: gpuId } = state.settings;
+            const gpus = state.key.unlocked
+                ? await runpodRequest<RunpodGpu[]>(`/runpod/gpus?cloud=${cloud}&count=${count}`).catch(() => [])
+                : [];
+            setCheck({ ...result, state, gpu: gpus.find((gpu) => gpu.id === gpuId) });
+            checkDialog.current?.showModal();
+        } catch (error) {
+            setNotice({ message: errorMessage(error, 'Could not check the Runpod configuration.'), failed: true });
+        } finally {
+            setBusy(null);
+        }
+    };
+
+    const registerSshKey = async () => {
+        setBusy('check');
+        try {
+            await runpodRequest('/settings/runpod/ssh-key', 'POST');
+            const result = await runpodRequest<{ ready: boolean; items: RunpodRequirement[] }>('/runpod/requirements');
+            setCheck((current) => current && { ...current, ...result });
+        } catch (error) {
+            setNotice({ message: errorMessage(error, 'Could not register the SSH key.'), failed: true });
+            checkDialog.current?.close();
+        } finally {
+            setBusy(null);
+        }
+    };
+
+    const trainOnRunpod = async () => {
+        setBusy('runpod');
+        setNotice(null);
+        checkDialog.current?.close();
+        try {
+            await runpodRequest(`/projects/${projectId}/runpod/runs`, 'POST', { config: buildConfig() });
+            setNotice({ message: 'Training sent to Runpod. Follow the pod and the epochs in the queue and the monitor.', failed: false });
+            await loadPackages();
+            onImported();
+        } catch (error) {
+            setNotice({ message: errorMessage(error, 'Could not start training on Runpod.'), failed: true });
+        } finally {
+            setBusy(null);
+        }
+    };
+
     const deletePackage = async (item: TrainingPackage) => {
         if (!window.confirm(`Delete training package ${item.archive_name}?\n\nResults trained from it can no longer be imported.`)) return;
         const response = await fetch(`${base}/packages/${item.package_id}`, { method: 'DELETE' });
@@ -109,8 +167,47 @@ export function RemoteTraining({ projectId, target, buildConfig, disabled, onImp
 
     return (
         <div className="training-stack mt-3">
+            {target === 'runpod' && (
+                <>
+                    <Button variant="primary" className="w-full" onClick={() => void openRunpodCheck()} disabled={disabled || busy !== null}>
+                        <Rocket size={16} className="mr-2" />
+                        {busy === 'check' ? 'Checking Runpod…' : busy === 'runpod' ? 'Preparing package…' : 'Train automatically on Runpod'}
+                    </Button>
+                    <p className="training-muted">
+                        VisionForge rents the GPU, trains, brings the results back and deletes the pod. Or export the package below and run it yourself.
+                    </p>
+                    <dialog ref={checkDialog} className="training-summary-dialog" aria-labelledby="runpod-check-title">
+                        <h2 id="runpod-check-title">Train on Runpod</h2>
+                        {check && (
+                            <div className="training-stack">
+                                <RunpodRequirements items={check.items} busy={busy !== null} onRegisterSshKey={() => void registerSshKey()} />
+                                <p className="training-note">
+                                    <strong>{check.state.settings.gpu_count} x {check.gpu?.name ?? (check.state.settings.gpu_id || 'no GPU chosen')}</strong> on{' '}
+                                    {CLOUDS[check.state.settings.cloud].label}
+                                    {check.gpu && <> · about {formatPrice((check.gpu.price_per_hour ?? 0) * check.state.settings.gpu_count)} while the pod runs</>}
+                                    <br />
+                                    {check.state.settings.max_hours
+                                        ? `Runpod stops the pod after ${check.state.settings.max_hours} hour(s).`
+                                        : 'No time limit: the pod runs until training ends.'}{' '}
+                                    After training, the pod waits {check.state.settings.download_grace_hours} hour(s) for the results and then stops itself.
+                                </p>
+                                {!check.ready && (
+                                    <p className="training-muted">
+                                        Fix the items marked above in <Link to="/settings">Settings &gt; Runpod</Link>, then check again.
+                                    </p>
+                                )}
+                            </div>
+                        )}
+                        <div className="training-actions">
+                            <Button type="button" variant="secondary" onClick={() => checkDialog.current?.close()}>Go back</Button>
+                            <Button type="button" variant="secondary" disabled={busy !== null} onClick={() => void openRunpodCheck()}>Check again</Button>
+                            <Button type="button" disabled={!check?.ready || busy !== null} onClick={() => void trainOnRunpod()}>Rent the GPU and train</Button>
+                        </div>
+                    </dialog>
+                </>
+            )}
             <Button
-                variant="primary"
+                variant={target === 'runpod' ? 'secondary' : 'primary'}
                 className="w-full"
                 onClick={() => void exportPackage()}
                 disabled={disabled || busy !== null}

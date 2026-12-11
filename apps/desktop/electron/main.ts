@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { catalogTokenStatus, requestDatasetCatalog, saveCatalogToken } from './datasetCatalog'
+import { saveRunpodKey, unlockRunpodKey } from './runpod'
 
 app.setName('VisionForge')
 
@@ -392,6 +393,14 @@ app.whenReady().then(() => {
     ipcMain.handle('dataset-catalog:request', (event, request) => {
         assertDesktopSender(event)
         return requestDatasetCatalog(ENGINE_PORT, request)
+    })
+    ipcMain.handle('runpod:save-key', (event, key: string | null) => {
+        assertDesktopSender(event)
+        return saveRunpodKey(ENGINE_PORT, key)
+    })
+    ipcMain.handle('runpod:unlock', (event) => {
+        assertDesktopSender(event)
+        return unlockRunpodKey(ENGINE_PORT)
     })
     ipcMain.handle('shell:openPath', (_event, targetPath: string) => handleOpenPath(targetPath))
     ipcMain.handle('deployment:open-demo', async (event, value: string) => {

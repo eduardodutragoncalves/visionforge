@@ -24,6 +24,8 @@ contextBridge.exposeInMainWorld('ipcRenderer', {
     saveCatalogToken: (provider: CatalogProvider, token: string | null) => ipcRenderer.invoke('dataset-catalog:save-token', provider, token),
     requestDatasetCatalog: (request: CatalogRequest) => ipcRenderer.invoke('dataset-catalog:request', request),
     openVideos: () => ipcRenderer.invoke('dialog:openVideos'),
+    saveRunpodKey: (key: string | null) => ipcRenderer.invoke('runpod:save-key', key),
+    unlockRunpodKey: () => ipcRenderer.invoke('runpod:unlock'),
     openPath: (targetPath: string) => ipcRenderer.invoke('shell:openPath', targetPath),
     openDeploymentDemo: (url: string) => ipcRenderer.invoke('deployment:open-demo', url),
     revealPath: (targetPath: string) => ipcRenderer.invoke('shell:revealPath', targetPath),

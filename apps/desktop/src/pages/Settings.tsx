@@ -20,6 +20,7 @@ import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
 import { Select } from '../components/ui/Select';
 import { CatalogSettings } from '../components/settings/CatalogSettings';
+import { RunpodSettings } from '../components/settings/RunpodSettings';
 import { ENGINE_HTTP_URL } from '../lib/engine';
 import { useDatasetPreferences } from '../store/datasetPreferences';
 
@@ -250,6 +251,7 @@ export const Settings = () => {
                 </label>
             </Card>
             <CatalogSettings />
+            <RunpodSettings />
             <header className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
                 <div>
                     <h2 className="text-2xl font-semibold">Multimodal LLM Configuration</h2>
