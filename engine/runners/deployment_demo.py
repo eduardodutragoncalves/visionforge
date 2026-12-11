@@ -28,6 +28,7 @@ from flask import Flask, jsonify, render_template_string, request, send_from_dir
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"}
 MAX_WORKERS_PER_GPU = 16
+DEFAULT_CONFIDENCE = 0.25
 WRITE_QUEUE_FRAMES = 16
 GIB = 1024 ** 3
 # Free memory required before the cost of one worker has been measured on a GPU.
@@ -39,11 +40,42 @@ TEMPLATE_PATH = Path(__file__).with_suffix(".html")
 logger = logging.getLogger(__name__)
 
 
-def annotate_image(runtime, source, output):
-    results = runtime.predict(source=str(source), verbose=False, conf=0.25, iou=0.7)
+def parse_confidence(value):
+    try:
+        confidence = float(value)
+    except (TypeError, ValueError):
+        confidence = math.nan
+    if not 0 <= confidence <= 1:
+        raise ValueError("Confidence must be a number from 0 to 1.")
+    return confidence
+
+
+def plot_result(result, confidence):
+    probabilities = getattr(result, "probs", None)
+    if probabilities is None:
+        return result.plot()
+
+    top_classes = probabilities.top5
+    top_predictions = zip(top_classes, probabilities.top5conf.tolist(), strict=True)
+    labels = [f"{result.names[index]} {score:.2f}" for index, score in top_predictions if score >= confidence]
+    if len(labels) == len(top_classes):
+        return result.plot()
+    if not labels:
+        return result.orig_img
+
+    from ultralytics.utils.plotting import Annotator
+
+    annotator = Annotator(result.orig_img.copy(), pil=True, example=result.names)
+    inset = round(result.orig_shape[0] * 0.03)
+    annotator.text((inset, inset), "\n".join(labels), box_color=(64, 64, 64, 128))
+    return annotator.result()
+
+
+def annotate_image(runtime, source, output, confidence=DEFAULT_CONFIDENCE):
+    results = runtime.predict(source=str(source), verbose=False, conf=confidence, iou=0.7)
     if not results:
         raise RuntimeError("Inference returned no image result.")
-    if not cv2.imwrite(str(output), results[0].plot()):
+    if not cv2.imwrite(str(output), plot_result(results[0], confidence)):
         raise RuntimeError("Could not save the annotated image.")
 
 
@@ -78,15 +110,15 @@ def video_frames(capture, frame):
         yield frame
 
 
-def annotate_frame(runtime, frame):
-    results = runtime.predict(source=frame, verbose=False, conf=0.25, iou=0.7)
-    return results[0].plot() if results else frame
+def annotate_frame(runtime, frame, confidence):
+    results = runtime.predict(source=frame, verbose=False, conf=confidence, iou=0.7)
+    return plot_result(results[0], confidence) if results else frame
 
 
-def annotated_frames(runtimes, frames):
+def annotated_frames(runtimes, frames, confidence=DEFAULT_CONFIDENCE):
     if len(runtimes) == 1:
         for frame in frames:
-            yield annotate_frame(runtimes[0], frame)
+            yield annotate_frame(runtimes[0], frame, confidence)
         return
 
     # A predictor is not thread-safe, so each task borrows one for a single frame.
@@ -97,7 +129,7 @@ def annotated_frames(runtimes, frames):
     def work(frame):
         runtime = free.get()
         try:
-            return annotate_frame(runtime, frame)
+            return annotate_frame(runtime, frame, confidence)
         finally:
             free.put(runtime)
 
@@ -215,7 +247,7 @@ class BackgroundWriter:
             raise self.error
 
 
-def annotate_video(runtimes, source, output_base, update):
+def annotate_video(runtimes, source, output_base, update, confidence=DEFAULT_CONFIDENCE):
     capture = cv2.VideoCapture(str(source))
     output = None
     writer = None
@@ -234,7 +266,7 @@ def annotate_video(runtimes, source, output_base, update):
         output, writer = open_video_writer(output_base, fps, width, height)
         background = BackgroundWriter(
             writer, lambda frames: update(frames=frames, total_frames=total if total and frames <= total else None))
-        for annotated in annotated_frames(runtimes, video_frames(capture, frame)):
+        for annotated in annotated_frames(runtimes, video_frames(capture, frame), confidence):
             background.write(annotated)
         update(message="Finalizing the annotated video.")
         background.close()
@@ -332,7 +364,7 @@ class DemoRuntimes:
         except RuntimeError:
             return 0, 0
 
-    def load(self, slots, sample=None, progress=lambda message: None):
+    def load(self, slots, sample=None, progress=lambda message: None, confidence=DEFAULT_CONFIDENCE):
         """Return the runtimes of these slots, with as many new GPU workers as the free memory allows.
 
         The memory that one worker needs depends on the model, the frame size and
@@ -357,7 +389,7 @@ class DemoRuntimes:
             try:
                 runtime = self.get(*slot)
                 if sample is not None:
-                    runtime.predict(source=sample, verbose=False, conf=0.25, iou=0.7)
+                    runtime.predict(source=sample, verbose=False, conf=confidence, iou=0.7)
             except Exception as error:
                 runtime = None
                 self.discard([slot])
@@ -427,6 +459,7 @@ class QueuedInference:
     job_id: str
     kind: str
     source: Path
+    confidence: float
     slots: tuple[tuple[str, int], ...]
     workers_per_gpu: int
     use_all: bool
@@ -456,13 +489,15 @@ class InferenceJobs:
         with self.lock:
             return {job_id: self.jobs[job_id].copy() for job_id in job_ids if job_id in self.jobs}
 
-    def available_devices(self):
+    def available_devices(self, confidence=DEFAULT_CONFIDENCE):
         if self.server_url:
             try:
                 response = requests.get(urljoin(self.server_url, "api/jobs"), timeout=min(self.timeout, 2))
                 if response.ok:
                     payload = response.json()
-                    if payload.get("status") == "ok":
+                    if payload.get("status") == "ok" and (
+                        confidence == DEFAULT_CONFIDENCE or "default_confidence" in payload
+                    ):
                         devices = {device["id"]: device for device in payload.get("devices", [])}
                         max_workers = max(1, min(MAX_WORKERS_PER_GPU, int(payload.get("max_workers_per_gpu", 1))))
                         return True, devices, max_workers
@@ -470,12 +505,14 @@ class InferenceJobs:
                 pass
         return False, self.runtimes.devices, MAX_WORKERS_PER_GPU
 
-    def submit(self, filename, stream, selected_devices=None, split_video=False, workers_per_gpu=1):
+    def submit(self, filename, stream, selected_devices=None, split_video=False, workers_per_gpu=1,
+               confidence=DEFAULT_CONFIDENCE):
         suffix = Path(filename).suffix.lower()
         if suffix not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
             raise ValueError("Unsupported file type.")
+        confidence = parse_confidence(confidence)
         kind = "video" if suffix in VIDEO_EXTENSIONS else "image"
-        use_server, available_devices, max_workers = self.available_devices()
+        use_server, available_devices, max_workers = self.available_devices(confidence)
         selected = tuple(dict.fromkeys(selected_devices or ("auto",)))
         automatic = selected == ("auto",)
         if not automatic and (any(device not in available_devices for device in selected)
@@ -511,10 +548,10 @@ class InferenceJobs:
                                           if (device, index) not in self.busy_slots)
             self.jobs[job_id] = {
                 "id": job_id, "status": "queued", "kind": kind, "frames": 0,
-                "filename": Path(filename).name, "size": size,
+                "filename": Path(filename).name, "size": size, "confidence": confidence,
                 "total_frames": None, "message": "Upload complete. Waiting for inference.",
             }
-            self.queue.append(QueuedInference(job_id, kind, source, slots, workers_per_gpu, use_all, use_server))
+            self.queue.append(QueuedInference(job_id, kind, source, confidence, slots, workers_per_gpu, use_all, use_server))
             self._dispatch()
         return self.snapshot([job_id])[job_id]
 
@@ -565,21 +602,21 @@ class InferenceJobs:
         try:
             update(status="processing", started_at=time(), devices=devices, workers=len(slots), message="Preparing the model.")
             if job.use_server:
-                output = self._server_inference(source, output_base, devices, job.workers_per_gpu, len(slots) > 1, update)
+                output = self._server_inference(job, output_base, devices, len(slots) > 1, update)
             else:
                 pool = self.runtimes
                 sample = first_frame(source) if kind == "video" else None
-                runtimes = pool.load(slots, sample, lambda message: update(message=message))
+                runtimes = pool.load(slots, sample, lambda message: update(message=message), job.confidence)
                 update(devices=list(dict.fromkeys(str(runtime.device) for runtime in runtimes)), workers=len(runtimes))
                 if kind == "video":
                     update(message="Analyzing video frames." if len(runtimes) == len(slots) else
                            f"Analyzing video frames with {len(runtimes)} of {len(slots)} workers, "
                            "which is what the free GPU memory allows.")
-                    output = annotate_video(runtimes, source, output_base, update)
+                    output = annotate_video(runtimes, source, output_base, update, job.confidence)
                 else:
                     update(message="Analyzing image.")
                     output = output_base.with_suffix(".jpg")
-                    annotate_image(runtimes[0], source, output)
+                    annotate_image(runtimes[0], source, output, job.confidence)
                 update(devices=list(dict.fromkeys(str(runtime.device) for runtime in runtimes)))
             update(status="completed", finished_at=time(), output_url="/outputs/" + output.name, message="Annotated result ready.")
         except Exception as error:
@@ -597,15 +634,15 @@ class InferenceJobs:
                 runtimes = None
                 pool.discard(slots)
 
-    def _server_inference(self, source, output_base, devices, workers_per_gpu, split_video, update):
+    def _server_inference(self, job, output_base, devices, split_video, update):
         # A demo packaged with a separate inference server uses the same job API there.
         with requests.Session() as http:
             update(message="Sending the file to the inference server.")
-            with source.open("rb") as upload:
+            with job.source.open("rb") as upload:
                 response = http.post(
                     urljoin(self.server_url, "api/jobs"), data=upload,
-                    params={"filename": source.name, "device": devices, "split_video": int(split_video),
-                            "workers_per_gpu": workers_per_gpu},
+                    params={"filename": job.source.name, "device": devices, "split_video": int(split_video),
+                            "workers_per_gpu": job.workers_per_gpu, "conf": job.confidence},
                     headers={"Content-Type": "application/octet-stream"}, timeout=self.timeout,
                 )
             response.raise_for_status()
@@ -638,7 +675,8 @@ def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, t
     @app.get("/api/jobs")
     def jobs_available():
         _, devices, max_workers = jobs.available_devices()
-        return jsonify({"status": "ok", "devices": list(devices.values()), "max_workers_per_gpu": max_workers})
+        return jsonify({"status": "ok", "devices": list(devices.values()), "max_workers_per_gpu": max_workers,
+                        "default_confidence": DEFAULT_CONFIDENCE})
 
     @app.post("/api/jobs")
     def upload_job():
@@ -648,14 +686,17 @@ def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, t
         if not workers_per_gpu.isascii() or not workers_per_gpu.isdecimal() or len(workers_per_gpu) > 2:
             return jsonify({"error": "Workers per GPU must be a whole number."}), 400
         workers_per_gpu = int(workers_per_gpu)
+        confidence = request.args.get("conf", DEFAULT_CONFIDENCE)
         try:
             if request.mimetype == "application/octet-stream":
-                job = jobs.submit(request.args.get("filename", ""), request.stream, devices, split_video, workers_per_gpu)
+                filename, stream = request.args.get("filename", ""), request.stream
             else:
                 file = request.files.get("file")
                 if file is None:
                     return jsonify({"error": "Choose an image or video to upload."}), 400
-                job = jobs.submit(file.filename or "", file.stream, devices, split_video, workers_per_gpu)
+                filename, stream = file.filename or "", file.stream
+                confidence = request.form.get("conf", confidence)
+            job = jobs.submit(filename, stream, devices, split_video, workers_per_gpu, confidence)
         except ValueError as error:
             return jsonify({"error": str(error)}), 400
         except OSError as error:
@@ -691,6 +732,7 @@ def create_demo_app(package_dir, make_runtimes, *, api_url=None, server_url=None
         response = app.make_response(render_template_string(
             TEMPLATE_PATH.read_text(encoding="utf-8"), logo=logo, api_url=api_url, monitor_only=monitor_only,
             image_extensions=sorted(IMAGE_EXTENSIONS), video_extensions=sorted(VIDEO_EXTENSIONS),
+            default_confidence=round(DEFAULT_CONFIDENCE * 100),
         ))
         response.headers["Cache-Control"] = "no-store"
         return response

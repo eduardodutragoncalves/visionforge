@@ -35,7 +35,7 @@
         button, select { font: inherit; }
         button { font-size: .9rem; font-weight: 650; cursor: pointer; }
         button:disabled { opacity: .5; cursor: default; }
-        :is(button, a, select, summary):focus-visible { outline: 3px solid #6390ef; outline-offset: 3px; }
+        :is(button, a, select, summary, input):focus-visible { outline: 3px solid #6390ef; outline-offset: 3px; }
         [hidden] { display: none !important; }
         .page-header, .page-brand, .page-links {
             display: flex;
@@ -80,12 +80,17 @@
         .primary:hover:enabled { background: #153b8f; }
         .secondary { background: white; border-color: #b5c7e8; color: var(--accent); }
         .secondary:hover { background: #eff5ff; }
-        .device-picker, .toolbar { margin-top: var(--gap); }
+        .device-picker, .confidence-picker, .toolbar { margin-top: var(--gap); }
         .device-controls { display: flex; flex-wrap: wrap; gap: 8px 11px; align-items: end; }
         .device-controls > div { min-width: 0; max-width: 100%; }
         .device-picker label { display: block; margin-bottom: 4px; font-size: .86rem; font-weight: 650; }
         .device-picker select { max-width: 100%; padding: 5px 8px; border: 1px solid var(--border); border-radius: 7px; background: white; color: inherit; font-size: .9rem; }
         .device-picker p { margin-top: 6px; color: var(--muted); font-size: .83rem; }
+        .confidence-caption, .confidence-limits { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+        .confidence-caption { font-size: .86rem; font-weight: 650; }
+        .confidence-caption output { color: var(--accent); font-variant-numeric: tabular-nums; }
+        .confidence-picker input { display: block; width: 100%; min-height: 24px; margin: 2px 0 0; accent-color: var(--accent); }
+        .confidence-limits { color: var(--muted); font-size: .75rem; }
         .toolbar { display: flex; flex-wrap: wrap; gap: 7px 12px; justify-content: space-between; align-items: center; }
         .summary { color: var(--muted); font-size: .85rem; }
         .feedback { margin-top: 8px; color: #9f251f; font-size: .9rem; overflow-wrap: anywhere; }
@@ -105,7 +110,7 @@
         .file-name { font-size: .96rem; font-weight: 680; overflow-wrap: anywhere; }
         .file-meta { color: var(--muted); margin-top: 2px; font-size: .79rem; }
         .file-device { color: var(--accent); font-weight: 650; }
-        .file-device:not(:empty)::before { content: " · "; color: var(--muted); }
+        :is(.file-device, .file-confidence):not(:empty)::before { content: " · "; color: var(--muted); }
         .remove { background: none; border: 0; padding: 2px 0 2px 6px; color: var(--accent); }
         .file-status { display: flex; justify-content: space-between; gap: 6px; margin: 6px 0 4px; font-size: .84rem; }
         .phase { font-weight: 650; }
@@ -202,6 +207,17 @@
                 </div>
                 <p id="device-hint" hidden></p>
             </div>
+            {% if default_confidence is defined %}
+            <div class="confidence-picker">
+                <div class="confidence-caption">
+                    <label for="confidence">Minimum confidence</label>
+                    <output id="confidence-value" for="confidence" aria-hidden="true">{{ default_confidence }}%</output>
+                </div>
+                <input type="range" id="confidence" min="0" max="100" step="1" value="{{ default_confidence }}"
+                       aria-valuetext="{{ default_confidence }}%">
+                <div class="confidence-limits" aria-hidden="true"><span>0%</span><span>100%</span></div>
+            </div>
+            {% endif %}
             <div class="toolbar">
                 <p class="summary" id="summary" role="status">No files selected</p>
                 <button type="button" class="button primary" id="run" disabled>Run inference</button>
@@ -293,8 +309,8 @@ Path("annotated.jpg").write_bytes(output.content)</code></pre>
 
             <section class="guide-card" aria-labelledby="jobs-heading">
                 <h3 id="jobs-heading">Queue batches and long videos</h3>
-                <p>Use the job API on this demo address. Submit one file per request, keep the returned <code>id</code> from HTTP <code>202</code>, and poll for results.</p>
-                <pre><code id="job-commands">curl -f -F "file=@video.mp4" "{{ demo_address }}/api/jobs"
+                <p>Use the job API on this demo address. Submit one file per request, keep the returned <code>id</code> from HTTP <code>202</code>, and poll for results.{% if default_confidence is defined %} Set <code>conf</code> from <code>0</code> to <code>1</code> to adjust minimum confidence.{% endif %}</p>
+                <pre><code id="job-commands">curl -f -F "file=@video.mp4"{% if default_confidence is defined %} -F "conf={{ default_confidence / 100 }}"{% endif %} "{{ demo_address }}/api/jobs"
 curl -f "{{ demo_address }}/api/jobs/JOB_ID"
 curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
                 <button class="button secondary" type="button" data-copy="job-commands" aria-label="Copy job commands">Copy</button>
@@ -311,7 +327,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         <div class="file-heading">
             <div>
                 <p class="file-name"></p>
-                <p class="file-meta"><span class="file-format"></span><span class="file-device"></span></p>
+                <p class="file-meta"><span class="file-format"></span><span class="file-device"></span><span class="file-confidence"></span></p>
             </div>
             <button type="button" class="remove">Remove</button>
         </div>
@@ -335,6 +351,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
     const deviceHint = document.querySelector('#device-hint');
     const workerPicker = document.querySelector('#worker-picker');
     const workerSelect = document.querySelector('#workers-per-gpu');
+    const confidenceSelect = document.querySelector('#confidence');
     const queue = document.querySelector('#queue');
     const summary = document.querySelector('#summary');
     const feedback = document.querySelector('#feedback');
@@ -353,6 +370,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
     const storageKey = 'visionforge-demo-jobs';
     const deviceStorageKey = 'visionforge-demo-device';
     const workerStorageKey = 'visionforge-demo-gpu-workers';
+    const confidenceStorageKey = 'visionforge-demo-confidence';
     const deviceOptions = new Map([['auto', ['auto']]]);
     let gpuCount = 0;
     let uploading = false;
@@ -576,6 +594,8 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
     function applyJob(item, job) {
         item.job = job;
         item.row.querySelector('.file-device').textContent = formatJobDevices(job);
+        item.row.querySelector('.file-confidence').textContent = typeof job.confidence === 'number'
+            ? `Confidence ${Number((job.confidence * 100).toFixed(2))}%` : '';
         if (!item.kind) updateFileDetails(item, job.filename || (job.kind === 'video' ? 'Video inference' : 'Image inference'), job.size, job.kind);
         if (job.status === 'completed') {
             const frames = job.frames ? `${job.frames.toLocaleString()} frames processed` : '';
@@ -649,7 +669,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         window.setTimeout(poll, 750);
     }
 
-    function upload(item, devices, workersPerGpu, splitVideo) {
+    function upload(item, devices, workersPerGpu, splitVideo, confidence) {
         return new Promise(resolve => {
             const request = new XMLHttpRequest();
             display(item, 'uploading', 'Uploading', `0 B / ${formatSize(item.size)} · 0%`, 0);
@@ -680,6 +700,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
             devices.forEach(device => query.append('device', device));
             if (workersPerGpu > 1) query.set('workers_per_gpu', workersPerGpu);
             if (splitVideo) query.set('split_video', '1');
+            if (confidence !== undefined) query.set('conf', Number(confidence) / 100);
             request.open('POST', '/api/jobs?' + query.toString());
             request.setRequestHeader('Content-Type', 'application/octet-stream');
             request.responseType = 'json';
@@ -729,15 +750,18 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         const batch = Array.from(entries).filter(item => item.status === 'ready');
         const devices = deviceOptions.get(deviceSelect.value);
         const workersPerGpu = workerPicker.hidden ? 1 : Number(workerSelect.value);
+        const confidence = confidenceSelect?.value;
         const splitVideo = batch.length === 1 && batch[0].kind === 'video' && devices.length * workersPerGpu > 1;
         uploading = true;
         deviceSelect.disabled = true;
         workerSelect.disabled = true;
+        if (confidenceSelect) confidenceSelect.disabled = true;
         batch.forEach(item => display(item, 'pending', 'Waiting to upload'));
-        for (const item of batch) await upload(item, devices, workersPerGpu, splitVideo);
+        for (const item of batch) await upload(item, devices, workersPerGpu, splitVideo, confidence);
         uploading = false;
         deviceSelect.disabled = false;
         workerSelect.disabled = false;
+        if (confidenceSelect) confidenceSelect.disabled = false;
         refreshSummary();
     });
     deviceSelect.addEventListener('change', () => {
@@ -756,6 +780,28 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
             // The worker count still applies to this page.
         }
     });
+    if (confidenceSelect && !document.body.hasAttribute('data-monitor')) {
+        const confidenceValue = document.querySelector('#confidence-value');
+        const showConfidence = () => {
+            confidenceValue.value = `${confidenceSelect.value}%`;
+            confidenceSelect.setAttribute('aria-valuetext', confidenceValue.value);
+        };
+        try {
+            const saved = localStorage.getItem(confidenceStorageKey);
+            if (saved !== null && /^\d{1,3}$/.test(saved) && Number(saved) <= 100) confidenceSelect.value = saved;
+        } catch {
+            // The default is available when browser storage is disabled.
+        }
+        showConfidence();
+        confidenceSelect.addEventListener('input', showConfidence);
+        confidenceSelect.addEventListener('change', () => {
+            try {
+                localStorage.setItem(confidenceStorageKey, confidenceSelect.value);
+            } catch {
+                // The selected threshold still applies to this page.
+            }
+        });
+    }
     if (!document.body.hasAttribute('data-monitor')) void loadDevices();
 
     const linkedJob = new URLSearchParams(window.location.search).get('job');

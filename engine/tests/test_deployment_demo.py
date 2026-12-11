@@ -23,7 +23,7 @@ class DummyRuntimes:
         return SimpleNamespace(device=device, worker=worker)
 
     @classmethod
-    def load(cls, slots, sample=None, progress=None):
+    def load(cls, slots, sample=None, progress=None, confidence=deployment_demo.DEFAULT_CONFIDENCE):
         return [cls.get(*slot) for slot in slots]
 
     @staticmethod
@@ -46,16 +46,17 @@ def test_image_queue_spreads_workers_across_selected_gpus(tmp_path, monkeypatch)
     started = SimpleQueue()
     jobs = deployment_demo.InferenceJobs(tmp_path / "uploads", tmp_path / "outputs", DummyRuntimes)
 
-    def annotate(runtime, source, output):
+    def annotate(runtime, source, output, confidence):
         started.put(runtime)
         assert gate.wait(5)
-        output.write_text(f"{runtime.device}/{runtime.worker}")
+        output.write_text(f"{runtime.device}/{runtime.worker}/{confidence}")
 
     monkeypatch.setattr(deployment_demo, "annotate_image", annotate)
     ids = []
     try:
-        for _ in range(5):
-            info = jobs.submit("frame.jpg", BytesIO(b"image"), ("cuda:0", "cuda:1"), workers_per_gpu=2)
+        for confidence in (0, 0.25, 0.5, 0.75, 1):
+            info = jobs.submit("frame.jpg", BytesIO(b"image"), ("cuda:0", "cuda:1"), workers_per_gpu=2,
+                               confidence=confidence)
             ids.append(info["id"])
         for _ in range(4):
             started.get(timeout=5)
@@ -67,8 +68,10 @@ def test_image_queue_spreads_workers_across_selected_gpus(tmp_path, monkeypatch)
         finished = await_jobs(jobs, ids)
     assert {job["status"] for job in finished.values()} == {"completed"}
     assert {(jobs.outputs / finished[item]["output_url"].split("/")[-1]).read_text() for item in ids[:4]} == {
-        "cuda:0/0", "cuda:0/1", "cuda:1/0", "cuda:1/1",
+        "cuda:0/0/0.0", "cuda:1/0/0.25", "cuda:0/1/0.5", "cuda:1/1/0.75",
     }
+    assert finished[ids[-1]]["confidence"] == 1
+    assert (jobs.outputs / finished[ids[-1]]["output_url"].split("/")[-1]).read_text().endswith("/1.0")
 
 
 def test_video_can_reserve_multiple_workers_on_one_gpu(tmp_path, monkeypatch):
@@ -76,7 +79,7 @@ def test_video_can_reserve_multiple_workers_on_one_gpu(tmp_path, monkeypatch):
     started = Event()
     jobs = deployment_demo.InferenceJobs(tmp_path / "uploads", tmp_path / "outputs", DummyRuntimes)
 
-    def annotate(runtimes, source, output, update):
+    def annotate(runtimes, source, output, update, confidence):
         assert [(runtime.device, runtime.worker) for runtime in runtimes] == [("cuda:1", 0), ("cuda:1", 1)]
         started.set()
         assert gate.wait(5)
@@ -107,6 +110,30 @@ def test_invalid_worker_counts_are_rejected_before_upload(tmp_path, device, work
     assert not list((tmp_path / "demo_uploads").iterdir())
 
 
+@pytest.mark.parametrize("confidence", ["-0.01", "1.01", "NaN", "inf", "invalid", ""])
+def test_invalid_confidence_is_rejected_before_upload(tmp_path, confidence):
+    app = deployment_demo.create_demo_app(tmp_path, DummyRuntimes)
+    with app.test_client() as client:
+        response = client.post("/api/jobs", query_string={"filename": "frame.jpg", "conf": confidence},
+                               data=b"image", content_type="application/octet-stream")
+    assert response.status_code == 400
+    assert "Confidence" in response.json["error"]
+    assert not list((tmp_path / "demo_uploads").iterdir())
+
+
+@pytest.mark.parametrize("fields,expected", [({}, 0.25), ({"conf": "0"}, 0), ({"conf": "1"}, 1)])
+def test_multipart_job_reports_confidence(tmp_path, monkeypatch, fields, expected):
+    app = deployment_demo.create_demo_app(tmp_path, DummyRuntimes)
+    monkeypatch.setattr(deployment_demo, "annotate_image", lambda runtime, source, output, confidence: None)
+    with app.test_client() as client:
+        assert client.get("/api/jobs").json["default_confidence"] == 0.25
+        response = client.post("/api/jobs", data={"file": (BytesIO(b"image"), "frame.jpg"), **fields})
+        assert response.status_code == 202
+        job_id = response.json["id"]
+        assert response.json["confidence"] == expected
+        assert client.get(f"/api/jobs/{job_id}").json["confidence"] == expected
+
+
 @pytest.mark.parametrize("api_url", [None, "http://127.0.0.1:43170"])
 def test_integration_guide_uses_the_current_demo_and_prediction_addresses(tmp_path, api_url):
     app = deployment_demo.create_demo_app(tmp_path, DummyRuntimes, api_url=api_url)
@@ -128,11 +155,13 @@ class FrameRuntime:
     def __init__(self):
         self.busy = Lock()
         self.calls = 0
+        self.confidences = set()
 
     def predict(self, source, **kwargs):
         assert self.busy.acquire(blocking=False), "runtime used by two threads at once"
         try:
             self.calls += 1
+            self.confidences.add(kwargs["conf"])
             sleep(0.002 * (int(source[0, 0, 0]) % 3))  # Uneven latency would reorder a naive pool.
             return [SimpleNamespace(plot=lambda: source)]
         finally:
@@ -150,10 +179,11 @@ def write_clip(path, count, size=(64, 48)):
 def test_parallel_frames_keep_order_and_share_every_runtime():
     runtimes = [FrameRuntime() for _ in range(4)]
     frames = [np.full((2, 2, 3), index, np.uint8) for index in range(50)]
-    result = list(deployment_demo.annotated_frames(runtimes, iter(frames)))
+    result = list(deployment_demo.annotated_frames(runtimes, iter(frames), confidence=0.81))
     assert [int(frame[0, 0, 0]) for frame in result] == list(range(50))
     assert sum(runtime.calls for runtime in runtimes) == 50
     assert all(runtime.calls for runtime in runtimes)
+    assert all(runtime.confidences == {0.81} for runtime in runtimes)
 
 
 @pytest.mark.parametrize("use_ffmpeg", [True, False])
@@ -253,7 +283,7 @@ def test_job_reports_the_workers_that_fit(tmp_path, monkeypatch):
     jobs = deployment_demo.InferenceJobs(tmp_path / "uploads", tmp_path / "outputs", lambda: pool)
     used = []
 
-    def annotate(runtimes, source, output, update):
+    def annotate(runtimes, source, output, update, confidence):
         used.extend(runtimes)
         result = output.with_suffix(".mp4")
         result.write_bytes(b"annotated")
