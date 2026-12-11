@@ -1,16 +1,20 @@
 """Browser test interface and background inference jobs for a deployment package."""
 
 import argparse
+import gc
 import logging
 import math
 import os
 import re
+import subprocess
+import sys
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import cached_property
-from itertools import islice
+from functools import cached_property, lru_cache
 from pathlib import Path
-from shutil import copyfileobj
+from queue import Queue, SimpleQueue
+from shutil import copyfileobj, which
 from threading import Lock, Thread
 from time import sleep, time
 from urllib.parse import urljoin
@@ -23,6 +27,14 @@ from flask import Flask, jsonify, render_template_string, request, send_from_dir
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"}
+MAX_WORKERS_PER_GPU = 16
+WRITE_QUEUE_FRAMES = 16
+GIB = 1024 ** 3
+# Free memory required before the cost of one worker has been measured on a GPU.
+FIRST_WORKER_MEMORY = GIB
+# Free memory left on each GPU for the growth of the workers that are already running.
+GPU_MEMORY_RESERVE = GIB // 2
+MEMORY_ERRORS = ("out of memory", "alloc_failed", "cudaerroroutofmemory")
 TEMPLATE_PATH = Path(__file__).with_suffix(".html")
 logger = logging.getLogger(__name__)
 
@@ -33,6 +45,28 @@ def annotate_image(runtime, source, output):
         raise RuntimeError("Inference returned no image result.")
     if not cv2.imwrite(str(output), results[0].plot()):
         raise RuntimeError("Could not save the annotated image.")
+
+
+def is_memory_error(error):
+    message = str(error).lower()
+    return any(text in message for text in MEMORY_ERRORS)
+
+
+def release_gpu_cache():
+    """Return the memory of dropped workers to the GPU, where other processes can use it."""
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def first_frame(source):
+    capture = cv2.VideoCapture(str(source))
+    try:
+        ok, frame = capture.read()
+        return frame if ok else None
+    finally:
+        capture.release()
 
 
 def video_frames(capture, frame):
@@ -55,17 +89,137 @@ def annotated_frames(runtimes, frames):
             yield annotate_frame(runtimes[0], frame)
         return
 
+    # A predictor is not thread-safe, so each task borrows one for a single frame.
+    free = SimpleQueue()
+    for runtime in runtimes:
+        free.put(runtime)
+
+    def work(frame):
+        runtime = free.get()
+        try:
+            return annotate_frame(runtime, frame)
+        finally:
+            free.put(runtime)
+
+    # Results are yielded in order. The window is larger than the pool so that
+    # workers keep running while the oldest frame is still being processed.
+    window = 2 * len(runtimes)
+    pending = deque()
     with ThreadPoolExecutor(max_workers=len(runtimes)) as executor:
-        while batch := list(islice(frames, len(runtimes))):
-            futures = [executor.submit(annotate_frame, runtimes[index], frame) for index, frame in enumerate(batch)]
-            for future in futures:
-                yield future.result()
+        try:
+            for frame in frames:
+                pending.append(executor.submit(work, frame))
+                if len(pending) >= window:
+                    yield pending.popleft().result()
+            while pending:
+                yield pending.popleft().result()
+        finally:
+            for future in pending:
+                future.cancel()
+
+
+@lru_cache(maxsize=1)
+def ffmpeg_h264():
+    """Return the ffmpeg executable if it can encode H.264, else None."""
+    executable = which("ffmpeg")
+    if not executable:
+        return None
+    try:
+        listing = subprocess.run([executable, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return executable if re.search(r"\slibx264\s", listing.stdout) else None
+
+
+class FfmpegWriter:
+    """Encode BGR frames to H.264 in an ffmpeg process, which uses every CPU core."""
+
+    def __init__(self, executable, output, fps, width, height):
+        self.frame_bytes = width * height * 3
+        self.process = subprocess.Popen(
+            [executable, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-r", f"{fps:.6f}", "-i", "-",
+             "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+             # Browsers need 4:2:0 chroma, which needs even dimensions.
+             "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
+             "-movflags", "+faststart", str(output)],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    def write(self, frame):
+        data = frame.tobytes()
+        if len(data) != self.frame_bytes:
+            raise RuntimeError("An annotated frame changed size during the video.")
+        try:
+            self.process.stdin.write(data)
+        except (BrokenPipeError, ValueError) as error:
+            raise RuntimeError("The video encoder stopped unexpectedly.") from error
+
+    def release(self):
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+        if self.process.wait() != 0:
+            raise RuntimeError("The video encoder could not finish the annotated video.")
+
+
+def open_video_writer(output_base, fps, width, height):
+    executable = ffmpeg_h264()
+    if executable:
+        output = output_base.with_suffix(".mp4")
+        return output, FfmpegWriter(executable, output, fps, width, height)
+    # Without ffmpeg, OpenCV encodes on the calling thread. VP8 is slow, but it plays in browsers.
+    for suffix, codec in ((".webm", "VP80"), (".mp4", "mp4v"), (".avi", "XVID")):
+        output = output_base.with_suffix(suffix)
+        writer = cv2.VideoWriter(str(output), cv2.VideoWriter_fourcc(*codec), fps, (width, height))
+        if writer.isOpened():
+            return output, writer
+        writer.release()
+        output.unlink(missing_ok=True)
+    raise RuntimeError("Could not create an annotated video.")
+
+
+class BackgroundWriter:
+    """Write frames on another thread so that encoding overlaps with inference."""
+
+    def __init__(self, writer, on_written):
+        self.writer = writer
+        self.on_written = on_written
+        self.error = None
+        self.frames = 0
+        self.queue = Queue(maxsize=WRITE_QUEUE_FRAMES)
+        self.thread = Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        # After an error the queue is still drained, so that write() never blocks forever.
+        while (frame := self.queue.get()) is not None:
+            if self.error is None:
+                try:
+                    self.writer.write(frame)
+                    self.frames += 1
+                    self.on_written(self.frames)
+                except Exception as error:
+                    self.error = error
+
+    def write(self, frame):
+        if self.error is not None:
+            raise self.error
+        self.queue.put(frame)
+
+    def close(self):
+        self.queue.put(None)
+        self.thread.join()
+        if self.error is not None:
+            raise self.error
 
 
 def annotate_video(runtimes, source, output_base, update):
     capture = cv2.VideoCapture(str(source))
     output = None
     writer = None
+    background = None
     try:
         ok, frame = capture.read()
         if not ok:
@@ -77,24 +231,29 @@ def annotate_video(runtimes, source, output_base, update):
         total = int(total) if math.isfinite(total) and total >= 1 else None
         update(frames=0, total_frames=total)
 
-        for suffix, codec in ((".webm", "VP80"), (".mp4", "mp4v"), (".avi", "XVID")):
-            output = output_base.with_suffix(suffix)
-            writer = cv2.VideoWriter(str(output), cv2.VideoWriter_fourcc(*codec), fps, (width, height))
-            if writer.isOpened():
-                break
-            writer.release()
-            output.unlink(missing_ok=True)
-        else:
-            raise RuntimeError("Could not create an annotated video.")
-
-        for frames, annotated in enumerate(annotated_frames(runtimes, video_frames(capture, frame)), start=1):
-            writer.write(annotated)
-            update(frames=frames, total_frames=total if total and frames <= total else None)
-        update(total_frames=frames, message="Finalizing the annotated video.")
+        output, writer = open_video_writer(output_base, fps, width, height)
+        background = BackgroundWriter(
+            writer, lambda frames: update(frames=frames, total_frames=total if total and frames <= total else None))
+        for annotated in annotated_frames(runtimes, video_frames(capture, frame)):
+            background.write(annotated)
+        update(message="Finalizing the annotated video.")
+        background.close()
+        frames, background = background.frames, None
+        writer.release()
+        writer = None
+        update(frames=frames, total_frames=frames)
     finally:
         capture.release()
+        if background is not None:
+            try:
+                background.close()
+            except Exception:
+                pass  # The error that stopped the loop is the one to report.
         if writer is not None:
-            writer.release()
+            try:
+                writer.release()
+            except RuntimeError:
+                pass
 
     if output is None or not output.is_file() or not output.stat().st_size:
         raise RuntimeError("Could not save the annotated video.")
@@ -119,6 +278,7 @@ class DemoRuntimes:
         }
         self.devices = {"cpu": {"id": "cpu", "label": "CPU"}}
         self.gpu_backends = {}
+        self.worker_cost = {}
         self._detect_gpus()
 
     def _detect_gpus(self):
@@ -141,10 +301,11 @@ class DemoRuntimes:
             self.devices["mps"] = {"id": "mps", "label": "Apple GPU (Metal)"}
             self.gpu_backends["mps"] = "ultralytics"
 
-    def get(self, device):
+    def get(self, device, worker):
         if device == "auto":
             return self.get_default_runtime()
-        if device not in self.runtimes:
+        key = (device, worker)
+        if key not in self.runtimes:
             from runtime_backend import RuntimeBackend
 
             gpu_backend = self.gpu_backends.get(device)
@@ -157,16 +318,96 @@ class DemoRuntimes:
                 # including with runtimes that modify CUDA_VISIBLE_DEVICES for strings.
                 runtime.device = torch.device(device)
                 runtime = PinnedGpuRuntime(runtime)
-            self.runtimes[device] = runtime
-        return self.runtimes[device]
+            self.runtimes[key] = runtime
+        return self.runtimes[key]
+
+    def memory(self, device):
+        """Return (free, total) bytes of a CUDA device, counting every process, else None."""
+        if not str(device).startswith("cuda:"):
+            return None
+        import torch
+
+        try:
+            return torch.cuda.mem_get_info(torch.device(device))
+        except RuntimeError:
+            return 0, 0
+
+    def load(self, slots, sample=None, progress=lambda message: None):
+        """Return the runtimes of these slots, with as many new GPU workers as the free memory allows.
+
+        The memory that one worker needs depends on the model, the frame size and
+        the backend, so it is measured: each new worker runs `sample` once and the
+        drop in free memory is the cost expected for the next worker.
+        """
+        runtimes = []
+        full = {}
+        for slot in slots:
+            device = slot[0]
+            if device in full:
+                continue
+            memory = None if slot in self.runtimes else self.memory(device)
+            if memory is None:
+                runtimes.append(self.get(*slot))
+                continue
+            free, total = memory
+            if free < self.worker_cost.get(device, FIRST_WORKER_MEMORY) + GPU_MEMORY_RESERVE:
+                full[device] = memory
+                continue
+            progress(f"Loading worker {len(runtimes) + 1} of {len(slots)}.")
+            try:
+                runtime = self.get(*slot)
+                if sample is not None:
+                    runtime.predict(source=sample, verbose=False, conf=0.25, iou=0.7)
+            except Exception as error:
+                runtime = None
+                self.discard([slot])
+                memory = self.memory(device)
+                # CUDA reports some allocation failures as an unknown error.
+                if not is_memory_error(error) and memory[0] >= GPU_MEMORY_RESERVE:
+                    raise
+                full[device] = memory
+                continue
+            used = free - self.memory(device)[0]
+            if sample is not None and used > 0:
+                self.worker_cost[device] = used
+            runtimes.append(runtime)
+        if not runtimes:
+            device, (free, total) = next(iter(full.items()))
+            raise RuntimeError(
+                f"{self.devices[device]['label']} has {free / GIB:.1f} GB free of {total / GIB:.1f} GB, "
+                "which is not enough to load the model. Close other programs or deployments "
+                "that use the GPU, or choose another device.")
+        return runtimes
+
+    def discard(self, slots):
+        dropped = [self.runtimes.pop(slot, None) for slot in slots]
+        if any(runtime is not None for runtime in dropped):
+            del dropped
+            release_gpu_cache()
 
 
 class PinnedGpuRuntime:
     def __init__(self, runtime):
+        import torch
+
         self.runtime = runtime
         self.device = runtime.device
+        self.stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
 
     def predict(self, **kwargs):
+        if self.stream is None:
+            return self._predict(**kwargs)
+
+        import torch
+
+        with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
+            try:
+                return self._predict(**kwargs)
+            finally:
+                # Plotting and video encoding consume the results on another stream or thread.
+                self.stream.synchronize()
+
+    def _predict(self, **kwargs):
         results = self.runtime.predict(**kwargs)
         predictor = self.runtime._model.predictor
         if str(predictor.device) != str(self.device):
@@ -186,7 +427,8 @@ class QueuedInference:
     job_id: str
     kind: str
     source: Path
-    devices: tuple
+    slots: tuple[tuple[str, int], ...]
+    workers_per_gpu: int
     use_all: bool
     use_server: bool
 
@@ -203,7 +445,8 @@ class InferenceJobs:
         self.jobs = {}
         self.lock = Lock()
         self.queue = []
-        self.busy_devices = set()
+        self.busy_slots = set()
+        self.worker_limits = {}
 
     @cached_property
     def runtimes(self):
@@ -220,24 +463,34 @@ class InferenceJobs:
                 if response.ok:
                     payload = response.json()
                     if payload.get("status") == "ok":
-                        return True, {device["id"]: device for device in payload.get("devices", [])}
-            except (requests.RequestException, ValueError, AttributeError):
+                        devices = {device["id"]: device for device in payload.get("devices", [])}
+                        max_workers = max(1, min(MAX_WORKERS_PER_GPU, int(payload.get("max_workers_per_gpu", 1))))
+                        return True, devices, max_workers
+            except (requests.RequestException, ValueError, TypeError, AttributeError):
                 pass
-        return False, self.runtimes.devices
+        return False, self.runtimes.devices, MAX_WORKERS_PER_GPU
 
-    def submit(self, filename, stream, selected_devices=None, split_video=False):
+    def submit(self, filename, stream, selected_devices=None, split_video=False, workers_per_gpu=1):
         suffix = Path(filename).suffix.lower()
         if suffix not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
             raise ValueError("Unsupported file type.")
         kind = "video" if suffix in VIDEO_EXTENSIONS else "image"
-        use_server, available_devices = self.available_devices()
+        use_server, available_devices, max_workers = self.available_devices()
         selected = tuple(dict.fromkeys(selected_devices or ("auto",)))
         automatic = selected == ("auto",)
         if not automatic and (any(device not in available_devices for device in selected)
                               or (len(selected) > 1 and "cpu" in selected)):
             raise ValueError("Select available GPUs or use CPU or Automatic.")
+        if type(workers_per_gpu) is not int or not 1 <= workers_per_gpu <= max_workers:
+            raise ValueError(f"Workers per GPU must be an integer from 1 to {max_workers}.")
+        if workers_per_gpu > 1 and (automatic or selected == ("cpu",)):
+            raise ValueError("Select GPUs explicitly to use more than one worker per GPU.")
         devices = ("auto", *available_devices) if automatic else selected
-        split_video = split_video and not automatic and kind == "video" and len(selected) > 1
+        # Automatic dispatch may use any device, so it reserves every slot until the job finishes.
+        capacity = max_workers if automatic else workers_per_gpu
+        slots = tuple((device, index) for index in range(capacity) for device in devices
+                      if index == 0 or device not in {"auto", "cpu"})
+        use_all = automatic or (split_video and kind == "video" and len(slots) > 1)
         job_id = uuid4().hex
         source = self.uploads / (job_id + suffix)
         try:
@@ -251,12 +504,17 @@ class InferenceJobs:
             raise
 
         with self.lock:
+            if not use_server and not automatic:
+                for device in selected:
+                    self.worker_limits[device] = workers_per_gpu
+                    self.runtimes.discard((device, index) for index in range(workers_per_gpu, max_workers)
+                                          if (device, index) not in self.busy_slots)
             self.jobs[job_id] = {
                 "id": job_id, "status": "queued", "kind": kind, "frames": 0,
                 "filename": Path(filename).name, "size": size,
                 "total_frames": None, "message": "Upload complete. Waiting for inference.",
             }
-            self.queue.append(QueuedInference(job_id, kind, source, devices, automatic or split_video, use_server))
+            self.queue.append(QueuedInference(job_id, kind, source, slots, workers_per_gpu, use_all, use_server))
             self._dispatch()
         return self.snapshot([job_id])[job_id]
 
@@ -264,65 +522,90 @@ class InferenceJobs:
         # Called with the queue lock held, so allocation and release are atomic.
         waiting = set()
         for job in self.queue[:]:
-            free = tuple(device for device in job.devices if device not in self.busy_devices and device not in waiting)
-            if not free or (job.use_all and len(free) != len(job.devices)):
+            free = tuple(slot for slot in job.slots if slot not in self.busy_slots and slot not in waiting)
+            if not free or (job.use_all and len(free) != len(job.slots)):
                 if job.use_all:
-                    waiting.update(job.devices)
+                    waiting.update(job.slots)
                 continue
             reserved = free if job.use_all else free[:1]
             self.queue.remove(job)
-            self.busy_devices.update(reserved)
+            self.busy_slots.update(reserved)
             Thread(target=self._work, args=(job, reserved), daemon=True).start()
 
     def _work(self, job, reserved):
         try:
-            devices = ("auto",) if reserved[0] == "auto" else reserved
-            self._run(job, devices)
+            slots = reserved[:1] if reserved[0][0] == "auto" else reserved
+            self._run(job, slots)
         except OSError:
             logger.exception("Could not clean up files for inference job %s", job.job_id)
         finally:
             with self.lock:
-                self.busy_devices.difference_update(reserved)
+                if not job.use_server:
+                    # Idle extra workers would hold GPU memory that other jobs and deployments
+                    # need, so only the first worker of each device stays loaded between jobs.
+                    queued = {slot for waiting in self.queue for slot in waiting.slots}
+                    self.runtimes.discard(slot for slot in reserved if slot[1] >= max(1, min(
+                        self.worker_limits.get(slot[0], MAX_WORKERS_PER_GPU),
+                        MAX_WORKERS_PER_GPU if slot in queued else 1)))
+                self.busy_slots.difference_update(reserved)
                 self._dispatch()
 
-    def _run(self, job, devices):
+    def _run(self, job, slots):
         job_id, kind, source = job.job_id, job.kind, job.source
+
         def update(**values):
             with self.lock:
                 self.jobs[job_id].update(values)
 
         output_base = self.outputs / (job_id + "_annotated")
+        devices = list(dict.fromkeys(device for device, _ in slots))
+        pool = None
+        runtimes = None
+        failed = False
         try:
-            update(status="processing", started_at=time(), devices=devices, message="Preparing the model.")
+            update(status="processing", started_at=time(), devices=devices, workers=len(slots), message="Preparing the model.")
             if job.use_server:
-                output = self._server_inference(source, output_base, devices, update)
+                output = self._server_inference(source, output_base, devices, job.workers_per_gpu, len(slots) > 1, update)
             else:
-                runtimes = [self.runtimes.get(device) for device in devices]
-                update(devices=[str(runtime.device) for runtime in runtimes])
+                pool = self.runtimes
+                sample = first_frame(source) if kind == "video" else None
+                runtimes = pool.load(slots, sample, lambda message: update(message=message))
+                update(devices=list(dict.fromkeys(str(runtime.device) for runtime in runtimes)), workers=len(runtimes))
                 if kind == "video":
-                    update(message="Analyzing video frames.")
+                    update(message="Analyzing video frames." if len(runtimes) == len(slots) else
+                           f"Analyzing video frames with {len(runtimes)} of {len(slots)} workers, "
+                           "which is what the free GPU memory allows.")
                     output = annotate_video(runtimes, source, output_base, update)
                 else:
                     update(message="Analyzing image.")
                     output = output_base.with_suffix(".jpg")
                     annotate_image(runtimes[0], source, output)
-                update(devices=[str(runtime.device) for runtime in runtimes])
+                update(devices=list(dict.fromkeys(str(runtime.device) for runtime in runtimes)))
             update(status="completed", finished_at=time(), output_url="/outputs/" + output.name, message="Annotated result ready.")
         except Exception as error:
-            update(status="failed", finished_at=time(), message=str(error) or "Inference failed.")
+            failed = True
+            message = str(error) or "Inference failed."
+            if is_memory_error(error):
+                message = "GPU memory ran out during inference. Reduce workers per GPU and try again."
+            update(status="failed", finished_at=time(), message=message)
             for partial in self.outputs.glob(output_base.name + ".*"):
                 partial.unlink(missing_ok=True)
         finally:
             source.unlink(missing_ok=True)
+            if failed and pool is not None:
+                # Outside the except block nothing else refers to the workers, so their memory is freed.
+                runtimes = None
+                pool.discard(slots)
 
-    def _server_inference(self, source, output_base, devices, update):
+    def _server_inference(self, source, output_base, devices, workers_per_gpu, split_video, update):
         # A demo packaged with a separate inference server uses the same job API there.
         with requests.Session() as http:
             update(message="Sending the file to the inference server.")
             with source.open("rb") as upload:
                 response = http.post(
                     urljoin(self.server_url, "api/jobs"), data=upload,
-                    params={"filename": source.name, "device": devices, "split_video": int(len(devices) > 1)},
+                    params={"filename": source.name, "device": devices, "split_video": int(split_video),
+                            "workers_per_gpu": workers_per_gpu},
                     headers={"Content-Type": "application/octet-stream"}, timeout=self.timeout,
                 )
             response.raise_for_status()
@@ -332,7 +615,7 @@ class InferenceJobs:
                 response.raise_for_status()
                 job = response.json()
                 update(frames=job["frames"], total_frames=job["total_frames"], message=job["message"],
-                       devices=job.get("devices", devices))
+                       devices=job.get("devices", devices), workers=job.get("workers", 1))
                 if job["status"] == "failed":
                     raise RuntimeError(job["message"])
                 if job["status"] == "completed":
@@ -354,21 +637,25 @@ def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, t
 
     @app.get("/api/jobs")
     def jobs_available():
-        _, devices = jobs.available_devices()
-        return jsonify({"status": "ok", "devices": list(devices.values())})
+        _, devices, max_workers = jobs.available_devices()
+        return jsonify({"status": "ok", "devices": list(devices.values()), "max_workers_per_gpu": max_workers})
 
     @app.post("/api/jobs")
     def upload_job():
         devices = request.args.getlist("device")
         split_video = request.args.get("split_video") == "1"
+        workers_per_gpu = request.args.get("workers_per_gpu", "1")
+        if not workers_per_gpu.isascii() or not workers_per_gpu.isdecimal() or len(workers_per_gpu) > 2:
+            return jsonify({"error": "Workers per GPU must be a whole number."}), 400
+        workers_per_gpu = int(workers_per_gpu)
         try:
             if request.mimetype == "application/octet-stream":
-                job = jobs.submit(request.args.get("filename", ""), request.stream, devices, split_video)
+                job = jobs.submit(request.args.get("filename", ""), request.stream, devices, split_video, workers_per_gpu)
             else:
                 file = request.files.get("file")
                 if file is None:
                     return jsonify({"error": "Choose an image or video to upload."}), 400
-                job = jobs.submit(file.filename or "", file.stream, devices, split_video)
+                job = jobs.submit(file.filename or "", file.stream, devices, split_video, workers_per_gpu)
         except ValueError as error:
             return jsonify({"error": str(error)}), 400
         except OSError as error:
