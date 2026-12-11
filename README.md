@@ -1,73 +1,58 @@
 # VisionForge
 
-VisionForge is an end-to-end desktop platform to build, train, validate, and deploy computer vision models locally.
+**From raw images and video to a computer vision model you can test and ship.** VisionForge is a desktop workspace for object detection and image classification. Import media, label it with model-assisted suggestions, train and compare models, then generate a deployment package for the machine that will use the model.
 
-It is designed for teams that need practical MLOps for Classification and Object Detection, with a fast UI and edge-ready deployment packages.
+The workflow is local by default. Use your own CPU or GPU, rent compute on Runpod when you need it, or export training to Google Colab or Kaggle and bring the results back into the project.
 
-![VisionForge Dashboard](docs/screenshots/dashboard.png)
+![VisionForge dashboard showing projects, label coverage, training activity and hardware](docs/screenshots/dashboard.png)
 
-## Why VisionForge
+## Build, train and deploy
 
-- Build production-ready CV pipelines without juggling multiple tools.
-- Keep your data and training workflow local-first.
-- Compare models quickly and make deployment decisions with confidence.
-- Generate target-specific deployment artifacts for edge and desktop environments.
+| Stage | What you can do in VisionForge |
+| --- | --- |
+| **Create and ingest** | Organize projects and import images, folders or videos. Extract frames at a chosen interval and review duplicates and unreadable media before training. |
+| **Label with a model** | Assign image classes or draw detection boxes. Start with pre-annotation from a compatible detector or a model trained in the project, then review and correct its suggestions. |
+| **Train and monitor** | Check dataset compatibility, control train/validation/test splits and choose the device, runtime and model settings. Follow epochs, metrics, logs and checkpoints. Local CUDA jobs can wait for a free VRAM threshold. |
+| **Validate and compare** | Run models against the same image, highlight an individual model's boxes and validate object classes and locations. Review which images still need feedback. |
+| **Deploy and integrate** | Generate a target-specific package with weights, scripts, validation samples and a guide. Test with your own media and call inference from a Python application or an HTTP client. |
 
-## Core Capabilities
+### Organize projects and prepare data
 
-### Dataset Studio
+![Project cards with dataset size, label coverage, runs and direct navigation to labeling and training](docs/screenshots/projects.png)
 
-- Import images from folders, files, and videos.
-- Label data for Classification and Object Detection.
-- Validate dataset integrity (corrupted files, duplicate detection, progress tracking).
-- Resolve duplicates directly from the UI (ignore, keep one, remove all).
-- Fast thumbnail loading for large datasets (UI optimization).
+![Dataset workspace for reviewing images and annotation coverage](docs/screenshots/dataset.png)
 
-Note: thumbnails are used only for interface performance. Training always uses original images.
+In **Ingest**, import mixed folders or multiple videos. Frame extraction uses the chosen interval for each video, and import errors are reported alongside successful files. For detection, **Review suggestions** opens model-assisted annotations for review. **Use model classes** preserves matching annotations and checks for incompatible classes in use. The Football detector provides ball, goalkeeper, player and referee classes.
 
-### Training Orchestration
+### Train locally or use cloud GPUs
 
-- Ultralytics-based training pipeline.
-- Split controls (train/val/test).
-- Local runtime options (system Python, Conda, Docker).
-- Live progress, metrics, and logs.
+![Training Setup with dataset checks, model settings and hardware controls](docs/screenshots/train-setup.png)
 
-### Model Validation and Comparison
+- **Local** uses the VisionForge Engine and Ultralytics in system Python, Conda or Docker. Where supported, choose CPU, CUDA or Apple Metal. The training monitor shows the Engine host and which device was requested or reported by the worker.
+- **Runpod** can provision the pod, transfer the dataset, stream training progress, retrieve the results and release the pod. In **Settings → Runpod**, configure the API key, cloud, GPU and SSH access. In **Training → Train on another machine**, choose **Runpod** and review the device, hourly price and estimated compute cost before confirming. The monitor shows observed compute cost and provides separate controls to stop or delete the pod. If your GPU cannot be placed, you can review a compatible alternative. When the app opens, it checks for active pods from the workspace that lack a monitored run.
+- **Export and import** creates a training package for Google Colab, Kaggle or Runpod. Import the resulting archive to keep metrics, logs and model variants in your project. This also works when training is managed outside VisionForge.
 
-- Validate model predictions against real validation images.
-- Track correctness and coverage over time.
-- Highlight key metrics for decision-making (train and validation accuracy).
+Runpod requires an account with credits or an eligible billing setup, API permissions for Pods, catalog, account and billing, and an Engine host with OpenSSH. Confirming a cloud run authorizes sending the selected dataset and training assets to that pod. The API key is stored encrypted by the desktop app. The cost shown is a compute estimate in USD. Storage can still incur charges after the pod stops.
 
-### Model Registry and Deployment Manager
+![Runpod confirmation showing the selected GPU, hourly rate and estimated total](docs/screenshots/runpod-review.png)
 
-- Centralized model cards with filters and sorting.
-- Dedicated deployment manager to inspect generated packages.
-- Delete generated deployments directly from the UI.
-- Cancel deployment generation and clean partial artifacts safely.
+![Runpod Monitor showing estimated compute, provider status and stop and delete controls](docs/screenshots/runpod-monitor.png)
 
-### Edge-Ready Packaging
+*Runpod screens use a simulated account and sample prices.*
 
-- Target-aware deployment outputs (for example: Jetson, Raspberry Pi, Desktop).
-- Includes platform-specific README and run instructions.
-- Bundles only validation images for post-deploy verification.
+### Test the same package you plan to ship
 
-## Product Screens
+![Model registry and deployment targets](docs/screenshots/models.png)
 
-### Projects
+| Deployment target | Package |
+| --- | --- |
+| **Linux, Windows, macOS** | Desktop packages with platform-specific setup, inference and validation scripts. Use **Run Locally** for a compatible package to open the test interface on your machine. |
+| **NVIDIA Jetson** | ONNX package and JetPack-specific runtime instructions. |
+| **Raspberry Pi, Orange Pi, generic edge** | Edge packages with ONNX inference and deployment instructions. Runtime and acceleration depend on the target hardware. |
 
-![VisionForge Projects](docs/screenshots/projects.png)
+The **Deployment Demo** accepts batches of images and videos, shows inference progress and lets you download annotated outputs. Use **Minimum confidence** to select a threshold from **0% to 100%**. On supported GPUs, choose the device and configure parallel workers. The included **Integration guide** shows direct execution, Python and HTTP examples, and the asynchronous job API for long videos.
 
-### Dataset
-
-![VisionForge Dataset](docs/screenshots/dataset.png)
-
-### Training Setup
-
-![VisionForge Train Setup](docs/screenshots/train-setup.png)
-
-### Models and Deployment
-
-![VisionForge Models](docs/screenshots/models.png)
+![Deployment Demo showing a 60 percent confidence threshold and a completed image and video batch](docs/screenshots/deployment-demo.png)
 
 ## Install VisionForge
 
@@ -135,13 +120,18 @@ python3 scripts/build_installer_kit.py FULL_PUBLISHED_COMMIT_SHA VisionForge-Ins
 
 The kit includes launchers for all three systems and a short Portuguese guide. Use a new output filename if one already exists. GitHub Actions runs the [installer smoke checks](https://github.com/eduardodutragoncalves/visionforge/actions/workflows/installers.yml): launcher `--check` and unit tests, not a full desktop or GPU installation.
 
-### Dataset workflow
+## Technical reference
 
-- **Ingest:** import images, multiple videos, or folders containing both. The frame interval applies to every video. The result lists media that could not be imported without discarding successful files. In a detection project, run pre-annotation here and click **Review suggestions**.
-- **Model classes:** in Ingest, select a detector and choose **Use model classes**. The Football detector supplies ball, goalkeeper, player and referee. Matching classes keep their annotations; an incompatible class already in use blocks replacement. **Add football classes** keeps the existing list and adds only missing football classes.
-- **Labeling:** click the colored dot next to a class to change its color throughout the project. Click the label above a box to change its class without reopening the image. Click a thumbnail to select one image; Shift-click individual thumbnails to add or remove them in **Labeled** or **Unlabeled**. **Delete selected** asks for confirmation and deletes the selected annotations along with their managed images.
+```mermaid
+flowchart LR
+    Desktop["VisionForge Desktop"] -->|"HTTP + WebSocket"| Engine["FastAPI Engine"]
+    Engine --> Workspace["SQLite and workspace files"]
+    Engine --> Local["Local Ultralytics worker"]
+    Engine -->|"Optional API + SSH"| Pod["Runpod training pod"]
+    Engine --> Package["Target-specific deployment package"]
+```
 
-### Health Check
+### Check the Engine
 
 ```bash
 curl http://127.0.0.1:8000/health
@@ -153,9 +143,9 @@ Expected:
 {"status":"ok"}
 ```
 
-### Database Bootstrap (SQLite)
+### Workspace and SQLite
 
-The engine now bootstraps and applies SQL migrations on startup.
+The Engine applies SQLite migrations at startup. SQLite holds application settings and manifests for projects and runs. Original media, model weights, checkpoints, logs and deployment packages live in the workspace.
 
 Optional environment variables:
 
