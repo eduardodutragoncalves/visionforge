@@ -11,6 +11,7 @@ export type MonitoredRun = {
     status: string;
     config?: {
         framework?: string;
+        runpod?: { gpu_id: string };
         runtime?: string;
         runtime_config?: { conda_env?: string; docker_image?: string };
         device?: string | number;

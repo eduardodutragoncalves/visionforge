@@ -40,6 +40,9 @@ def main():
         gpu_id=settings["gpu_id"], gpu_count=int(settings["gpu_count"]), cloud=settings["cloud"],
         image=settings["image"], data_center_ids=settings.get("data_center_ids") or [],
         max_hours=settings.get("max_hours"), download_grace_hours=settings.get("download_grace_hours") or 12,
+        quote=settings.get("quote"), account_id=settings.get("account_id"),
+        preferred_gpu_id=settings.get("preferred_gpu_id"),
+        configured_data_center_ids=settings.get("configured_data_center_ids") or [],
     )
     emit_event("train/started", {"run_id": args.run_id, "total_epochs": job.total_epochs, "metrics_source": "runner"})
 
@@ -57,8 +60,10 @@ def main():
 
     def record(state):
         previous = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
-        state_path.write_text(json.dumps({**previous, **{k: v for k, v in state.items() if v is not None}}, indent=2),
-                              encoding="utf-8")
+        temporary = state_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({**previous, **{k: v for k, v in state.items() if v is not None}}, indent=2),
+                             encoding="utf-8")
+        temporary.replace(state_path)
 
     client = RunpodClient(os.environ.get("RUNPOD_API_KEY", ""))
     transfer = SshTransfer(Path(settings["ssh_private_key"]), run_dir / "runpod_known_hosts")

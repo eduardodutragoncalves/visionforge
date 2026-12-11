@@ -254,6 +254,7 @@ class Orchestrator:
             job and job["project_id"] == project_id
             and job["config"].get("type", "train") == "train"
             and job["config"].get("runtime", "local") in {"local", "conda"}
+            and not job["config"].get("runpod")
             and not job.get("stop_requested") and process and process.returncode is None
         )
 
@@ -419,6 +420,9 @@ class Orchestrator:
         runpod = config.get("runpod")
         runner_env = {}
         if runpod:
+            if not runpod.get("quote"):
+                await self._fail_training_run(run_json_path, project_id, run_id, "Review and confirm a new Runpod estimate.")
+                return
             # The model trains on a rented pod. The runner creates it, follows the
             # training and deletes it; the key reaches it through the environment only.
             from engine.services import runpod_settings

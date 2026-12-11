@@ -17,7 +17,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
-from engine.services.runpod_client import ExecResult, RunpodClient, RunpodError
+from engine.services.runpod_client import POD_PREFIX, ExecResult, RunpodClient, RunpodError
+from engine.services.runpod_costs import is_capacity_failure, observe_compute, rate, recheck_placement
+from engine.services.runpod_ownership import keep_pod
 from engine.services.training_results import parse_epoch_metrics
 
 REMOTE_DIR = "/root/visionforge"
@@ -107,6 +109,10 @@ class RunpodJob:
     data_center_ids: list[str] = field(default_factory=list)
     max_hours: float | None = None
     download_grace_hours: float = 12
+    quote: dict | None = None
+    account_id: str | None = None
+    preferred_gpu_id: str | None = None
+    configured_data_center_ids: list[str] = field(default_factory=list)
 
 
 class RunpodRun:
@@ -120,6 +126,7 @@ class RunpodRun:
         self.pod_id: str | None = None
         self.emitted_epochs = 0
         self.log_offset = 1
+        self.observation = {}
 
     def log(self, message: str, level: str = "INFO") -> None:
         self.emit("train/logs", {"level": level, "message": message})
@@ -141,18 +148,52 @@ class RunpodRun:
         stop_at = None
         if job.max_hours:
             stop_at = (datetime.now(timezone.utc) + timedelta(hours=job.max_hours)).isoformat(timespec="seconds")
-        pod = self.client.create_pod(
-            name=job.run_id, image=job.image, gpu_id=job.gpu_id, gpu_count=job.gpu_count, cloud=job.cloud,
-            disk_gb=disk_size_gb(job.package_archive.stat().st_size), data_center_ids=job.data_center_ids or None,
-            stop_at=stop_at,
-        )
+        settings = {"cloud": job.cloud, "image": job.image, "gpu_count": job.gpu_count,
+                    "gpu_id": job.preferred_gpu_id or job.gpu_id, "data_center_ids": job.configured_data_center_ids}
+        placement_args = {}
+        if job.quote:
+            if self.client.account().get("id") != job.account_id:
+                raise RunpodError("The Runpod account changed. Confirm a new training estimate.")
+            issue, alternatives = recheck_placement(self.client, job.quote, settings)
+            if issue:
+                self.record({"state": "awaiting_review", "issue": issue, "alternatives": alternatives})
+                raise RunpodError("The selected GPU or tariff changed. Review a fresh Runpod estimate.")
+            if job.quote.get("min_cuda_version"):
+                placement_args["min_cuda_version"] = job.quote["min_cuda_version"]
+
+        try:
+            pod = self.client.create_pod(
+                name=job.run_id, image=job.image, gpu_id=job.gpu_id, gpu_count=job.gpu_count, cloud=job.cloud,
+                disk_gb=disk_size_gb(job.package_archive.stat().st_size), data_center_ids=job.data_center_ids or None,
+                stop_at=stop_at, **placement_args,
+            )
+        except RunpodError as error:
+            if job.quote and is_capacity_failure(error):
+                self.record({"state": "awaiting_review", "issue": "gpu_unavailable", "alternatives": alternatives})
+                raise RunpodError("Runpod ran out of capacity for this GPU. Review a compatible alternative.") from error
+            if not job.quote or (error.status is not None and error.status < 500):
+                raise
+            # A timed-out create can succeed upstream. Check by exact run name and never repeat the create.
+            matching = [item for item in self.client.visionforge_pods() if item.get("name") == POD_PREFIX + job.run_id]
+            if len(matching) != 1:
+                raise RunpodError("Runpod could not confirm creation. Check Runpod pods before trying again.") from error
+            pod = matching[0]
         self.pod_id = pod["id"]
-        # Written before anything else can fail, so the pod can always be found again.
         self.record({"pod_id": self.pod_id, "state": "created", "cost_per_hour": pod.get("cost")})
-        cost = pod.get("cost")
+        if job.quote:
+            self._observe(pod)
+        cost = rate(pod.get("cost"))
+        if job.quote and (cost is None or cost > job.quote["hourly_usd"]):
+            self.record({"issue": "price_changed", "alternatives": alternatives})
+            raise RunpodError("Runpod returned a tariff above the approved estimate or no tariff. The pod will be released.")
         self.log(f"Runpod pod {self.pod_id} created: {job.gpu_count} x {job.gpu_id} on {job.cloud.title()} Cloud"
                  + (f", US$ {cost:.2f} per hour." if isinstance(cost, (int, float)) else "."))
         return pod
+
+    def _observe(self, pod: dict) -> None:
+        if self.job.quote:
+            self.observation = observe_compute(pod, self.observation)
+            self.record(self.observation)
 
     def wait_for_ssh(self) -> tuple[str, int]:
         deadline = self.clock() + START_TIMEOUT_SECONDS
@@ -160,6 +201,7 @@ class RunpodRun:
         endpoint = None
         while endpoint is None:
             pod = self.client.pod(self.pod_id)
+            self._observe(pod)
             status = pod.get("status")
             if status in {"ERROR", "TERMINATED", "EXITED"}:
                 raise RunpodError(f"The pod stopped before training started (status {status}).")
@@ -224,7 +266,11 @@ class RunpodRun:
 
     def monitor(self) -> None:
         failures = 0
+        next_observation = self.clock()
         while True:
+            if self.job.quote and self.clock() >= next_observation:
+                self._check_pod_alive()
+                next_observation = self.clock() + 30
             try:
                 exit_code = self.poll()
                 failures = 0
@@ -244,7 +290,9 @@ class RunpodRun:
 
     def _check_pod_alive(self) -> None:
         try:
-            status = self.client.pod(self.pod_id).get("status")
+            pod = self.client.pod(self.pod_id)
+            self._observe(pod)
+            status = pod.get("status")
         except RunpodError as error:
             if error.status == 404:
                 raise RunpodError("The pod no longer exists, so the training was lost.") from error
@@ -255,6 +303,7 @@ class RunpodRun:
 
     def fetch_results(self) -> Path:
         pod = self.client.pod(self.pod_id)
+        self._observe(pod)
         direct = (pod.get("ssh") or {}).get("direct")
         if not direct:
             raise RunpodError("The pod has no SSH connection to download the results.")
@@ -272,6 +321,11 @@ class RunpodRun:
         """Delete the pod. Return whether Runpod confirmed it."""
         if self.pod_id is None:
             return True
+        if self.job.quote:
+            try:
+                self._observe(self.client.pod(self.pod_id))
+            except RunpodError:
+                pass  # Keep the last observed compute usage if the provider is offline.
         for attempt in range(3):
             try:
                 self.client.terminate_pod(self.pod_id)
@@ -288,7 +342,7 @@ class RunpodRun:
         return False
 
     def run(self) -> Path:
-        """Train and return the downloaded results archive. The pod is always deleted."""
+        """Train and return the archive. Clean up unless the user is managing the pod."""
         try:
             self.create_pod()
             endpoint = self.wait_for_ssh()
@@ -296,7 +350,8 @@ class RunpodRun:
             self.monitor()
             return self.fetch_results()
         finally:
-            self.terminate()
+            if not keep_pod(self.job.run_dir):
+                self.terminate()
 
 
 def requirements(client_factory: Callable[[], RunpodClient], settings: dict, key_status: dict,
@@ -374,6 +429,8 @@ def requirements(client_factory: Callable[[], RunpodClient], settings: dict, key
 
 def delete_leftover_pod(run_dir: Path, api_key: str) -> str | None:
     """Delete the pod of a finished run if its runner did not. Return a message when it could not be deleted."""
+    if keep_pod(run_dir):
+        return None
     state_path = run_dir / "runpod.json"
     try:
         state = json.loads(state_path.read_text(encoding="utf-8"))

@@ -7,6 +7,7 @@ import { TrainingChart } from '../../components/training/TrainingChart';
 import { GpuCharts } from '../../components/training/GpuCharts';
 import { LogViewer } from '../../components/training/LogViewer';
 import { TrainingDetails, TrainingExecution, TrainingHeading, TrainingSectionHeading, VramCards } from '../../components/training/TrainingLayout';
+import { RunpodMonitor } from '../../components/training/RunpodMonitor';
 import { useRunMonitor, type RunMonitorSnapshot } from '../../components/training/useRunMonitor';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
@@ -185,13 +186,14 @@ function ProjectRunMonitor({ projectId, runId }: { projectId: string; runId: str
                 host={run?.started_engine_host ?? (run?.started_at ? null : run?.submitted_engine_host)
                     ?? (snapshot ? 'Host not recorded' : error ? 'Run details unavailable' : 'Waiting for run details')}
                 requestedDevice={requestedDevice}
-                environment={config?.runtime === 'local' ? 'Engine Python' : config?.runtime ?? '—'}
+                environment={config?.runpod ? 'Runpod container' : config?.runtime === 'local' ? 'Engine Python' : config?.runtime ?? '—'}
                 reportedDevice={reportedDevice}
                 apiStatus={error && !error.missing ? 'unavailable' : snapshot || error?.missing ? 'reachable' : 'checking'}
                 eventsConnected={eventsConnected}
                 lastUpdated={lastUpdated}
                 archived={Boolean(snapshot && !active && !queued)}
             />
+            {config?.runpod && <RunpodMonitor projectId={projectId} runId={runId} />}
             {refreshNotice && (
                 <div className="training-note training-inline" role="status" data-tone="warning">
                     <span>{refreshNotice}</span>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Cloud, Loader2, Trash2 } from 'lucide-react';
+import { Cloud, Loader2, RefreshCcw, Square, Trash2 } from 'lucide-react';
 import {
     CLOUDS, errorMessage, formatPrice, runpodRequest,
     type RunpodGpu, type RunpodPod, type RunpodRequirement, type RunpodSettings as Settings, type RunpodState,
@@ -82,13 +82,22 @@ export function RunpodSettings() {
         return result.added ? 'SSH key created and added to your Runpod account.' : 'The SSH key was already on your Runpod account.';
     }, 'Could not register the SSH key.');
 
-    const deletePod = (pod: RunpodPod) => {
-        if (!window.confirm(`Delete Runpod pod ${pod.name}?\n\nIts disk and any results still on it are lost.`)) return;
+    const refreshPods = () => run('pods', async () => {
+        setPods(await runpodRequest<RunpodPod[]>('/runpod/pods'));
+    }, 'Could not verify your Runpod pods.');
+
+    const changePod = (pod: RunpodPod, action: 'stop' | 'delete') => {
+        const stopping = action === 'stop';
+        const effect = stopping
+            ? 'This releases the GPU and clears the container disk. Persistent storage may still be billed.'
+            : 'This permanently deletes the pod and any results still on its disks.';
+        if (!window.confirm(`${stopping ? 'Stop' : 'Delete'} Runpod pod ${pod.name}?\n\n${effect}`)) return;
         void run('pod', async () => {
-            await runpodRequest(`/runpod/pods/${encodeURIComponent(pod.id)}`, 'DELETE');
+            const path = `/runpod/pods/${encodeURIComponent(pod.id)}`;
+            await runpodRequest(stopping ? path + '/stop' : path, stopping ? 'POST' : 'DELETE');
             setPods(await runpodRequest<RunpodPod[]>('/runpod/pods'));
-            return 'Pod deleted.';
-        }, 'Could not delete the pod.');
+            return stopping ? 'Stop requested. Refresh to confirm the pod state.' : 'Pod deleted.';
+        }, 'Could not change the pod state.');
     };
 
     const settings = state?.settings;
@@ -225,6 +234,11 @@ export function RunpodSettings() {
                 </p>
             )}
 
+            {unlocked && (
+                <Button size="sm" type="button" variant="secondary" disabled={busy !== null} onClick={() => void refreshPods()}>
+                    <RefreshCcw size={14} className="mr-1" /> Refresh pods
+                </Button>
+            )}
             {pods && pods.length > 0 && (
                 <div className="space-y-2">
                     <h3 className="text-sm font-semibold">VisionForge pods on your account</h3>
@@ -236,9 +250,16 @@ export function RunpodSettings() {
                                     {pod.status} · {pod.gpu ?? 'GPU'} · {formatPrice(pod.cost_per_hour)} · {pod.in_use ? 'used by a run in progress' : 'not used by any run'}
                                 </p>
                             </div>
-                            <Button size="sm" variant="secondary" type="button" disabled={busy !== null || pod.in_use} onClick={() => deletePod(pod)}>
-                                <Trash2 size={14} className="mr-1" /> Delete pod
-                            </Button>
+                            <div className="flex flex-wrap gap-2">
+                                {pod.actions?.includes('stop') && <Button size="sm" variant="secondary" type="button"
+                                    disabled={busy !== null || pod.in_use} onClick={() => changePod(pod, 'stop')}>
+                                    <Square size={14} className="mr-1" /> Stop pod
+                                </Button>}
+                                <Button size="sm" variant="secondary" type="button" disabled={busy !== null || pod.in_use}
+                                    onClick={() => changePod(pod, 'delete')}>
+                                    <Trash2 size={14} className="mr-1" /> Delete pod
+                                </Button>
+                            </div>
                         </div>
                     ))}
                 </div>

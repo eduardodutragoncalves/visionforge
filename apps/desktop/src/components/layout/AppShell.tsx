@@ -1,6 +1,7 @@
 import { Outlet } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
+import { RunpodNotice } from './RunpodNotice';
 import { SplashScreen } from './SplashScreen';
 
 export const AppShell = () => {
@@ -11,6 +12,7 @@ export const AppShell = () => {
                 <Topbar />
                 <SplashScreen />
                 <main className="page-content">
+                    <RunpodNotice />
                     <Outlet />
                 </main>
             </div>

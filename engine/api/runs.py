@@ -48,6 +48,8 @@ def _build_run_name(project_name: str, config: Dict[str, Any]) -> str:
 
 @router.post("/projects/{project_id}/runs", response_model=RunResponse)
 async def create_run(project_id: str, request: CreateRunRequest):
+    if request.config.get("runpod") or request.config.get("target") == "runpod":
+        raise HTTPException(status_code=400, detail="Use the Runpod confirmation to rent a GPU.")
     if request.config.get("type", "train") != "train":
         raise HTTPException(status_code=400, detail="This endpoint accepts training runs.")
     project_manifest = paths.get_project_dir(project_id) / "project.json"

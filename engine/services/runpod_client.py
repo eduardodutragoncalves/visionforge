@@ -129,10 +129,11 @@ class RunpodClient:
 
     # Catalog ---------------------------------------------------------------
 
-    def gpus(self, *, cloud: str | None = None, count: int = 1) -> list[dict]:
+    def gpus(self, *, cloud: str | None = None, count: int = 1, min_cuda_version: str | None = None) -> list[dict]:
         """GPU types with price per hour and current pod availability."""
         payload = self._call("GET", "/catalog/gpus", query={
             "include": "AVAILABILITY", "product": "POD", "count": count, "cloud": cloud,
+            "minCudaVersion": min_cuda_version,
         })
         return list((payload or {}).get("gpus") or [])
 
@@ -140,7 +141,7 @@ class RunpodClient:
 
     def create_pod(self, *, name: str, image: str, gpu_id: str, gpu_count: int = 1, cloud: str = "SECURE",
                    disk_gb: int = 50, data_center_ids: list[str] | None = None, env: dict[str, str] | None = None,
-                   stop_at: str | None = None) -> dict:
+                   stop_at: str | None = None, min_cuda_version: str | None = None) -> dict:
         """Create a GPU pod with SSH on a public port. `stop_at` is an RFC 3339 time, or None for no limit."""
         body: dict[str, Any] = {
             "name": name if name.startswith(POD_PREFIX) else POD_PREFIX + name,
@@ -153,6 +154,8 @@ class RunpodClient:
             # A crashed container must not restart and train again on its own.
             "restarts": {"policy": "NEVER"},
         }
+        if min_cuda_version:
+            body["gpu"]["minCudaVersion"] = min_cuda_version
         if data_center_ids:
             body["dataCenterIds"] = data_center_ids
         if env:

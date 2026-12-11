@@ -267,7 +267,6 @@ def test_settings_default_to_no_time_limit_and_validate_choices(client):
     assert client.put("/settings/runpod", json={"max_hours": -1}).status_code == 400
 
 
-def test_training_is_refused_until_the_requirements_pass(client, project, monkeypatch):
-    monkeypatch.setattr(runpod_settings, "_api_key", None)
+def test_runpod_controls_require_a_local_engine(client, project):
     response = client.post(f"/projects/{project['id']}/runpod/runs", json={"config": {"base_model": "yolo26n.pt"}})
-    assert response.status_code == 400 and "Runpod API key" in response.json()["detail"]
+    assert response.status_code == 403

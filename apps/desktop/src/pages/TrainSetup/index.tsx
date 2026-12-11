@@ -332,7 +332,8 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
     const [minFreeVram, setMinFreeVram] = useState(draft?.minFreeVram ?? '8192');
     const [waitForVram, setWaitForVram] = useState(draft?.waitForVram ?? false);
     const [queueRevision, setQueueRevision] = useState(0);
-    const [remoteTarget, setRemoteTarget] = useState<RemoteTarget>('colab');
+    const [remoteTarget, setRemoteTarget] = useState<RemoteTarget>(() =>
+        searchParams.has('runpodGpu') || searchParams.has('runpod') ? 'runpod' : 'colab');
     const [pendingSubmission, setPendingSubmission] = useState(() => readPendingSubmission(pendingKey));
     const [submission, setSubmission] = useState<{ message: string; failed?: boolean; runId?: string } | null>(null);
     const [config, setConfig] = useState<TrainingConfig>(draft?.config ?? defaultTrainingConfig);

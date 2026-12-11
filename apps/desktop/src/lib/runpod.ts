@@ -52,7 +52,50 @@ export interface RunpodPod {
     created_at: string | null;
     gpu: string | null;
     in_use: boolean;
+    actions: string[];
+    project_id: string;
+    run_id: string;
 }
+
+export interface RunpodPlacement {
+    gpu_id: string;
+    name: string;
+    memory_gb: number | null;
+    hourly_usd: number;
+    available: boolean;
+    data_center_ids: string[];
+}
+
+export interface RunpodQuote {
+    selection: RunpodPlacement | null;
+    alternatives: RunpodPlacement[];
+    gpu_count: number;
+    cloud: RunpodSettings['cloud'];
+    planned_hours: number | null;
+    estimated_usd: number | null;
+    basis: 'entered' | 'history' | null;
+    expires_at: number | null;
+    token: string | null;
+}
+
+export interface RunpodObservation {
+    pod_id: string | null;
+    pod_status: string | null;
+    hourly_usd: number | null;
+    compute_seconds: number;
+    compute_usd: number | null;
+    observed_at: number | null;
+    fresh: boolean;
+    data_center_id: string | null;
+    actions: string[];
+    approval: (RunpodPlacement & { estimated_usd: number; planned_hours: number }) | null;
+    issue: 'gpu_unavailable' | 'price_changed' | null;
+    alternatives: RunpodPlacement[];
+}
+
+export const formatUsd = (value: number) => new Intl.NumberFormat(undefined, {
+    style: 'currency', currency: 'USD', currencyDisplay: 'code', maximumFractionDigits: value > 0 && value < .01 ? 4 : 2,
+}).format(value);
 
 export const CLOUDS: Record<RunpodSettings['cloud'], { label: string; detail: string }> = {
     SECURE: {
@@ -66,9 +109,9 @@ export const CLOUDS: Record<RunpodSettings['cloud'], { label: string; detail: st
 };
 
 /** Calls the engine and returns the JSON body, or throws with the engine's explanation. */
-export async function runpodRequest<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function runpodRequest<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
     const response = await fetch(`${ENGINE_HTTP_URL}${path}`, {
-        method,
+        method, signal, cache: 'no-store',
         headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
     });
