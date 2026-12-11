@@ -62,6 +62,8 @@ def main():
     parser.add_argument("--split-val", type=float, default=None)
     parser.add_argument("--split-test", type=float, default=None)
     parser.add_argument("--dataset-version-id", type=str, default=None)
+    # Build the dataset in the run directory and stop: used to export training packages.
+    parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     task = (args.task or "detect").lower()
     task_aliases = {
@@ -501,6 +503,13 @@ def main():
 
         with open(data_yaml_path, "w") as f:
             yaml.dump(data_yaml_content, f)
+
+    if args.prepare_only:
+        emit_event("train/prepared", {
+            "task": task,
+            "data": str(data_root) if task == "classify" else str(data_yaml_path),
+        })
+        return
 
     # 2. Callback Definition
     def _safe_loss_value(trainer):

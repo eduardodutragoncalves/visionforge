@@ -23,6 +23,8 @@ export const useEngineConnection = () => {
             ws.onopen = () => {
                 if (disposed) return;
                 setConnected(true);
+                // The engine keeps the Runpod key in memory only, so it needs it again after every start.
+                void window.ipcRenderer?.unlockRunpodKey?.().catch(() => undefined);
                 console.log("WS Connected");
             };
 

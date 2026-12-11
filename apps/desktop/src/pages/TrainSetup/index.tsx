@@ -29,6 +29,8 @@ import {
     TrainingDetails, TrainingExecution, TrainingHeading, TrainingSectionHeading, VramCards, type TrainingApiStatus
 } from '../../components/training/TrainingLayout';
 import { TrainingQueue } from '../../components/training/TrainingQueue';
+import { RemoteTraining } from '../../components/training/RemoteTraining';
+import { REMOTE_TARGETS, type RemoteTarget } from '../../lib/remoteTraining';
 import { useEngineStore } from '../../store/engineStore';
 import { useTrainingStore } from '../../store/trainingStore';
 import { ENGINE_HTTP_ADDRESS, ENGINE_HTTP_URL } from '../../lib/engine';
@@ -330,6 +332,7 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
     const [minFreeVram, setMinFreeVram] = useState(draft?.minFreeVram ?? '8192');
     const [waitForVram, setWaitForVram] = useState(draft?.waitForVram ?? false);
     const [queueRevision, setQueueRevision] = useState(0);
+    const [remoteTarget, setRemoteTarget] = useState<RemoteTarget>('colab');
     const [pendingSubmission, setPendingSubmission] = useState(() => readPendingSubmission(pendingKey));
     const [submission, setSubmission] = useState<{ message: string; failed?: boolean; runId?: string } | null>(null);
     const [config, setConfig] = useState<TrainingConfig>(draft?.config ?? defaultTrainingConfig);
@@ -897,31 +900,37 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
         } catch { /* A retry in this view retains the same request ID. */ }
     };
 
+    // A remote target trains from an exported package, so this machine's device and environment do not apply.
+    const buildRunConfig = (target: 'local' | RemoteTarget) => {
+        const local = target === 'local';
+        return {
+            ...config,
+            batch_size: normalizeBatchSize(config.batch_size),
+            task: datasetTask,
+            target,
+            runtime: local ? runtime : 'local',
+            dataset_format: datasetFormatForTraining,
+            dataset_version_id: selectedDatasetVersionId || undefined,
+            device: local ? deviceSelection : 'auto',
+            gpu_devices: local ? gpuDevices : [],
+            gpu_mode: local && gpuDevices.length > 1 ? 'multi' : 'single',
+            split_train: splitValid ? splitTrainPct : 80,
+            split_val: splitValid ? splitValPct : 20,
+            split_test: splitValid ? splitTestPct : 0,
+            runtime_config: {
+                conda_env: local && runtime === 'conda' ? runtimeName.trim() || undefined : undefined,
+                docker_image: local && runtime === 'docker' ? runtimeName.trim() || undefined : undefined
+            }
+        };
+    };
+
     const handleStart = async () => {
         if (submissionInFlight.current || (!pendingSubmission && !validConfig)) return;
         const request: PendingSubmission = pendingSubmission ?? {
             request_id: crypto.randomUUID(),
             validate_dataset: true,
             min_free_vram_mib: queueWithVram ? minFreeVramMib : undefined,
-            config: {
-                ...config,
-                batch_size: normalizeBatchSize(config.batch_size),
-                task: datasetTask,
-                target: 'local',
-                runtime,
-                dataset_format: datasetFormatForTraining,
-                dataset_version_id: selectedDatasetVersionId || undefined,
-                device: deviceSelection,
-                gpu_devices: gpuDevices,
-                gpu_mode: gpuDevices.length > 1 ? 'multi' : 'single',
-                split_train: splitValid ? splitTrainPct : 80,
-                split_val: splitValid ? splitValPct : 20,
-                split_test: splitValid ? splitTestPct : 0,
-                runtime_config: {
-                    conda_env: runtime === 'conda' ? runtimeName.trim() || undefined : undefined,
-                    docker_image: runtime === 'docker' ? runtimeName.trim() || undefined : undefined
-                }
-            }
+            config: buildRunConfig('local')
         };
         submissionInFlight.current = true;
         rememberSubmission(request);
@@ -1408,6 +1417,22 @@ function ProjectTrainingSetup({ projectId }: { projectId: string }) {
                     </Card>
                     <TrainingQueue revision={queueRevision} onRunsChanged={loadHistory}
                         onOpenRun={(ownerId, runId) => navigate(`/projects/${ownerId}/train/live/${runId}`)} />
+                    {projectId && (
+                        <Card className="training-panel" data-training-step="remote">
+                            <TrainingSectionHeading title="Train on another machine" icon={Cpu}
+                                description="Export this configuration as a package, train it elsewhere and import the results as a run." />
+                            <Select label="Where to train" value={remoteTarget}
+                                options={Object.entries(REMOTE_TARGETS).map(([value, item]) => ({ value, label: item.label }))}
+                                onChange={(event) => setRemoteTarget(event.target.value as RemoteTarget)} />
+                            <RemoteTraining projectId={projectId} target={remoteTarget}
+                                buildConfig={() => buildRunConfig(remoteTarget)}
+                                disabled={!datasetValid || !modelValid}
+                                onImported={() => {
+                                    setQueueRevision(value => value + 1);
+                                    void loadHistory();
+                                }} />
+                        </Card>
+                    )}
                 </aside>
             </div>
             <dialog ref={reviewDialog} className="training-summary-dialog" aria-labelledby="training-review-title">

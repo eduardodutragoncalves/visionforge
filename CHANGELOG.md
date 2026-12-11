@@ -1,5 +1,10 @@
 # Changelog
 
+## Não lançado
+
+- Training exporta um pacote para treinar no Google Colab, no Kaggle ou no RunPod e importa o resultado como uma execução, com métricas, logs e variante.
+- Training roda automaticamente no RunPod: aluga a GPU, envia o pacote, acompanha as épocas, traz o resultado e apaga o pod. A chave de API fica cifrada e não pode ser lida de volta. Settings traz a escolha de nuvem e GPU com preço, o teste da configuração e a lista de pods do VisionForge na conta.
+
 ## 0.2.0 · 2026-12-11
 
 - Novas áreas de trabalho para Dashboard, Projects, Ingest e Labeling.

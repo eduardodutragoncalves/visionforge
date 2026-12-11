@@ -16,7 +16,7 @@ export function catalogTokenStatus() {
     };
 }
 
-function requireEncryption() {
+export function requireEncryption() {
     if (!safeStorage.isEncryptionAvailable() ||
         (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) {
         throw new Error('The system credential store is unavailable. Unlock or enable it to use saved catalog tokens.');

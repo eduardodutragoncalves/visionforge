@@ -1,4 +1,5 @@
 import type { CatalogProvider, CatalogRequest, CatalogResponse, CatalogTokenStatus } from './datasetCatalog';
+import type { RunpodKeyStatus } from '../lib/runpod';
 
 declare global {
     interface Window {
@@ -16,6 +17,10 @@ declare global {
             saveCatalogToken: (provider: CatalogProvider, token: string | null) => Promise<CatalogTokenStatus>;
             requestDatasetCatalog: (request: CatalogRequest) => Promise<CatalogResponse>;
             openVideos: () => Promise<string[]>;
+            /** Saves a new Runpod API key, or removes the saved one with `null`. The key is never returned. */
+            saveRunpodKey?: (key: string | null) => Promise<RunpodKeyStatus>;
+            /** Hands the saved key to the engine after it (re)starts. */
+            unlockRunpodKey?: () => Promise<RunpodKeyStatus>;
             openPath: (targetPath: string) => Promise<{ ok: boolean; message?: string }>;
             openDeploymentDemo: (url: string) => Promise<void>;
             revealPath: (targetPath: string) => Promise<{ ok: boolean; message?: string }>;
