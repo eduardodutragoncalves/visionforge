@@ -2,6 +2,7 @@
 
 import argparse
 import gc
+import json
 import logging
 import math
 import os
@@ -50,32 +51,71 @@ def parse_confidence(value):
     return confidence
 
 
-def plot_result(result, confidence):
+@dataclass(frozen=True)
+class BoxArea:
+    minimum: float = 0
+    maximum: float = 1
+
+    @classmethod
+    def parse(cls, minimum, maximum):
+        try:
+            area = cls(float(minimum), float(maximum))
+        except (TypeError, ValueError):
+            raise ValueError("Bounding-box area limits must be numbers from 0 to 1.") from None
+        if not 0 <= area.minimum <= area.maximum <= 1:
+            raise ValueError("Bounding-box area limits must satisfy 0 ≤ minimum ≤ maximum ≤ 1.")
+        return area
+
+
+DEFAULT_BOX_AREA = BoxArea()
+
+
+def supports_box_area(model_task):
+    return model_task not in {"classify", "classification"}
+
+
+def plot_result(result, confidence, box_area):
     probabilities = getattr(result, "probs", None)
     if probabilities is None:
-        return result.plot()
+        boxes = getattr(result, "boxes", None)
+        if boxes is None:
+            boxes = getattr(result, "obb", None)
+        if boxes is None or not len(boxes):
+            return result.plot(), False
+
+        height, width = result.orig_shape
+        xyxy = boxes.xyxy
+        xyxy = xyxy.float() if hasattr(xyxy, "float") else xyxy.astype("float32", copy=False)
+        # Use the part of the box visible in the original image, before any resize for inference.
+        x = xyxy[:, (0, 2)].clip(0, width)
+        y = xyxy[:, (1, 3)].clip(0, height)
+        area = ((x[:, 1] - x[:, 0]) * (y[:, 1] - y[:, 0])) / (width * height)
+        keep = (boxes.conf >= confidence) & (area >= box_area.minimum) & (area <= box_area.maximum)
+        filtered = result[keep]
+        return filtered.plot(), bool(len(filtered))
 
     top_classes = probabilities.top5
     top_predictions = zip(top_classes, probabilities.top5conf.tolist(), strict=True)
     labels = [f"{result.names[index]} {score:.2f}" for index, score in top_predictions if score >= confidence]
     if len(labels) == len(top_classes):
-        return result.plot()
+        return result.plot(), bool(labels)
     if not labels:
-        return result.orig_img
+        return result.orig_img, False
 
     from ultralytics.utils.plotting import Annotator
 
     annotator = Annotator(result.orig_img.copy(), pil=True, example=result.names)
     inset = round(result.orig_shape[0] * 0.03)
     annotator.text((inset, inset), "\n".join(labels), box_color=(64, 64, 64, 128))
-    return annotator.result()
+    return annotator.result(), True
 
 
-def annotate_image(runtime, source, output, confidence=DEFAULT_CONFIDENCE):
+def annotate_image(runtime, source, output, confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA):
     results = runtime.predict(source=str(source), verbose=False, conf=confidence, iou=0.7)
     if not results:
         raise RuntimeError("Inference returned no image result.")
-    if not cv2.imwrite(str(output), plot_result(results[0], confidence)):
+    annotated, _ = plot_result(results[0], confidence, box_area)
+    if not cv2.imwrite(str(output), annotated):
         raise RuntimeError("Could not save the annotated image.")
 
 
@@ -110,15 +150,15 @@ def video_frames(capture, frame):
         yield frame
 
 
-def annotate_frame(runtime, frame, confidence):
+def annotate_frame(runtime, frame, confidence, box_area):
     results = runtime.predict(source=frame, verbose=False, conf=confidence, iou=0.7)
-    return plot_result(results[0], confidence) if results else frame
+    return plot_result(results[0], confidence, box_area) if results else (frame, False)
 
 
-def annotated_frames(runtimes, frames, confidence=DEFAULT_CONFIDENCE):
+def annotated_frames(runtimes, frames, confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA):
     if len(runtimes) == 1:
         for frame in frames:
-            yield annotate_frame(runtimes[0], frame, confidence)
+            yield annotate_frame(runtimes[0], frame, confidence, box_area)
         return
 
     # A predictor is not thread-safe, so each task borrows one for a single frame.
@@ -129,7 +169,7 @@ def annotated_frames(runtimes, frames, confidence=DEFAULT_CONFIDENCE):
     def work(frame):
         runtime = free.get()
         try:
-            return annotate_frame(runtime, frame, confidence)
+            return annotate_frame(runtime, frame, confidence, box_area)
         finally:
             free.put(runtime)
 
@@ -247,7 +287,7 @@ class BackgroundWriter:
             raise self.error
 
 
-def annotate_video(runtimes, source, output_base, update, confidence=DEFAULT_CONFIDENCE):
+def annotate_video(runtimes, source, output_base, update, confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA):
     capture = cv2.VideoCapture(str(source))
     output = None
     writer = None
@@ -266,14 +306,22 @@ def annotate_video(runtimes, source, output_base, update, confidence=DEFAULT_CON
         output, writer = open_video_writer(output_base, fps, width, height)
         background = BackgroundWriter(
             writer, lambda frames: update(frames=frames, total_frames=total if total and frames <= total else None))
-        for annotated in annotated_frames(runtimes, video_frames(capture, frame), confidence):
+        ranges = []
+        matched_frames = 0
+        for index, (annotated, matched) in enumerate(annotated_frames(runtimes, video_frames(capture, frame), confidence, box_area)):
+            if matched:
+                matched_frames += 1
+                # Ranges use zero-based indices and exclude the end frame.
+                if ranges and ranges[-1][1] == index:
+                    ranges[-1][1] = index + 1
+                else:
+                    ranges.append([index, index + 1])
             background.write(annotated)
         update(message="Finalizing the annotated video.")
         background.close()
         frames, background = background.frames, None
         writer.release()
         writer = None
-        update(frames=frames, total_frames=frames)
     finally:
         capture.release()
         if background is not None:
@@ -289,6 +337,8 @@ def annotate_video(runtimes, source, output_base, update, confidence=DEFAULT_CON
 
     if output is None or not output.is_file() or not output.stat().st_size:
         raise RuntimeError("Could not save the annotated video.")
+    update(frames=frames, total_frames=frames,
+           timeline={"fps": fps, "frames": frames, "matched_frames": matched_frames, "ranges": ranges})
     return output
 
 
@@ -460,6 +510,7 @@ class QueuedInference:
     kind: str
     source: Path
     confidence: float
+    box_area: BoxArea
     slots: tuple[tuple[str, int], ...]
     workers_per_gpu: int
     use_all: bool
@@ -467,12 +518,13 @@ class QueuedInference:
 
 
 class InferenceJobs:
-    def __init__(self, uploads, outputs, make_runtimes, server_url=None, timeout=15.0):
+    def __init__(self, uploads, outputs, make_runtimes, server_url=None, timeout=15.0, model_task=None):
         self.uploads = uploads
         self.outputs = outputs
         self.make_runtimes = make_runtimes
         self.server_url = server_url.rstrip("/") + "/" if server_url else None
         self.timeout = timeout
+        self.box_area_supported = supports_box_area(model_task)
         self.uploads.mkdir(parents=True, exist_ok=True)
         self.outputs.mkdir(parents=True, exist_ok=True)
         self.jobs = {}
@@ -489,15 +541,13 @@ class InferenceJobs:
         with self.lock:
             return {job_id: self.jobs[job_id].copy() for job_id in job_ids if job_id in self.jobs}
 
-    def available_devices(self, confidence=DEFAULT_CONFIDENCE):
+    def available_devices(self):
         if self.server_url:
             try:
                 response = requests.get(urljoin(self.server_url, "api/jobs"), timeout=min(self.timeout, 2))
                 if response.ok:
                     payload = response.json()
-                    if payload.get("status") == "ok" and (
-                        confidence == DEFAULT_CONFIDENCE or "default_confidence" in payload
-                    ):
+                    if payload.get("status") == "ok" and payload.get("box_area_filter") is self.box_area_supported:
                         devices = {device["id"]: device for device in payload.get("devices", [])}
                         max_workers = max(1, min(MAX_WORKERS_PER_GPU, int(payload.get("max_workers_per_gpu", 1))))
                         return True, devices, max_workers
@@ -506,13 +556,15 @@ class InferenceJobs:
         return False, self.runtimes.devices, MAX_WORKERS_PER_GPU
 
     def submit(self, filename, stream, selected_devices=None, split_video=False, workers_per_gpu=1,
-               confidence=DEFAULT_CONFIDENCE):
+               confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA):
         suffix = Path(filename).suffix.lower()
         if suffix not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
             raise ValueError("Unsupported file type.")
         confidence = parse_confidence(confidence)
+        if box_area != DEFAULT_BOX_AREA and not self.box_area_supported:
+            raise ValueError("Bounding-box area limits require a model that predicts boxes.")
         kind = "video" if suffix in VIDEO_EXTENSIONS else "image"
-        use_server, available_devices, max_workers = self.available_devices(confidence)
+        use_server, available_devices, max_workers = self.available_devices()
         selected = tuple(dict.fromkeys(selected_devices or ("auto",)))
         automatic = selected == ("auto",)
         if not automatic and (any(device not in available_devices for device in selected)
@@ -551,7 +603,10 @@ class InferenceJobs:
                 "filename": Path(filename).name, "size": size, "confidence": confidence,
                 "total_frames": None, "message": "Upload complete. Waiting for inference.",
             }
-            self.queue.append(QueuedInference(job_id, kind, source, confidence, slots, workers_per_gpu, use_all, use_server))
+            if self.box_area_supported:
+                self.jobs[job_id].update(min_box_area=box_area.minimum, max_box_area=box_area.maximum)
+            self.queue.append(QueuedInference(
+                job_id, kind, source, confidence, box_area, slots, workers_per_gpu, use_all, use_server))
             self._dispatch()
         return self.snapshot([job_id])[job_id]
 
@@ -612,11 +667,11 @@ class InferenceJobs:
                     update(message="Analyzing video frames." if len(runtimes) == len(slots) else
                            f"Analyzing video frames with {len(runtimes)} of {len(slots)} workers, "
                            "which is what the free GPU memory allows.")
-                    output = annotate_video(runtimes, source, output_base, update, job.confidence)
+                    output = annotate_video(runtimes, source, output_base, update, job.confidence, job.box_area)
                 else:
                     update(message="Analyzing image.")
                     output = output_base.with_suffix(".jpg")
-                    annotate_image(runtimes[0], source, output, job.confidence)
+                    annotate_image(runtimes[0], source, output, job.confidence, job.box_area)
                 update(devices=list(dict.fromkeys(str(runtime.device) for runtime in runtimes)))
             update(status="completed", finished_at=time(), output_url="/outputs/" + output.name, message="Annotated result ready.")
         except Exception as error:
@@ -642,7 +697,8 @@ class InferenceJobs:
                 response = http.post(
                     urljoin(self.server_url, "api/jobs"), data=upload,
                     params={"filename": job.source.name, "device": devices, "split_video": int(split_video),
-                            "workers_per_gpu": job.workers_per_gpu, "conf": job.confidence},
+                            "workers_per_gpu": job.workers_per_gpu, "conf": job.confidence,
+                            "min_box_area": job.box_area.minimum, "max_box_area": job.box_area.maximum},
                     headers={"Content-Type": "application/octet-stream"}, timeout=self.timeout,
                 )
             response.raise_for_status()
@@ -666,17 +722,19 @@ class InferenceJobs:
                 with output.open("wb") as destination:
                     for chunk in response.iter_content(chunk_size=1024 * 1024):
                         destination.write(chunk)
+            if "timeline" in job:
+                update(timeline=job["timeline"])
             return output
 
 
-def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, timeout=15.0):
-    jobs = InferenceJobs(uploads, outputs, make_runtimes, server_url, timeout)
+def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, timeout=15.0, *, model_task=None):
+    jobs = InferenceJobs(uploads, outputs, make_runtimes, server_url, timeout, model_task)
 
     @app.get("/api/jobs")
     def jobs_available():
         _, devices, max_workers = jobs.available_devices()
         return jsonify({"status": "ok", "devices": list(devices.values()), "max_workers_per_gpu": max_workers,
-                        "default_confidence": DEFAULT_CONFIDENCE})
+                        "default_confidence": DEFAULT_CONFIDENCE, "box_area_filter": jobs.box_area_supported})
 
     @app.post("/api/jobs")
     def upload_job():
@@ -686,8 +744,8 @@ def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, t
         if not workers_per_gpu.isascii() or not workers_per_gpu.isdecimal() or len(workers_per_gpu) > 2:
             return jsonify({"error": "Workers per GPU must be a whole number."}), 400
         workers_per_gpu = int(workers_per_gpu)
-        confidence = request.args.get("conf", DEFAULT_CONFIDENCE)
         try:
+            fields = request.args
             if request.mimetype == "application/octet-stream":
                 filename, stream = request.args.get("filename", ""), request.stream
             else:
@@ -695,8 +753,13 @@ def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, t
                 if file is None:
                     return jsonify({"error": "Choose an image or video to upload."}), 400
                 filename, stream = file.filename or "", file.stream
-                confidence = request.form.get("conf", confidence)
-            job = jobs.submit(filename, stream, devices, split_video, workers_per_gpu, confidence)
+                fields = request.form
+            confidence = fields.get("conf", request.args.get("conf", DEFAULT_CONFIDENCE))
+            area = BoxArea.parse(
+                fields.get("min_box_area", request.args.get("min_box_area", DEFAULT_BOX_AREA.minimum)),
+                fields.get("max_box_area", request.args.get("max_box_area", DEFAULT_BOX_AREA.maximum)),
+            )
+            job = jobs.submit(filename, stream, devices, split_video, workers_per_gpu, confidence, area)
         except ValueError as error:
             return jsonify({"error": str(error)}), 400
         except OSError as error:
@@ -719,12 +782,24 @@ def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, t
         return jsonify(job)
 
 
-def create_demo_app(package_dir, make_runtimes, *, api_url=None, server_url=None, timeout=15.0):
+def create_demo_app(package_dir, make_runtimes, *, api_url=None, server_url=None, timeout=15.0,
+                    model_task=None, model_details=None):
     app = Flask(__name__)
     assets = package_dir / "assets"
     outputs = package_dir / "demo_outputs"
     logo = next((name for name in ("visionforge-logo.png", "visionforge-logo.svg") if (assets / name).is_file()), None)
-    register_job_routes(app, package_dir / "demo_uploads", outputs, make_runtimes, server_url, timeout)
+    try:
+        packaged_details = json.loads((package_dir / "model.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        packaged_details = {}
+    details = dict(packaged_details) if isinstance(packaged_details, dict) else {}
+    details.update(model_details or {})
+    model_task = model_task or details.get("task")
+    if model_task:
+        details["task"] = {"classify": "Classification", "detect": "Detection", "segment": "Segmentation",
+                           "pose": "Pose estimation", "obb": "Oriented detection"}.get(model_task, model_task)
+    register_job_routes(app, package_dir / "demo_uploads", outputs, make_runtimes, server_url, timeout,
+                        model_task=model_task)
 
     @app.get("/")
     def home():
@@ -733,6 +808,7 @@ def create_demo_app(package_dir, make_runtimes, *, api_url=None, server_url=None
             TEMPLATE_PATH.read_text(encoding="utf-8"), logo=logo, api_url=api_url, monitor_only=monitor_only,
             image_extensions=sorted(IMAGE_EXTENSIONS), video_extensions=sorted(VIDEO_EXTENSIONS),
             default_confidence=round(DEFAULT_CONFIDENCE * 100),
+            box_area_supported=supports_box_area(model_task), model=details,
         ))
         response.headers["Cache-Control"] = "no-store"
         return response
@@ -776,5 +852,6 @@ def run_demo(package_dir, model_task, backend_order, default_device):
     def make_runtimes():
         return DemoRuntimes(package_dir, model_task, backend_order, get_runtime, args.backend)
 
-    app = create_demo_app(package_dir, make_runtimes, server_url=server_url, timeout=max(1, args.timeout))
+    app = create_demo_app(package_dir, make_runtimes, server_url=server_url, timeout=max(1, args.timeout),
+                          model_task=model_task)
     app.run(host=args.host, port=args.port, debug=False)

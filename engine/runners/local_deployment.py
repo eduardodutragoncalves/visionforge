@@ -20,8 +20,10 @@ def main():
 
     from werkzeug.serving import make_server
 
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    runner_dir = Path(__file__).resolve().parent
+    sys.path[:0] = [str(runner_dir), str(runner_dir.parents[1])]
     from deployment_demo import DemoRuntimes, create_demo_app
+    from engine.services.deployment_metadata import load_deployment_model
 
     sys.path.insert(0, package_dir)
     import inference_server
@@ -36,7 +38,11 @@ def main():
             inference_server.get_runtime, inference_server.SELECTED_BACKEND,
         )
 
-    demo_app = create_demo_app(Path(package_dir), make_runtimes, api_url=api_url)
+    package = Path(package_dir)
+    # A local package lives under <variant>/deploy/<target>/<package>.
+    model_details = load_deployment_model(package.parents[2])
+    demo_app = create_demo_app(package, make_runtimes, api_url=api_url,
+                               model_task=inference_server.MODEL_TASK, model_details=model_details)
     demo = make_server("127.0.0.1", 0, demo_app, threaded=True)
     Thread(target=api.serve_forever, daemon=True).start()
     print(f"VF_LOCAL_READY {api.server_port} {demo.server_port}", flush=True)

@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import shutil
 import sys
 import textwrap
@@ -601,6 +602,7 @@ def _build_readme(
         "- `integration_example.py` (example script for image/video inference)\n"
         "- `demo_app.py` (web UI for image/video batches and inference progress)\n"
         "- `deployment_demo.py`, `deployment_demo.html` (demo and job API)\n"
+        "- `model.json` (model and recorded training details)\n"
         "- `requirements.runtime.txt` (runtime deps for Conda/Docker)\n"
         "- `environment.conda.yml` (Conda environment template)\n"
         "- `Dockerfile`\n"
@@ -1459,7 +1461,7 @@ def _write_runner_scripts(package_dir: Path, model_filename: str, target_id: str
             return DemoRuntimes(PACKAGE_DIR, MODEL_TASK, DEFAULT_BACKEND_ORDER, get_runtime, SELECTED_BACKEND)
 
 
-        register_job_routes(APP, UPLOAD_DIR, OUTPUT_DIR, make_demo_runtimes)
+        register_job_routes(APP, UPLOAD_DIR, OUTPUT_DIR, make_demo_runtimes, model_task=MODEL_TASK)
 
 
         if __name__ == "__main__":
@@ -2046,6 +2048,9 @@ def main():
     args = parser.parse_args()
 
     variant_path = Path(args.variant_path)
+    if variant_path.parent.name == "variants" and variant_path.parent.parent.parent.name == "projects":
+        # The Docker runner mounts the same workspace at /workspace inside the container.
+        os.environ.setdefault("VISIONFORGE_WORKSPACE", str(variant_path.resolve().parents[3]))
     output_dir = Path(args.output_dir)
     package_dir = Path(args.package_dir)
     profile = _target_profile(args.target_id)
@@ -2124,6 +2129,15 @@ def main():
 
         emit_event("export/progress", {"message": "Copying branding assets...", "stage": "assets", "progress": 87})
         _write_branding_assets(package_dir)
+
+        repo_root = str(Path(__file__).resolve().parents[2])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from engine.services.deployment_metadata import load_deployment_model
+
+        model_details = load_deployment_model(variant_path)
+        model_details.update(task=model_task, format=fmt)
+        (package_dir / "model.json").write_text(json.dumps(model_details, indent=2), encoding="utf-8")
 
         emit_event("export/progress", {"message": "Creating deployment zip...", "stage": "archive", "progress": 90})
         package_zip_path = _build_package_zip(package_dir)

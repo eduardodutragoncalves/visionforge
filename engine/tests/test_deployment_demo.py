@@ -46,7 +46,7 @@ def test_image_queue_spreads_workers_across_selected_gpus(tmp_path, monkeypatch)
     started = SimpleQueue()
     jobs = deployment_demo.InferenceJobs(tmp_path / "uploads", tmp_path / "outputs", DummyRuntimes)
 
-    def annotate(runtime, source, output, confidence):
+    def annotate(runtime, source, output, confidence, box_area):
         started.put(runtime)
         assert gate.wait(5)
         output.write_text(f"{runtime.device}/{runtime.worker}/{confidence}")
@@ -79,7 +79,7 @@ def test_video_can_reserve_multiple_workers_on_one_gpu(tmp_path, monkeypatch):
     started = Event()
     jobs = deployment_demo.InferenceJobs(tmp_path / "uploads", tmp_path / "outputs", DummyRuntimes)
 
-    def annotate(runtimes, source, output, update, confidence):
+    def annotate(runtimes, source, output, update, confidence, box_area):
         assert [(runtime.device, runtime.worker) for runtime in runtimes] == [("cuda:1", 0), ("cuda:1", 1)]
         started.set()
         assert gate.wait(5)
@@ -122,16 +122,93 @@ def test_invalid_confidence_is_rejected_before_upload(tmp_path, confidence):
 
 
 @pytest.mark.parametrize("fields,expected", [({}, 0.25), ({"conf": "0"}, 0), ({"conf": "1"}, 1)])
-def test_multipart_job_reports_confidence(tmp_path, monkeypatch, fields, expected):
+def test_multipart_job_reports_filters(tmp_path, monkeypatch, fields, expected):
     app = deployment_demo.create_demo_app(tmp_path, DummyRuntimes)
-    monkeypatch.setattr(deployment_demo, "annotate_image", lambda runtime, source, output, confidence: None)
+    monkeypatch.setattr(deployment_demo, "annotate_image", lambda runtime, source, output, confidence, box_area: None)
     with app.test_client() as client:
         assert client.get("/api/jobs").json["default_confidence"] == 0.25
-        response = client.post("/api/jobs", data={"file": (BytesIO(b"image"), "frame.jpg"), **fields})
+        response = client.post("/api/jobs", data={"file": (BytesIO(b"image"), "frame.jpg"),
+                                                 "min_box_area": "0.05", "max_box_area": "0.15", **fields})
         assert response.status_code == 202
         job_id = response.json["id"]
         assert response.json["confidence"] == expected
-        assert client.get(f"/api/jobs/{job_id}").json["confidence"] == expected
+        job = client.get(f"/api/jobs/{job_id}").json
+        assert (job["confidence"], job["min_box_area"], job["max_box_area"]) == (expected, 0.05, 0.15)
+
+
+@pytest.mark.parametrize("limits", [("0.15", "0.05"), ("-0.1", "1"), ("0", "1.01"), ("nan", "1"), ("", "1")])
+def test_invalid_box_limits_are_rejected_before_upload(tmp_path, limits):
+    app = deployment_demo.create_demo_app(tmp_path, DummyRuntimes)
+    with app.test_client() as client:
+        response = client.post("/api/jobs", query_string={"filename": "frame.jpg",
+                                                         "min_box_area": limits[0], "max_box_area": limits[1]},
+                               data=b"image", content_type="application/octet-stream")
+    assert response.status_code == 400
+    assert "Bounding-box area" in response.json["error"]
+    assert not list((tmp_path / "demo_uploads").iterdir())
+
+
+def test_classification_uses_confidence_without_box_area_controls(tmp_path):
+    app = deployment_demo.create_demo_app(tmp_path, DummyRuntimes, model_task="classify")
+    with app.test_client() as client:
+        assert not client.get("/api/jobs").json["box_area_filter"]
+        assert 'id="area-picker"' not in client.get("/").get_data(as_text=True)
+        response = client.post("/api/jobs", data={"file": (BytesIO(b"image"), "frame.jpg"), "min_box_area": "0.05"})
+        assert response.status_code == 400
+
+    result = SimpleNamespace(orig_img=np.zeros((10, 10, 3), np.uint8), plot=lambda: "plotted", names={0: "example"},
+                             probs=SimpleNamespace(top5=[0], top5conf=np.array([0.8])))
+    assert deployment_demo.plot_result(result, 0.8, deployment_demo.DEFAULT_BOX_AREA) == ("plotted", True)
+    annotated, matched = deployment_demo.plot_result(result, 0.9, deployment_demo.DEFAULT_BOX_AREA)
+    assert annotated is result.orig_img and not matched
+
+
+def test_forwarded_job_keeps_the_filters_and_timeline(tmp_path, monkeypatch):
+    from flask import Flask, send_from_directory
+
+    outputs = tmp_path / "server_outputs"
+    server = Flask(__name__)
+    deployment_demo.register_job_routes(server, tmp_path / "server_uploads", outputs, DummyRuntimes)
+    timeline = {"fps": 10, "frames": 2, "matched_frames": 1, "ranges": [[1, 2]]}
+
+    @server.get("/outputs/<filename>")
+    def download(filename):
+        return send_from_directory(outputs, filename)
+
+    def annotate(runtimes, source, output, update, confidence, box_area):
+        assert confidence == 0.7 and box_area == deployment_demo.BoxArea(0.05, 0.15)
+        update(frames=2, total_frames=2, timeline=timeline)
+        output = output.with_suffix(".mp4")
+        output.write_bytes(b"annotated")
+        return output
+
+    monkeypatch.setattr(deployment_demo, "annotate_video", annotate)
+    from threading import Thread
+
+    from werkzeug.serving import make_server
+
+    http = make_server("127.0.0.1", 0, server, threaded=True)
+    thread = Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    try:
+        app = deployment_demo.create_demo_app(tmp_path, DummyRuntimes, server_url=f"http://127.0.0.1:{http.server_port}")
+        with app.test_client() as client:
+            queued = client.post("/api/jobs?filename=clip.mp4&conf=0.7&min_box_area=0.05&max_box_area=0.15",
+                                 data=b"video", content_type="application/octet-stream")
+            assert queued.status_code == 202
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                job = client.get(f"/api/jobs/{queued.json['id']}").json
+                if job["status"] in {"completed", "failed"}:
+                    break
+                sleep(0.01)
+            assert job["status"] == "completed", job
+            assert job["timeline"] == timeline
+            assert client.get(job["output_url"]).data == b"annotated"
+    finally:
+        http.shutdown()
+        thread.join()
+        http.server_close()
 
 
 @pytest.mark.parametrize("api_url", [None, "http://127.0.0.1:43170"])
@@ -168,11 +245,11 @@ class FrameRuntime:
             self.busy.release()
 
 
-def write_clip(path, count, size=(64, 48)):
+def write_clip(path, count, size=(64, 48), step=1):
     writer = deployment_demo.cv2.VideoWriter(str(path), deployment_demo.cv2.VideoWriter_fourcc(*"MJPG"), 10, size)
     assert writer.isOpened()
     for index in range(count):
-        writer.write(np.full((size[1], size[0], 3), index, np.uint8))
+        writer.write(np.full((size[1], size[0], 3), index * step, np.uint8))
     writer.release()
 
 
@@ -180,7 +257,7 @@ def test_parallel_frames_keep_order_and_share_every_runtime():
     runtimes = [FrameRuntime() for _ in range(4)]
     frames = [np.full((2, 2, 3), index, np.uint8) for index in range(50)]
     result = list(deployment_demo.annotated_frames(runtimes, iter(frames), confidence=0.81))
-    assert [int(frame[0, 0, 0]) for frame in result] == list(range(50))
+    assert [int(frame[0, 0, 0]) for frame, _ in result] == list(range(50))
     assert sum(runtime.calls for runtime in runtimes) == 50
     assert all(runtime.calls for runtime in runtimes)
     assert all(runtime.confidences == {0.81} for runtime in runtimes)
@@ -199,12 +276,66 @@ def test_video_is_written_completely(tmp_path, monkeypatch, use_ffmpeg):
         [FrameRuntime() for _ in range(3)], source, tmp_path / "out", lambda **values: updates.update(values))
     assert output.suffix == (".mp4" if use_ffmpeg else ".webm")
     assert updates["frames"] == updates["total_frames"] == 40
+    assert updates["timeline"] == {"fps": 10, "frames": 40, "matched_frames": 0, "ranges": []}
     capture = deployment_demo.cv2.VideoCapture(str(output))
     written = 0
     while capture.read()[0]:
         written += 1
     capture.release()
     assert written == 40
+
+
+def test_box_area_filters_predictions_at_inclusive_boundaries(monkeypatch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from ultralytics.engine.results import Results
+
+    original = np.zeros((1080, 2048, 3), np.uint8)
+    predictions = torch.tensor([
+        [0, 0, 512, 216, 0.70, 0],       # Exactly 5% and at the confidence threshold.
+        [0, 0, 512, 648, 0.95, 1],       # Exactly 15%.
+        [0, 0, 512, 215, 0.95, 2],       # Too small.
+        [0, 0, 512, 649, 0.95, 3],       # Too large.
+        [0, 0, 512, 432, 0.69, 4],       # Valid area, insufficient confidence.
+        [-512, 0, 512, 432, 0.95, 5],    # 10% of the image is inside the visible box.
+    ])
+    result = Results(original, "frame.jpg", {index: str(index) for index in range(6)}, boxes=predictions)
+    monkeypatch.setattr(Results, "plot", lambda self: self.boxes.cls.int().tolist())
+    plotted, matched = deployment_demo.plot_result(result, 0.7, deployment_demo.BoxArea(0.05, 0.15))
+    assert plotted == [0, 1, 5] and matched
+
+
+def test_parallel_video_job_reports_ranges_for_the_boxes_actually_drawn(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from ultralytics.engine.results import Results
+
+    considered_matches = {0, 1, 4, 7}
+
+    class Runtime:
+        def predict(self, source, **kwargs):
+            index = round(int(source[0, 0, 0]) / 24)
+            width = 16 if index != 3 else 32
+            confidence = 0.8 if index in considered_matches or index == 3 else 0.6
+            boxes = torch.tensor([[0, 0, width, 19, confidence, 0]])
+            return [Results(source, "frame.jpg", {0: "example"}, boxes=boxes)]
+
+    # Encode a detectable marker only into the frames actually plotted with a box.
+    monkeypatch.setattr(Results, "plot", lambda self: np.full_like(self.orig_img, 230 if len(self.boxes) else 20))
+    source = tmp_path / "clip.avi"
+    write_clip(source, 8, step=24)
+    updates = {}
+    output = deployment_demo.annotate_video(
+        [Runtime() for _ in range(3)], source, tmp_path / "out", lambda **values: updates.update(values),
+        confidence=0.7, box_area=deployment_demo.BoxArea(0.05, 0.15),
+    )
+    assert updates["timeline"] == {"fps": 10, "frames": 8, "matched_frames": 4, "ranges": [[0, 2], [4, 5], [7, 8]]}
+    capture = deployment_demo.cv2.VideoCapture(str(output))
+    try:
+        encoded = [capture.read()[1] for _ in range(8)]
+        assert {index for index, frame in enumerate(encoded) if frame.mean() > 100} == considered_matches
+    finally:
+        capture.release()
 
 
 def test_video_reports_encoder_failure(tmp_path, monkeypatch):
@@ -283,7 +414,7 @@ def test_job_reports_the_workers_that_fit(tmp_path, monkeypatch):
     jobs = deployment_demo.InferenceJobs(tmp_path / "uploads", tmp_path / "outputs", lambda: pool)
     used = []
 
-    def annotate(runtimes, source, output, update, confidence):
+    def annotate(runtimes, source, output, update, confidence, box_area):
         used.extend(runtimes)
         result = output.with_suffix(".mp4")
         result.write_bytes(b"annotated")

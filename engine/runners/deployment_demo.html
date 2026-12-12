@@ -47,6 +47,15 @@
         .page-brand img { width: 42px; height: 42px; object-fit: contain; border-radius: 9px; background: white; flex-shrink: 0; }
         .page-links { flex-wrap: wrap; font-size: .85rem; }
         .panel { background: white; border: 1px solid var(--border); border-radius: 12px; padding: var(--panel-pad); min-width: 0; }
+        .model-details { padding-block: 11px; }
+        .model-details summary { cursor: pointer; font-weight: 700; overflow-wrap: anywhere; }
+        .model-details summary::marker { color: var(--accent); }
+        .model-name { margin-inline-start: 8px; color: var(--muted); font-size: .9rem; font-weight: 550; }
+        .model-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 14px 24px; margin-top: 12px; }
+        .model-values { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 5px 10px; margin: 6px 0 0; font-size: .85rem; }
+        .model-values dt, .model-empty { color: var(--muted); }
+        .model-values dd { margin: 0; overflow-wrap: anywhere; }
+        .model-empty { margin-top: 6px; font-size: .85rem; }
         .workspace {
             flex: 1;
             display: grid;
@@ -91,6 +100,22 @@
         .confidence-caption output { color: var(--accent); font-variant-numeric: tabular-nums; }
         .confidence-picker input { display: block; width: 100%; min-height: 24px; margin: 2px 0 0; accent-color: var(--accent); }
         .confidence-limits { color: var(--muted); font-size: .75rem; }
+        .area-picker { --minimum-color: #106a63; --maximum-color: #194bb9; min-width: 0; margin: var(--gap) 0 0; padding: 8px 11px 11px; border: 1px solid var(--border); border-radius: 8px; }
+        .area-picker legend { padding-inline: 4px; font-size: .86rem; font-weight: 650; }
+        .area-hint { color: var(--muted); font-size: .82rem; }
+        .area-layout { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 135px), 1fr)); gap: 12px; align-items: center; margin-top: 10px; }
+        .area-frame { position: relative; width: 100%; max-width: 215px; aspect-ratio: 16 / 9; border: 1px solid #91a2bb; border-radius: 5px; background: repeating-linear-gradient(135deg, #f5f7fb 0 5px, #e8edf5 5px 6px); overflow: hidden; }
+        .area-box { position: absolute; left: 50%; top: 50%; width: var(--side); height: var(--side); translate: -50% -50%; }
+        #maximum-box { --side: 100%; border: 2px solid var(--maximum-color); background: #d7e7ff; }
+        #minimum-box { --side: 0%; border: 2px dashed var(--minimum-color); background: #f1f8f7; }
+        .area-controls { display: grid; gap: 5px; }
+        .area-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 5px; color: var(--limit-color); }
+        .area-control:first-child { --limit-color: var(--minimum-color); }
+        .area-control:last-child { --limit-color: var(--maximum-color); }
+        .area-control label { font-size: .82rem; font-weight: 650; }
+        .area-number { display: flex; gap: 3px; align-items: center; font-size: .82rem; }
+        .area-number input { width: 4.6em; min-height: 26px; padding: 2px 4px; font: inherit; color: #15233b; background: white; border: 1px solid var(--border); border-radius: 5px; }
+        .area-control input[type="range"] { grid-column: 1 / -1; width: 100%; min-height: 24px; margin: 0; accent-color: var(--limit-color); }
         .toolbar { display: flex; flex-wrap: wrap; gap: 7px 12px; justify-content: space-between; align-items: center; }
         .summary { color: var(--muted); font-size: .85rem; }
         .feedback { margin-top: 8px; color: #9f251f; font-size: .9rem; overflow-wrap: anywhere; }
@@ -110,7 +135,7 @@
         .file-name { font-size: .96rem; font-weight: 680; overflow-wrap: anywhere; }
         .file-meta { color: var(--muted); margin-top: 2px; font-size: .79rem; }
         .file-device { color: var(--accent); font-weight: 650; }
-        :is(.file-device, .file-confidence):not(:empty)::before { content: " · "; color: var(--muted); }
+        :is(.file-device, .file-confidence, .file-area):not(:empty)::before { content: " · "; color: var(--muted); }
         .remove { background: none; border: 0; padding: 2px 0 2px 6px; color: var(--accent); }
         .file-status { display: flex; justify-content: space-between; gap: 6px; margin: 6px 0 4px; font-size: .84rem; }
         .phase { font-weight: 650; }
@@ -125,6 +150,14 @@
         .result { margin-top: 7px; display: flex; flex-direction: column; align-items: flex-start; gap: 7px; }
         .result img, .result video { display: block; max-width: 100%; max-height: min(49dvh, 640px); object-fit: contain; border-radius: 7px; background: #111b2b; }
         .result a { font-weight: 650; font-size: .87rem; }
+        .timeline { align-self: stretch; display: grid; gap: 4px; padding: 7px 0 2px; }
+        .timeline-caption, .timeline-times { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; font-size: .8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+        .timeline-caption strong { color: #15233b; }
+        .timeline-track { position: relative; height: 24px; min-width: 0; }
+        .timeline-track canvas { position: absolute; inset: 5px 6px; width: calc(100% - 12px); height: 14px; border-radius: 4px; background: #dce5f2; }
+        .timeline-track input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; appearance: none; background: transparent; cursor: pointer; }
+        .timeline-track input::-webkit-slider-thumb { appearance: none; width: 12px; height: 22px; border: 2px solid white; border-radius: 4px; background: #15233b; }
+        .timeline-track input::-moz-range-thumb { box-sizing: border-box; width: 12px; height: 22px; border: 2px solid white; border-radius: 4px; background: #15233b; }
         [data-monitor] .workspace { grid-template-columns: minmax(0, 1fr); }
         [data-monitor] .queue-panel:not(:has(.file[data-state="completed"])), [data-monitor] .file:not([data-state="completed"]) { display: none; }
         [data-monitor] .queue-panel { flex: 0 1 auto; }
@@ -154,7 +187,7 @@
         .guide-feedback { margin-top: 8px; }
         .guide-feedback:empty { margin: 0; }
         @media (min-width: 861px) and (min-height: 700px) {
-            .uploads, .activity { position: sticky; top: var(--top-offset); }
+            .activity { position: sticky; top: var(--top-offset); }
         }
         @media (max-width: 860px) {
             .workspace { flex: 0; grid-template-columns: minmax(0, 1fr); }
@@ -185,6 +218,33 @@
             <a href="#integration" id="open-integration">Integration guide</a>
         </nav>
     </header>
+
+    {% if model is defined %}
+    <details class="panel model-details">
+        <summary>Model details{% if model.name %}<span class="model-name">{{ model.name }}</span>{% endif %}</summary>
+        <div class="model-grid">
+            {% macro values(rows) %}
+                <dl class="model-values">
+                    {% for row in rows %}<dt>{{ row.label }}</dt><dd>{{ row.value }}</dd>{% endfor %}
+                </dl>
+            {% endmacro %}
+            <section>
+                <h3>Model</h3>
+                {% set identity = {'base_model': 'Base model', 'task': 'Task', 'format': 'Package format', 'id': 'Variant', 'run_id': 'Training run', 'created_at': 'Recorded on'} %}
+                <dl class="model-values">
+                    {% for field, label in identity.items() %}{% if model[field] %}
+                        <dt>{{ label }}</dt><dd>{{ (model[field] | string)[:10] if field == 'created_at' else model[field] }}</dd>
+                    {% endif %}{% endfor %}
+                </dl>
+            </section>
+            <section>
+                <h3>Training parameters</h3>
+                {% if model.training %}{{ values(model.training) }}{% else %}<p class="model-empty">No training parameters were saved for this model.</p>{% endif %}
+            </section>
+            {% if model.metrics %}<section><h3>Training metrics</h3>{{ values(model.metrics) }}</section>{% endif %}
+        </div>
+    </details>
+    {% endif %}
 
     <div class="workspace">
         <section class="panel uploads" aria-labelledby="upload-heading" {% if monitor_only %}hidden{% endif %}>
@@ -217,6 +277,27 @@
                        aria-valuetext="{{ default_confidence }}%">
                 <div class="confidence-limits" aria-hidden="true"><span>0%</span><span>100%</span></div>
             </div>
+            {% endif %}
+            {% if box_area_supported %}
+            <fieldset class="area-picker" id="area-picker" aria-describedby="area-hint">
+                <legend>Bounding-box area</legend>
+                <p class="area-hint" id="area-hint">Keep boxes whose area is within this percentage of the full frame.</p>
+                <div class="area-layout">
+                    <div class="area-frame" aria-hidden="true">
+                        <span class="area-box" id="maximum-box"></span>
+                        <span class="area-box" id="minimum-box" hidden></span>
+                    </div>
+                    <div class="area-controls">
+                        {% for bound, label, initial in [('minimum', 'Minimum area', 0), ('maximum', 'Maximum area', 100)] %}
+                        <div class="area-control">
+                            <label for="{{ bound }}-area">{{ label }}</label>
+                            <span class="area-number"><input id="{{ bound }}-area-percent" type="number" min="0" max="100" step="0.1" value="{{ initial }}" aria-label="{{ label }} (%)"><span aria-hidden="true">%</span></span>
+                            <input id="{{ bound }}-area" type="range" min="0" max="100" step="0.1" value="{{ initial }}" aria-valuetext="{{ initial }}%">
+                        </div>
+                        {% endfor %}
+                    </div>
+                </div>
+            </fieldset>
             {% endif %}
             <div class="toolbar">
                 <p class="summary" id="summary" role="status">No files selected</p>
@@ -310,12 +391,14 @@ Path("annotated.jpg").write_bytes(output.content)</code></pre>
             <section class="guide-card" aria-labelledby="jobs-heading">
                 <h3 id="jobs-heading">Queue batches and long videos</h3>
                 <p>Use the job API on this demo address. Submit one file per request, keep the returned <code>id</code> from HTTP <code>202</code>, and poll for results.{% if default_confidence is defined %} Set <code>conf</code> from <code>0</code> to <code>1</code> to adjust minimum confidence.{% endif %}</p>
+                {% if box_area_supported %}<p>Set <code>min_box_area</code> and <code>max_box_area</code> to fractions of the original frame. Use <code>0.05</code> and <code>0.15</code> for 5–15%.</p>{% endif %}
                 <pre><code id="job-commands">curl -f -F "file=@video.mp4"{% if default_confidence is defined %} -F "conf={{ default_confidence / 100 }}"{% endif %} "{{ demo_address }}/api/jobs"
 curl -f "{{ demo_address }}/api/jobs/JOB_ID"
 curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
                 <button class="button secondary" type="button" data-copy="job-commands" aria-label="Copy job commands">Copy</button>
                 <p>Replace <code>JOB_ID</code> with the job ID and <code>/OUTPUT_PATH</code> with the returned <code>output_url</code> after completion. Stop polling when the job is <code>completed</code> or <code>failed</code>. Read <code>message</code> on failure.</p>
                 <p>Use <code>GET /api/jobs</code> to discover available devices and the worker limit. In the upload query, repeat <code>device</code> to select multiple available GPUs. Use <code>workers_per_gpu</code> for explicit CUDA devices and <code>split_video=1</code> to share a video across selected workers.</p>
+                <p>Completed video jobs include <code>timeline</code> with the frame rate, frame counts and matching ranges. Each range uses zero-based frame indices and excludes its end.</p>
             </section>
         </div>
         <p class="guide-feedback" id="copy-feedback" role="status"></p>
@@ -327,7 +410,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         <div class="file-heading">
             <div>
                 <p class="file-name"></p>
-                <p class="file-meta"><span class="file-format"></span><span class="file-device"></span><span class="file-confidence"></span></p>
+                <p class="file-meta"><span class="file-format"></span><span class="file-device"></span><span class="file-confidence"></span><span class="file-area"></span></p>
             </div>
             <button type="button" class="remove">Remove</button>
         </div>
@@ -338,6 +421,14 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         <progress max="100" aria-label="File progress" hidden></progress>
         <div class="result" hidden></div>
     </article>
+</template>
+
+<template id="timeline-template">
+    <div class="timeline">
+        <div class="timeline-caption"><strong>Matching frames</strong><span class="timeline-count"></span></div>
+        <div class="timeline-track"><canvas aria-hidden="true"></canvas><input type="range" min="0" value="0" step="1"></div>
+        <div class="timeline-times"><output></output><span class="timeline-duration"></span></div>
+    </div>
 </template>
 
 <script>
@@ -352,6 +443,8 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
     const workerPicker = document.querySelector('#worker-picker');
     const workerSelect = document.querySelector('#workers-per-gpu');
     const confidenceSelect = document.querySelector('#confidence');
+    const areaPicker = document.querySelector('#area-picker');
+    const areaSliders = areaPicker ? Array.from(areaPicker.querySelectorAll('input[type="range"]')) : [];
     const queue = document.querySelector('#queue');
     const summary = document.querySelector('#summary');
     const feedback = document.querySelector('#feedback');
@@ -371,6 +464,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
     const deviceStorageKey = 'visionforge-demo-device';
     const workerStorageKey = 'visionforge-demo-gpu-workers';
     const confidenceStorageKey = 'visionforge-demo-confidence';
+    const areaStorageKey = 'visionforge-demo-box-area';
     const deviceOptions = new Map([['auto', ['auto']]]);
     let gpuCount = 0;
     let uploading = false;
@@ -389,6 +483,18 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         const mins = Math.floor(seconds / 60);
         const secs = seconds % 60;
         return mins ? `${mins}m ${secs}s` : `${secs}s`;
+    }
+
+    function formatPercent(fraction) {
+        return `${Number((fraction * 100).toFixed(2))}%`;
+    }
+
+    function formatVideoTime(seconds) {
+        const milliseconds = Math.round(seconds * 1000);
+        const minutes = Math.floor(milliseconds / 60000);
+        const secs = Math.floor(milliseconds / 1000) % 60;
+        const ms = milliseconds % 1000;
+        return `${minutes}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
     }
 
     function formatDevices(devices = []) {
@@ -564,6 +670,68 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         feedback.textContent = rejected.length ? `Unsupported or empty files: ${rejected.join(', ')}` : '';
     }
 
+    function addTimeline(result, item, preview) {
+        const { fps, frames, matched_frames, ranges } = item.job.timeline;
+        const timeline = document.querySelector('#timeline-template').content.firstElementChild.cloneNode(true);
+        const count = timeline.querySelector('.timeline-count');
+        count.textContent = `${matched_frames.toLocaleString()} / ${frames.toLocaleString()} frames`;
+        timeline.querySelector('.timeline-duration').textContent = formatVideoTime(frames / fps);
+        const track = timeline.querySelector('canvas');
+        const slider = timeline.querySelector('input');
+        const status = timeline.querySelector('output');
+        slider.setAttribute('aria-label', `Matching frames for ${item.name}`);
+        slider.max = frames - 1;
+        slider.disabled = frames === 1;
+
+        function matching(frame) {
+            let first = 0;
+            let last = ranges.length;
+            while (first < last) {
+                const middle = Math.floor((first + last) / 2);
+                if (ranges[middle][1] <= frame) first = middle + 1;
+                else last = middle;
+            }
+            return first < ranges.length && ranges[first][0] <= frame;
+        }
+
+        function showFrame(frame) {
+            slider.value = frame;
+            const label = `Frame ${(frame + 1).toLocaleString()} · ${formatVideoTime(frame / fps)} · ${matching(frame) ? 'Match' : 'No match'}`;
+            status.value = label;
+            slider.setAttribute('aria-valuetext', label);
+        }
+
+        function updateFromVideo() {
+            showFrame(Math.min(frames - 1, Math.floor(preview.currentTime * fps)));
+        }
+
+        slider.addEventListener('input', () => {
+            const frame = slider.valueAsNumber;
+            showFrame(frame);
+            if (preview?.readyState) {
+                // Seek into the frame to avoid landing just before its start on a rounding boundary.
+                preview.currentTime = Math.min(preview.duration, (frame + 0.5) / fps);
+            }
+        });
+        preview?.addEventListener('timeupdate', updateFromVideo);
+        preview?.addEventListener('seeked', updateFromVideo);
+        showFrame(0);
+        result.append(timeline);
+
+        new ResizeObserver(() => {
+            const width = Math.max(1, Math.round(track.clientWidth * window.devicePixelRatio));
+            track.width = width;
+            track.height = Math.max(1, Math.round(track.clientHeight * window.devicePixelRatio));
+            const context = track.getContext('2d');
+            context.fillStyle = '#106a63';
+            for (const [first, end] of ranges) {
+                const start = Math.floor(first * width / frames);
+                const finish = Math.ceil(end * width / frames);
+                context.fillRect(start, 0, finish - start, track.height);
+            }
+        }).observe(track);
+    }
+
     function showResult(item, url) {
         const result = item.row.querySelector('.result');
         const suffix = url.slice(url.lastIndexOf('.'));
@@ -573,8 +741,9 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         download.textContent = 'Download annotated ' + item.kind;
         result.append(download);
 
+        let preview;
         if (item.kind === 'image' || suffix !== '.avi') {
-            const preview = document.createElement(item.kind === 'image' ? 'img' : 'video');
+            preview = document.createElement(item.kind === 'image' ? 'img' : 'video');
             preview.src = url;
             if (item.kind === 'image') {
                 preview.alt = `Annotated result for ${item.name}`;
@@ -588,6 +757,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
             }
             result.append(preview);
         }
+        if (item.kind === 'video' && item.job.timeline?.frames) addTimeline(result, item, preview);
         result.hidden = false;
     }
 
@@ -595,7 +765,9 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         item.job = job;
         item.row.querySelector('.file-device').textContent = formatJobDevices(job);
         item.row.querySelector('.file-confidence').textContent = typeof job.confidence === 'number'
-            ? `Confidence ${Number((job.confidence * 100).toFixed(2))}%` : '';
+            ? `Confidence ${formatPercent(job.confidence)}` : '';
+        item.row.querySelector('.file-area').textContent = typeof job.min_box_area === 'number'
+            ? `Box area ${formatPercent(job.min_box_area)}–${formatPercent(job.max_box_area)}` : '';
         if (!item.kind) updateFileDetails(item, job.filename || (job.kind === 'video' ? 'Video inference' : 'Image inference'), job.size, job.kind);
         if (job.status === 'completed') {
             const frames = job.frames ? `${job.frames.toLocaleString()} frames processed` : '';
@@ -669,7 +841,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         window.setTimeout(poll, 750);
     }
 
-    function upload(item, devices, workersPerGpu, splitVideo, confidence) {
+    function upload(item, devices, workersPerGpu, splitVideo, confidence, areaLimits) {
         return new Promise(resolve => {
             const request = new XMLHttpRequest();
             display(item, 'uploading', 'Uploading', `0 B / ${formatSize(item.size)} · 0%`, 0);
@@ -701,6 +873,10 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
             if (workersPerGpu > 1) query.set('workers_per_gpu', workersPerGpu);
             if (splitVideo) query.set('split_video', '1');
             if (confidence !== undefined) query.set('conf', Number(confidence) / 100);
+            if (areaLimits.length) {
+                query.set('min_box_area', areaLimits[0] / 100);
+                query.set('max_box_area', areaLimits[1] / 100);
+            }
             request.open('POST', '/api/jobs?' + query.toString());
             request.setRequestHeader('Content-Type', 'application/octet-stream');
             request.responseType = 'json';
@@ -751,17 +927,20 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         const devices = deviceOptions.get(deviceSelect.value);
         const workersPerGpu = workerPicker.hidden ? 1 : Number(workerSelect.value);
         const confidence = confidenceSelect?.value;
+        const areaLimits = areaSliders.map(slider => slider.valueAsNumber);
         const splitVideo = batch.length === 1 && batch[0].kind === 'video' && devices.length * workersPerGpu > 1;
         uploading = true;
         deviceSelect.disabled = true;
         workerSelect.disabled = true;
         if (confidenceSelect) confidenceSelect.disabled = true;
+        if (areaPicker) areaPicker.disabled = true;
         batch.forEach(item => display(item, 'pending', 'Waiting to upload'));
-        for (const item of batch) await upload(item, devices, workersPerGpu, splitVideo, confidence);
+        for (const item of batch) await upload(item, devices, workersPerGpu, splitVideo, confidence, areaLimits);
         uploading = false;
         deviceSelect.disabled = false;
         workerSelect.disabled = false;
         if (confidenceSelect) confidenceSelect.disabled = false;
+        if (areaPicker) areaPicker.disabled = false;
         refreshSummary();
     });
     deviceSelect.addEventListener('change', () => {
@@ -800,6 +979,49 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
             } catch {
                 // The selected threshold still applies to this page.
             }
+        });
+    }
+    if (areaPicker && !document.body.hasAttribute('data-monitor')) {
+        const numbers = areaSliders.map(slider => document.getElementById(`${slider.id}-percent`));
+        const boxes = [document.querySelector('#minimum-box'), document.querySelector('#maximum-box')];
+
+        function showAreaLimits() {
+            areaSliders.forEach((slider, index) => {
+                const value = slider.valueAsNumber;
+                numbers[index].value = value;
+                slider.setAttribute('aria-valuetext', `${value}%`);
+                boxes[index].style.setProperty('--side', `${Math.sqrt(value / 100) * 100}%`);
+                boxes[index].hidden = value === 0;
+            });
+        }
+
+        function setAreaLimit(index, value) {
+            if (Number.isFinite(value)) {
+                const lower = index === 0 ? 0 : areaSliders[0].valueAsNumber;
+                const upper = index === 1 ? 100 : areaSliders[1].valueAsNumber;
+                areaSliders[index].value = Math.round(Math.max(lower, Math.min(upper, value)) * 10) / 10;
+            }
+            showAreaLimits();
+            try {
+                localStorage.setItem(areaStorageKey, JSON.stringify(areaSliders.map(slider => slider.valueAsNumber)));
+            } catch {
+                // The selected area still applies to this page.
+            }
+        }
+
+        try {
+            const saved = JSON.parse(localStorage.getItem(areaStorageKey));
+            if (Array.isArray(saved) && saved.length === 2 && saved.every(Number.isFinite) &&
+                0 <= saved[0] && saved[0] <= saved[1] && saved[1] <= 100) {
+                areaSliders.forEach((slider, index) => { slider.value = saved[index]; });
+            }
+        } catch {
+            // The defaults are available when browser storage is disabled.
+        }
+        showAreaLimits();
+        areaSliders.forEach((slider, index) => {
+            slider.addEventListener('input', () => setAreaLimit(index, slider.valueAsNumber));
+            numbers[index].addEventListener('change', () => setAreaLimit(index, numbers[index].valueAsNumber));
         });
     }
     if (!document.body.hasAttribute('data-monitor')) void loadDevices();
