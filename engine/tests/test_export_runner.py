@@ -71,6 +71,7 @@ def test_export_packages_the_demo_and_training_metadata(isolated_workspace, monk
 
     class Model:
         task = "detect"
+        names = {0: "Goalkeeper"}
 
         def __init__(self, weights):
             self.weights = Path(weights)
@@ -93,7 +94,12 @@ def test_export_packages_the_demo_and_training_metadata(isolated_workspace, monk
         metadata = json.loads(archive.read("model.json"))
         assert metadata["name"] == "Goalkeepers"
         assert metadata["task"] == "detect"
+        assert metadata["classes"] == {"0": "Goalkeeper"}
         assert metadata["training"] == [{"label": "Epochs", "value": 50}, {"label": "Batch size", "value": 16}]
         assert b"run_demo" in archive.read("demo_app.py")
+        assert b"create_inference_app" in archive.read("inference_server.py")
+        assert b"class RulesStore" in archive.read("deployment_rules.py")
+        assert archive.read("deployment_fonts/DejaVuSans.ttf").startswith(b"\x00\x01\x00\x00")
+        assert "deployment_fonts/LICENSE.txt" in archive.namelist()
         assert b'min_box_area' in archive.read("deployment_demo.py")
         assert b'id="timeline-template"' in archive.read("deployment_demo.html")

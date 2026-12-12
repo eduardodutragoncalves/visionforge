@@ -13,23 +13,33 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
+from ipaddress import ip_address
 from pathlib import Path
 from queue import Queue, SimpleQueue
 from shutil import copyfileobj, which
 from threading import Lock, Thread
 from time import sleep, time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
 import cv2
 import requests
-from flask import Flask, jsonify, render_template_string, request, send_from_directory
+from flask import Flask, abort, jsonify, render_template_string, request, send_from_directory
+
+if __package__:
+    from .deployment_rules import (BOX_SHAPES, DEFAULT_CONFIDENCE, FONT_DIR, LABEL_FONT_SIZE, LABEL_FONTS,
+                                   MAX_SETTINGS_BYTES, InferenceRules, Limits, RulesStore, box_area_ratios, detection_boxes,
+                                   filter_detections, fraction, plot_detections)
+else:
+    from deployment_rules import (BOX_SHAPES, DEFAULT_CONFIDENCE, FONT_DIR, LABEL_FONT_SIZE, LABEL_FONTS,
+                                  MAX_SETTINGS_BYTES, InferenceRules, Limits, RulesStore, box_area_ratios, detection_boxes,
+                                  filter_detections, fraction, plot_detections)
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"}
 MAX_WORKERS_PER_GPU = 16
-DEFAULT_CONFIDENCE = 0.25
+INFERENCE_RULES_VERSION = 2
 WRITE_QUEUE_FRAMES = 16
 GIB = 1024 ** 3
 # Free memory required before the cost of one worker has been measured on a GPU.
@@ -42,13 +52,7 @@ logger = logging.getLogger(__name__)
 
 
 def parse_confidence(value):
-    try:
-        confidence = float(value)
-    except (TypeError, ValueError):
-        confidence = math.nan
-    if not 0 <= confidence <= 1:
-        raise ValueError("Confidence must be a number from 0 to 1.")
-    return confidence
+    return fraction(value, "Confidence")
 
 
 @dataclass(frozen=True)
@@ -74,47 +78,40 @@ def supports_box_area(model_task):
     return model_task not in {"classify", "classification"}
 
 
-def plot_result(result, confidence, box_area):
+def plot_prediction(result, rules):
     probabilities = getattr(result, "probs", None)
     if probabilities is None:
-        boxes = getattr(result, "boxes", None)
-        if boxes is None:
-            boxes = getattr(result, "obb", None)
-        if boxes is None or not len(boxes):
-            return result.plot(), False
-
-        height, width = result.orig_shape
-        xyxy = boxes.xyxy
-        xyxy = xyxy.float() if hasattr(xyxy, "float") else xyxy.astype("float32", copy=False)
-        # Use the part of the box visible in the original image, before any resize for inference.
-        x = xyxy[:, (0, 2)].clip(0, width)
-        y = xyxy[:, (1, 3)].clip(0, height)
-        area = ((x[:, 1] - x[:, 0]) * (y[:, 1] - y[:, 0])) / (width * height)
-        keep = (boxes.conf >= confidence) & (area >= box_area.minimum) & (area <= box_area.maximum)
-        filtered = result[keep]
-        return filtered.plot(), bool(len(filtered))
+        filtered = filter_detections(result, rules)
+        return plot_detections(filtered, rules), detection_boxes(filtered)
 
     top_classes = probabilities.top5
     top_predictions = zip(top_classes, probabilities.top5conf.tolist(), strict=True)
-    labels = [f"{result.names[index]} {score:.2f}" for index, score in top_predictions if score >= confidence]
-    if len(labels) == len(top_classes):
-        return result.plot(), bool(labels)
-    if not labels:
-        return result.orig_img, False
+    selected = [(index, score) for index, score in top_predictions if score >= rules.defaults.confidence]
+    if len(selected) == len(top_classes):
+        return result.plot(), selected
+    if not selected:
+        return result.orig_img, selected
 
     from ultralytics.utils.plotting import Annotator
 
+    labels = [f"{result.names[index]} {score:.2f}" for index, score in selected]
     annotator = Annotator(result.orig_img.copy(), pil=True, example=result.names)
     inset = round(result.orig_shape[0] * 0.03)
     annotator.text((inset, inset), "\n".join(labels), box_color=(64, 64, 64, 128))
-    return annotator.result(), True
+    return annotator.result(), selected
 
 
-def annotate_image(runtime, source, output, confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA):
-    results = runtime.predict(source=str(source), verbose=False, conf=confidence, iou=0.7)
+def plot_result(result, confidence, box_area):
+    annotated, selected = plot_prediction(result, InferenceRules(Limits(confidence, box_area.minimum, box_area.maximum)))
+    return annotated, selected is not None and len(selected) > 0
+
+
+def annotate_image(runtime, source, output, confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA, rules=None):
+    rules = rules or InferenceRules(Limits(confidence, box_area.minimum, box_area.maximum))
+    results = runtime.predict(source=str(source), verbose=False, conf=rules.candidate_confidence, iou=0.7)
     if not results:
         raise RuntimeError("Inference returned no image result.")
-    annotated, _ = plot_result(results[0], confidence, box_area)
+    annotated, _ = plot_prediction(results[0], rules)
     if not cv2.imwrite(str(output), annotated):
         raise RuntimeError("Could not save the annotated image.")
 
@@ -150,15 +147,23 @@ def video_frames(capture, frame):
         yield frame
 
 
-def annotate_frame(runtime, frame, confidence, box_area):
-    results = runtime.predict(source=frame, verbose=False, conf=confidence, iou=0.7)
-    return plot_result(results[0], confidence, box_area) if results else (frame, False)
+def annotate_frame(runtime, frame, rules, iou=0.7, sample=None):
+    results = runtime.predict(source=frame, verbose=False, conf=rules.candidate_confidence, iou=iou)
+    if not results:
+        return frame, False
+    result = results[0]
+    annotated, selected = plot_prediction(result, rules)
+    if sample is not None:
+        sample.update(summarize_prediction(result, selected, rules))
+    return annotated, selected is not None and len(selected) > 0
 
 
-def annotated_frames(runtimes, frames, confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA):
+def annotated_frames(runtimes, frames, confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA, *, rules=None,
+                     iou=0.7, sample=None):
+    rules = rules or InferenceRules(Limits(confidence, box_area.minimum, box_area.maximum))
     if len(runtimes) == 1:
-        for frame in frames:
-            yield annotate_frame(runtimes[0], frame, confidence, box_area)
+        for index, frame in enumerate(frames):
+            yield annotate_frame(runtimes[0], frame, rules, iou, sample if index == 0 else None)
         return
 
     # A predictor is not thread-safe, so each task borrows one for a single frame.
@@ -169,7 +174,7 @@ def annotated_frames(runtimes, frames, confidence=DEFAULT_CONFIDENCE, box_area=D
     def work(frame):
         runtime = free.get()
         try:
-            return annotate_frame(runtime, frame, confidence, box_area)
+            return annotate_frame(runtime, frame, rules, iou)
         finally:
             free.put(runtime)
 
@@ -287,7 +292,8 @@ class BackgroundWriter:
             raise self.error
 
 
-def annotate_video(runtimes, source, output_base, update, confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA):
+def annotate_video(runtimes, source, output_base, update, confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA, *,
+                   rules=None, iou=0.7, sample=None):
     capture = cv2.VideoCapture(str(source))
     output = None
     writer = None
@@ -308,7 +314,9 @@ def annotate_video(runtimes, source, output_base, update, confidence=DEFAULT_CON
             writer, lambda frames: update(frames=frames, total_frames=total if total and frames <= total else None))
         ranges = []
         matched_frames = 0
-        for index, (annotated, matched) in enumerate(annotated_frames(runtimes, video_frames(capture, frame), confidence, box_area)):
+        frames_to_write = annotated_frames(runtimes, video_frames(capture, frame), confidence, box_area,
+                                           rules=rules, iou=iou, sample=sample)
+        for index, (annotated, matched) in enumerate(frames_to_write):
             if matched:
                 matched_frames += 1
                 # Ranges use zero-based indices and exclude the end frame.
@@ -509,8 +517,7 @@ class QueuedInference:
     job_id: str
     kind: str
     source: Path
-    confidence: float
-    box_area: BoxArea
+    rules: InferenceRules
     slots: tuple[tuple[str, int], ...]
     workers_per_gpu: int
     use_all: bool
@@ -547,7 +554,8 @@ class InferenceJobs:
                 response = requests.get(urljoin(self.server_url, "api/jobs"), timeout=min(self.timeout, 2))
                 if response.ok:
                     payload = response.json()
-                    if payload.get("status") == "ok" and payload.get("box_area_filter") is self.box_area_supported:
+                    if (payload.get("status") == "ok" and payload.get("box_area_filter") is self.box_area_supported
+                            and payload.get("inference_rules") == INFERENCE_RULES_VERSION):
                         devices = {device["id"]: device for device in payload.get("devices", [])}
                         max_workers = max(1, min(MAX_WORKERS_PER_GPU, int(payload.get("max_workers_per_gpu", 1))))
                         return True, devices, max_workers
@@ -556,13 +564,13 @@ class InferenceJobs:
         return False, self.runtimes.devices, MAX_WORKERS_PER_GPU
 
     def submit(self, filename, stream, selected_devices=None, split_video=False, workers_per_gpu=1,
-               confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA):
+               confidence=DEFAULT_CONFIDENCE, box_area=DEFAULT_BOX_AREA, *, rules=None, names=None):
         suffix = Path(filename).suffix.lower()
         if suffix not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
             raise ValueError("Unsupported file type.")
-        confidence = parse_confidence(confidence)
-        if box_area != DEFAULT_BOX_AREA and not self.box_area_supported:
-            raise ValueError("Bounding-box area limits require a model that predicts boxes.")
+        rules = rules or InferenceRules(Limits(parse_confidence(confidence), box_area.minimum, box_area.maximum))
+        defaults = rules.defaults
+        check_task_rules(rules, self.box_area_supported)
         kind = "video" if suffix in VIDEO_EXTENSIONS else "image"
         use_server, available_devices, max_workers = self.available_devices()
         selected = tuple(dict.fromkeys(selected_devices or ("auto",)))
@@ -600,13 +608,14 @@ class InferenceJobs:
                                           if (device, index) not in self.busy_slots)
             self.jobs[job_id] = {
                 "id": job_id, "status": "queued", "kind": kind, "frames": 0,
-                "filename": Path(filename).name, "size": size, "confidence": confidence,
+                "filename": Path(filename).name, "size": size, "confidence": defaults.confidence,
                 "total_frames": None, "message": "Upload complete. Waiting for inference.",
             }
             if self.box_area_supported:
-                self.jobs[job_id].update(min_box_area=box_area.minimum, max_box_area=box_area.maximum)
+                self.jobs[job_id].update(min_box_area=defaults.min_box_area, max_box_area=defaults.max_box_area,
+                                         class_rules=len(rules.classes), applied_filters=rules.applied_filters(names or {}))
             self.queue.append(QueuedInference(
-                job_id, kind, source, confidence, box_area, slots, workers_per_gpu, use_all, use_server))
+                job_id, kind, source, rules, slots, workers_per_gpu, use_all, use_server))
             self._dispatch()
         return self.snapshot([job_id])[job_id]
 
@@ -661,17 +670,19 @@ class InferenceJobs:
             else:
                 pool = self.runtimes
                 sample = first_frame(source) if kind == "video" else None
-                runtimes = pool.load(slots, sample, lambda message: update(message=message), job.confidence)
+                runtimes = pool.load(slots, sample, lambda message: update(message=message), job.rules.candidate_confidence)
                 update(devices=list(dict.fromkeys(str(runtime.device) for runtime in runtimes)), workers=len(runtimes))
+                defaults = job.rules.defaults
+                area = BoxArea(defaults.min_box_area, defaults.max_box_area)
                 if kind == "video":
                     update(message="Analyzing video frames." if len(runtimes) == len(slots) else
                            f"Analyzing video frames with {len(runtimes)} of {len(slots)} workers, "
                            "which is what the free GPU memory allows.")
-                    output = annotate_video(runtimes, source, output_base, update, job.confidence, job.box_area)
+                    output = annotate_video(runtimes, source, output_base, update, defaults.confidence, area, rules=job.rules)
                 else:
                     update(message="Analyzing image.")
                     output = output_base.with_suffix(".jpg")
-                    annotate_image(runtimes[0], source, output, job.confidence, job.box_area)
+                    annotate_image(runtimes[0], source, output, defaults.confidence, area, rules=job.rules)
                 update(devices=list(dict.fromkeys(str(runtime.device) for runtime in runtimes)))
             update(status="completed", finished_at=time(), output_url="/outputs/" + output.name, message="Annotated result ready.")
         except Exception as error:
@@ -693,14 +704,12 @@ class InferenceJobs:
         # A demo packaged with a separate inference server uses the same job API there.
         with requests.Session() as http:
             update(message="Sending the file to the inference server.")
-            with job.source.open("rb") as upload:
-                response = http.post(
-                    urljoin(self.server_url, "api/jobs"), data=upload,
-                    params={"filename": job.source.name, "device": devices, "split_video": int(split_video),
-                            "workers_per_gpu": job.workers_per_gpu, "conf": job.confidence,
-                            "min_box_area": job.box_area.minimum, "max_box_area": job.box_area.maximum},
-                    headers={"Content-Type": "application/octet-stream"}, timeout=self.timeout,
-                )
+            boundary = uuid4().hex
+            response = http.post(
+                urljoin(self.server_url, "api/jobs"), data=forwarded_job_body(job, boundary),
+                params={"device": devices, "split_video": int(split_video), "workers_per_gpu": job.workers_per_gpu},
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}, timeout=self.timeout,
+            )
             response.raise_for_status()
             url = urljoin(self.server_url, "api/jobs/" + response.json()["id"])
             while True:
@@ -727,14 +736,107 @@ class InferenceJobs:
             return output
 
 
-def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, timeout=15.0, *, model_task=None):
+def forwarded_job_body(job, boundary):
+    # Streaming multipart keeps large videos out of memory and carries the rules captured at submission.
+    yield f'--{boundary}\r\nContent-Disposition: form-data; name="inference_rules"\r\n\r\n'.encode()
+    yield json.dumps(job.rules.data(), separators=(",", ":")).encode()
+    yield (f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{job.source.name}"\r\n'
+           'Content-Type: application/octet-stream\r\n\r\n').encode()
+    with job.source.open("rb") as upload:
+        while chunk := upload.read(1024 * 1024):
+            yield chunk
+    yield f"\r\n--{boundary}--\r\n".encode()
+
+
+def check_task_rules(rules, box_area_supported):
+    defaults = rules.defaults
+    if not box_area_supported and (rules.classes or (defaults.min_box_area, defaults.max_box_area) != (0, 1)):
+        raise ValueError("Bounding-box area and class rules require a model that predicts boxes.")
+
+
+def requested_rules(fields, store, *, forwarded=False):
+    snapshot = fields.get("inference_rules") if forwarded else None
+    if snapshot is None:
+        rules, _ = store.read()
+    else:
+        if len(snapshot.encode()) > MAX_SETTINGS_BYTES:
+            raise ValueError("The inference settings are too large.")
+        rules = InferenceRules.parse(json.loads(snapshot))
+    return rules.with_defaults({
+        "confidence": fields.get("conf", request.args.get("conf")),
+        "min_box_area": fields.get("min_box_area", request.args.get("min_box_area")),
+        "max_box_area": fields.get("max_box_area", request.args.get("max_box_area")),
+    })
+
+
+def filter_names(rules, store):
+    if rules.classes:
+        try:
+            return store.names
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            logger.warning("Could not resolve the names of classes with applied filters", exc_info=True)
+    return {}
+
+
+def register_settings_routes(app, store, model_task):
+    def editable():
+        if urlsplit(request.host_url).hostname not in {"127.0.0.1", "localhost", "::1"}:
+            return False
+        try:
+            return ip_address(request.remote_addr).is_loopback and request.headers.get(
+                "Origin", request.host_url.rstrip("/")) == request.host_url.rstrip("/")
+        except ValueError:
+            return False
+
+    def describe(rules, saved):
+        names = store.names if supports_box_area(model_task) else {}
+        return jsonify(settings=rules.data(), saved=saved, editable=editable(),
+                       classes=[{"id": key, "name": names[key]} for key in sorted(names)], shapes=BOX_SHAPES,
+                       label_fonts=LABEL_FONTS)
+
+    @app.get("/fonts/<filename>")
+    def label_font(filename):
+        if not any(font["file"] == filename for font in LABEL_FONTS.values()):
+            abort(404)
+        return send_from_directory(FONT_DIR, filename, max_age=86400)
+
+    @app.get("/api/inference-settings")
+    def inference_settings():
+        try:
+            return describe(*store.read())
+        except (OSError, ValueError, RuntimeError):
+            logger.exception("Could not read inference settings")
+            return jsonify(error="Could not load the inference settings or model classes."), 500
+
+    @app.put("/api/inference-settings")
+    def save_inference_settings():
+        if not editable():
+            return jsonify(error="Open the demo on the inference server to edit its settings."), 403
+        if not request.is_json or request.content_length is None or request.content_length > MAX_SETTINGS_BYTES:
+            return jsonify(error="Send inference settings as a JSON object of up to 128 KB."), 400
+        try:
+            rules = InferenceRules.parse(request.get_json(silent=True), store.names)
+            check_task_rules(rules, supports_box_area(model_task))
+            store.write(rules)
+            return describe(rules, True)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        except (OSError, RuntimeError):
+            logger.exception("Could not save inference settings")
+            return jsonify(error="Could not save the inference settings in the deployment package."), 500
+
+
+def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, timeout=15.0, *, model_task=None,
+                        rules_store=None):
     jobs = InferenceJobs(uploads, outputs, make_runtimes, server_url, timeout, model_task)
+    store = rules_store or RulesStore(uploads.parent)
 
     @app.get("/api/jobs")
     def jobs_available():
         _, devices, max_workers = jobs.available_devices()
         return jsonify({"status": "ok", "devices": list(devices.values()), "max_workers_per_gpu": max_workers,
-                        "default_confidence": DEFAULT_CONFIDENCE, "box_area_filter": jobs.box_area_supported})
+                        "default_confidence": DEFAULT_CONFIDENCE, "box_area_filter": jobs.box_area_supported,
+                        "inference_rules": INFERENCE_RULES_VERSION})
 
     @app.post("/api/jobs")
     def upload_job():
@@ -754,12 +856,9 @@ def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, t
                     return jsonify({"error": "Choose an image or video to upload."}), 400
                 filename, stream = file.filename or "", file.stream
                 fields = request.form
-            confidence = fields.get("conf", request.args.get("conf", DEFAULT_CONFIDENCE))
-            area = BoxArea.parse(
-                fields.get("min_box_area", request.args.get("min_box_area", DEFAULT_BOX_AREA.minimum)),
-                fields.get("max_box_area", request.args.get("max_box_area", DEFAULT_BOX_AREA.maximum)),
-            )
-            job = jobs.submit(filename, stream, devices, split_video, workers_per_gpu, confidence, area)
+            rules = requested_rules(fields, store, forwarded=True)
+            job = jobs.submit(filename, stream, devices, split_video, workers_per_gpu,
+                              rules=rules, names=filter_names(rules, store))
         except ValueError as error:
             return jsonify({"error": str(error)}), 400
         except OSError as error:
@@ -783,7 +882,7 @@ def register_job_routes(app, uploads, outputs, make_runtimes, server_url=None, t
 
 
 def create_demo_app(package_dir, make_runtimes, *, api_url=None, server_url=None, timeout=15.0,
-                    model_task=None, model_details=None):
+                    model_task=None, model_details=None, rules_store=None):
     app = Flask(__name__)
     assets = package_dir / "assets"
     outputs = package_dir / "demo_outputs"
@@ -798,8 +897,10 @@ def create_demo_app(package_dir, make_runtimes, *, api_url=None, server_url=None
     if model_task:
         details["task"] = {"classify": "Classification", "detect": "Detection", "segment": "Segmentation",
                            "pose": "Pose estimation", "obb": "Oriented detection"}.get(model_task, model_task)
+    store = rules_store or RulesStore(package_dir)
+    register_settings_routes(app, store, model_task)
     register_job_routes(app, package_dir / "demo_uploads", outputs, make_runtimes, server_url, timeout,
-                        model_task=model_task)
+                        model_task=model_task, rules_store=store)
 
     @app.get("/")
     def home():
@@ -808,7 +909,8 @@ def create_demo_app(package_dir, make_runtimes, *, api_url=None, server_url=None
             TEMPLATE_PATH.read_text(encoding="utf-8"), logo=logo, api_url=api_url, monitor_only=monitor_only,
             image_extensions=sorted(IMAGE_EXTENSIONS), video_extensions=sorted(VIDEO_EXTENSIONS),
             default_confidence=round(DEFAULT_CONFIDENCE * 100),
-            box_area_supported=supports_box_area(model_task), model=details,
+            box_area_supported=supports_box_area(model_task), class_rules_enabled=supports_box_area(model_task),
+            prediction_server=server_url, model=details, label_fonts=LABEL_FONTS, label_font_size=LABEL_FONT_SIZE,
         ))
         response.headers["Cache-Control"] = "no-store"
         return response
@@ -820,6 +922,104 @@ def create_demo_app(package_dir, make_runtimes, *, api_url=None, server_url=None
     @app.get("/outputs/<path:filename>")
     def output_file(filename):
         return send_from_directory(outputs, filename)
+
+    return app
+
+
+def summarize_prediction(result, selected, rules):
+    if getattr(result, "probs", None) is not None:
+        return {"task": "classify", "predictions": [
+            {"class_id": int(index), "class_name": str(result.names[index]), "confidence": float(score)}
+            for index, score in selected
+        ]}
+
+    predictions = []
+    boxes = selected.cpu() if hasattr(selected, "cpu") else selected
+    areas = box_area_ratios(boxes, result.orig_shape).tolist() if boxes is not None and len(boxes) else []
+    for box, area in zip(boxes if boxes is not None else (), areas, strict=True):
+        class_id = int(box.cls.item())
+        prediction = {"class_id": class_id, "class_name": str(result.names[class_id]),
+                      "confidence": float(box.conf.item()), "bbox_xyxy": box.xyxy.reshape(4).tolist(),
+                      "box_area_ratio": float(area)}
+        if style := rules.classes.get(class_id, {}).get("box_style"):
+            prediction["box_style"] = style
+        predictions.append(prediction)
+    return {"task": "detect", "predictions": sorted(predictions, key=lambda item: item["confidence"], reverse=True)}
+
+
+def create_inference_app(package_dir, make_runtimes, get_runtime, model_task, *, rules_store=None):
+    """Serve the same detection rules from Run Locally and from exported inference servers."""
+    app = Flask(__name__)
+    started = time()
+    store = rules_store or RulesStore(package_dir, get_runtime)
+    uploads, outputs = package_dir / "server_uploads", package_dir / "server_outputs"
+    register_settings_routes(app, store, model_task)
+    register_job_routes(app, uploads, outputs, make_runtimes, model_task=model_task, rules_store=store)
+
+    @app.get("/")
+    def root():
+        return jsonify(service="visionforge-inference-server", status="ok", health_url="/health", predict_url="/predict")
+
+    @app.get("/health")
+    def health():
+        runtime = get_runtime()
+        return jsonify(status="ok", uptime_sec=round(time() - started, 3), model_path=str(runtime.model_path),
+                       backend=str(runtime.backend), device=str(runtime.device))
+
+    @app.get("/outputs/<path:filename>")
+    def output_file(filename):
+        return send_from_directory(outputs, filename)
+
+    @app.post("/predict")
+    def predict():
+        file = request.files.get("file")
+        if file is None or not file.filename:
+            return jsonify(status="error", error="Missing multipart file field `file`"), 400
+        suffix = Path(file.filename).suffix.lower()
+        if suffix not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
+            return jsonify(status="error", error=f"Unsupported extension: {suffix}"), 400
+        try:
+            fields = request.form.to_dict()
+            if fields.get("conf") == "":
+                fields.pop("conf")
+            rules = requested_rules(fields, store)
+            check_task_rules(rules, supports_box_area(model_task))
+            iou = fraction(request.form.get("iou") or 0.7, "IoU")
+        except ValueError as error:
+            return jsonify(status="error", error=str(error)), 400
+
+        job_id = uuid4().hex
+        uploaded = uploads / (job_id + suffix)
+        output_base = outputs / (job_id + "_pred")
+        started_at = time()
+        try:
+            file.save(uploaded)
+            if suffix in IMAGE_EXTENSIONS:
+                results = get_runtime().predict(source=str(uploaded), verbose=False, conf=rules.candidate_confidence, iou=iou)
+                if not results:
+                    raise RuntimeError("No inference result produced")
+                annotated, selected = plot_prediction(results[0], rules)
+                output = output_base.with_suffix(".jpg")
+                if not cv2.imwrite(str(output), annotated):
+                    raise RuntimeError("Could not save the annotated image.")
+                payload = {"source_type": "image", **summarize_prediction(results[0], selected, rules)}
+            else:
+                progress = {}
+                sample = {"task": "classify" if not supports_box_area(model_task) else "detect", "predictions": []}
+                output = annotate_video([get_runtime()], uploaded, output_base, lambda **data: progress.update(data),
+                                        rules=rules, iou=iou, sample=sample)
+                payload = {"source_type": "video", "frames_processed": progress["frames"], "timeline": progress["timeline"],
+                           **sample, "predictions": sample["predictions"][:10]}
+            return jsonify(status="ok", source_file=uploaded.name, output_file=output.name,
+                           output_url=f"/outputs/{output.name}", inference_ms=round((time() - started_at) * 1000, 2),
+                           applied_filters=rules.applied_filters(filter_names(rules, store)),
+                           **payload)
+        except Exception as error:
+            for partial in outputs.glob(output_base.name + ".*"):
+                partial.unlink(missing_ok=True)
+            return jsonify(status="error", error=str(error)), 500
+        finally:
+            uploaded.unlink(missing_ok=True)
 
     return app
 
@@ -853,5 +1053,5 @@ def run_demo(package_dir, model_task, backend_order, default_device):
         return DemoRuntimes(package_dir, model_task, backend_order, get_runtime, args.backend)
 
     app = create_demo_app(package_dir, make_runtimes, server_url=server_url, timeout=max(1, args.timeout),
-                          model_task=model_task)
+                          model_task=model_task, rules_store=RulesStore(package_dir, get_runtime))
     app.run(host=args.host, port=args.port, debug=False)

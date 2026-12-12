@@ -5,6 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>VisionForge Deployment Demo</title>
     <style>
+        {% if label_fonts is defined %}{% for font in label_fonts.values() %}
+        @font-face { font-family: "{{ font.name }}"; src: url("{{ url_for('label_font', filename=font.file) }}") format("truetype"); font-display: swap; }
+        {% endfor %}{% endif %}
         :root {
             color-scheme: light;
             font-family: "Segoe UI", system-ui, sans-serif;
@@ -116,6 +119,30 @@
         .area-number { display: flex; gap: 3px; align-items: center; font-size: .82rem; }
         .area-number input { width: 4.6em; min-height: 26px; padding: 2px 4px; font: inherit; color: #15233b; background: white; border: 1px solid var(--border); border-radius: 5px; }
         .area-control input[type="range"] { grid-column: 1 / -1; width: 100%; min-height: 24px; margin: 0; accent-color: var(--limit-color); }
+        .class-rules { margin-top: var(--gap); padding: 8px 11px 10px; border: 1px solid var(--border); border-radius: 8px; }
+        .class-rules summary { cursor: pointer; color: var(--accent); font-size: .9rem; font-weight: 700; }
+        .class-rules p { margin-top: 6px; }
+        .class-fields { padding: 0; margin: 10px 0 0; border: 0; min-width: 0; }
+        .class-fields label { font-size: .81rem; font-weight: 600; }
+        .class-fields select, .class-fields input:not([type="checkbox"]) { font: inherit; font-size: .84rem; color: inherit; border: 1px solid var(--border); border-radius: 5px; background: white; padding: 4px; width: 100%; min-height: 28px; }
+        .class-fields input[type="color"] { padding: 2px 4px; }
+        .rule-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 90px), 1fr)); gap: 5px 8px; margin-block: 8px; }
+        .rule-grid label { display: grid; align-content: start; gap: 3px; }
+        .rule-grid .check { display: flex; align-items: center; align-self: end; min-height: 28px; }
+        .rule-grid input::placeholder { color: var(--muted); }
+        .rule-visuals { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr)); gap: 8px 12px; margin-block: 8px; }
+        .rule-visuals .area-frame { width: 100%; max-width: none; }
+        .class-area-max { border: 2px solid #194bb9; background: #d7e7ff; }
+        .class-area-min { border: 2px dashed #106a63; background: #f1f8f7; }
+        .style-stage { display: grid; place-items: center; position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 5px; background: #e6edf7; }
+        .style-preview { position: relative; width: 60%; height: 60%; }
+        .style-outline { display: block; width: 100%; height: 100%; border: var(--stroke, 2px) solid var(--box-color, #2979ff); }
+        .style-outline[data-shape="ellipse"] { border-radius: 50%; }
+        .style-outline[data-shape="rounded"] { border-radius: 12%; }
+        .style-outline[data-shape="corners"] { mask: linear-gradient(#000 0 0) 0 0 / 26% 26% no-repeat, linear-gradient(#000 0 0) 100% 0 / 26% 26% no-repeat, linear-gradient(#000 0 0) 0 100% / 26% 26% no-repeat, linear-gradient(#000 0 0) 100% 100% / 26% 26% no-repeat; }
+        .style-preview-label { position: absolute; top: 0; left: 0; max-width: 130%; padding: .1em .14em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1; font-size: var(--label-size, .71rem); font-family: var(--label-font, inherit); color: var(--text-color, white); background: var(--box-color, #2979ff); }
+        .rule-status[data-error="true"] { color: #9f251f; }
+        .rule-status:empty { margin: 0; }
         .toolbar { display: flex; flex-wrap: wrap; gap: 7px 12px; justify-content: space-between; align-items: center; }
         .summary { color: var(--muted); font-size: .85rem; }
         .feedback { margin-top: 8px; color: #9f251f; font-size: .9rem; overflow-wrap: anywhere; }
@@ -135,7 +162,10 @@
         .file-name { font-size: .96rem; font-weight: 680; overflow-wrap: anywhere; }
         .file-meta { color: var(--muted); margin-top: 2px; font-size: .79rem; }
         .file-device { color: var(--accent); font-weight: 650; }
-        :is(.file-device, .file-confidence, .file-area):not(:empty)::before { content: " · "; color: var(--muted); }
+        :is(.file-device, .file-confidence, .file-area, .file-rules):not(:empty)::before { content: " · "; color: var(--muted); }
+        .applied-filters { margin-top: 6px; color: var(--muted); font-size: .8rem; }
+        .applied-filters summary { color: var(--accent); cursor: pointer; }
+        .applied-filters ul { display: grid; gap: 3px; margin: 4px 0 0; padding-inline-start: 20px; }
         .remove { background: none; border: 0; padding: 2px 0 2px 6px; color: var(--accent); }
         .file-status { display: flex; justify-content: space-between; gap: 6px; margin: 6px 0 4px; font-size: .84rem; }
         .phase { font-weight: 650; }
@@ -204,7 +234,7 @@
     </style>
 </head>
 {% set demo_address = request.host_url.rstrip('/') %}
-{% set prediction_address = api_url or 'http://127.0.0.1:8090' %}
+{% set prediction_address = api_url or prediction_server or 'http://127.0.0.1:8090' %}
 <body{% if monitor_only %} data-monitor{% endif %}>
 <main>
     <header class="page-header">
@@ -270,17 +300,17 @@
             {% if default_confidence is defined %}
             <div class="confidence-picker">
                 <div class="confidence-caption">
-                    <label for="confidence">Minimum confidence</label>
+                    <label for="confidence">Default minimum confidence</label>
                     <output id="confidence-value" for="confidence" aria-hidden="true">{{ default_confidence }}%</output>
                 </div>
-                <input type="range" id="confidence" min="0" max="100" step="1" value="{{ default_confidence }}"
+                <input type="range" id="confidence" min="0" max="100" step="0.1" value="{{ default_confidence }}"
                        aria-valuetext="{{ default_confidence }}%">
                 <div class="confidence-limits" aria-hidden="true"><span>0%</span><span>100%</span></div>
             </div>
             {% endif %}
             {% if box_area_supported %}
             <fieldset class="area-picker" id="area-picker" aria-describedby="area-hint">
-                <legend>Bounding-box area</legend>
+                <legend>Default bounding-box area</legend>
                 <p class="area-hint" id="area-hint">Keep boxes whose area is within this percentage of the full frame.</p>
                 <div class="area-layout">
                     <div class="area-frame" aria-hidden="true">
@@ -298,6 +328,44 @@
                     </div>
                 </div>
             </fieldset>
+            {% endif %}
+            {% if class_rules_enabled and not monitor_only %}
+            <details class="class-rules" id="class-rules">
+                <summary>Class rules and box styles</summary>
+                <p class="area-hint">Blank limits use the defaults above. Save settings to apply them in this demo and to API requests.</p>
+                <form id="inference-settings">
+                    <fieldset class="class-fields" id="class-fields" hidden>
+                        <label for="rule-class">Model class</label>
+                        <select id="rule-class"></select>
+                        <div class="rule-grid">
+                            <label>Confidence (%)<input name="confidence" type="number" min="0" max="100" step="any"></label>
+                            <label>Min. area (%)<input name="min_box_area" type="number" min="0" max="100" step="any"></label>
+                            <label>Max. area (%)<input name="max_box_area" type="number" min="0" max="100" step="any"></label>
+                        </div>
+                        <div class="rule-visuals">
+                            <div class="area-frame" aria-hidden="true"><span class="area-box class-area-max"></span><span class="area-box class-area-min"></span></div>
+                            <div class="style-stage" aria-hidden="true"><div class="style-preview"><span class="style-outline"></span><span class="style-preview-label"></span></div></div>
+                        </div>
+                        <label><input name="custom_style" type="checkbox"> Customize box style</label>
+                        <div class="rule-grid" id="style-fields" hidden>
+                            <label>Shape<select name="shape"></select></label>
+                            <label>Color<input name="color" type="color" value="#2979ff"></label>
+                            <label>Thickness (px)<input name="thickness" type="number" min="1" max="12" step="1" value="2" required></label>
+                            <label class="check"><input name="label" type="checkbox" checked> Show label</label>
+                        </div>
+                        {% if label_fonts is defined %}
+                        <div class="rule-grid" id="label-font-fields" hidden>
+                            <div><label for="rule-label-font">Label font</label><select id="rule-label-font" name="font_family"></select></div>
+                            <label>Label size (px)<input name="font_size" type="number" min="{{ label_font_size.minimum }}" max="{{ label_font_size.maximum }}" step="1" value="{{ label_font_size.default }}" required></label>
+                        </div>
+                        {% endif %}
+                    </fieldset>
+                    <div class="toolbar" id="settings-toolbar" hidden>
+                        <button type="submit" class="button secondary" id="save-settings">Save settings</button>
+                    </div>
+                    <p class="area-hint rule-status" id="rule-status" role="status"></p>
+                </form>
+            </details>
             {% endif %}
             <div class="toolbar">
                 <p class="summary" id="summary" role="status">No files selected</p>
@@ -356,10 +424,10 @@
                 <button class="button secondary" type="button" data-copy="server-command" aria-label="Copy server command">Copy</button>
                 {% endif %}
                 <pre><code id="prediction-commands">curl -f "{{ prediction_address }}/health"
-curl -f -F "file=@image.jpg" -F "conf=0.25" "{{ prediction_address }}/predict"</code></pre>
+curl -f -F "file=@image.jpg" "{{ prediction_address }}/predict"</code></pre>
                 <button class="button secondary" type="button" data-copy="prediction-commands" aria-label="Copy prediction commands">Copy</button>
-                <p>Send the file in the multipart field <code>file</code>. Optional <code>conf</code> and <code>iou</code> values tune confidence and overlap for detection models.</p>
-                <p>The JSON response includes <code>predictions</code> and the relative <code>output_url</code>. Detection results include <code>bbox_xyxy</code> in image pixels. Video predictions represent a sample, and the annotated output covers the processed video.</p>
+                <p>Send the file in the multipart field <code>file</code>. The API uses the saved settings. Optional <code>conf</code>, <code>min_box_area</code> and <code>max_box_area</code> override defaults for this request. Class rules take precedence. <code>iou</code> controls overlap suppression.</p>
+                <p>The JSON response includes <code>predictions</code>, <code>applied_filters</code> and the relative <code>output_url</code>. Detections include <code>bbox_xyxy</code> in image pixels, <code>box_area_ratio</code> as a fraction of the frame, and <code>box_style</code> for classes with custom styles. For videos, <code>predictions</code> represents the first frame and <code>timeline</code> covers the whole result.</p>
             </section>
 
             <section class="guide-card" aria-labelledby="python-heading">
@@ -398,7 +466,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
                 <button class="button secondary" type="button" data-copy="job-commands" aria-label="Copy job commands">Copy</button>
                 <p>Replace <code>JOB_ID</code> with the job ID and <code>/OUTPUT_PATH</code> with the returned <code>output_url</code> after completion. Stop polling when the job is <code>completed</code> or <code>failed</code>. Read <code>message</code> on failure.</p>
                 <p>Use <code>GET /api/jobs</code> to discover available devices and the worker limit. In the upload query, repeat <code>device</code> to select multiple available GPUs. Use <code>workers_per_gpu</code> for explicit CUDA devices and <code>split_video=1</code> to share a video across selected workers.</p>
-                <p>Completed video jobs include <code>timeline</code> with the frame rate, frame counts and matching ranges. Each range uses zero-based frame indices and excludes its end.</p>
+                <p>Each job records the filters used at submission in <code>applied_filters</code>. Completed video jobs also include <code>timeline</code> with the frame rate, frame counts and matching ranges. Each range uses zero-based frame indices and excludes its end.</p>
             </section>
         </div>
         <p class="guide-feedback" id="copy-feedback" role="status"></p>
@@ -410,10 +478,11 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         <div class="file-heading">
             <div>
                 <p class="file-name"></p>
-                <p class="file-meta"><span class="file-format"></span><span class="file-device"></span><span class="file-confidence"></span><span class="file-area"></span></p>
+                <p class="file-meta"><span class="file-format"></span><span class="file-device"></span><span class="file-confidence"></span><span class="file-area"></span><span class="file-rules"></span></p>
             </div>
             <button type="button" class="remove">Remove</button>
         </div>
+        <details class="applied-filters" hidden><summary>Applied class filters</summary><ul></ul></details>
         <div class="file-status">
             <span class="phase"></span>
             <span class="details"></span>
@@ -761,13 +830,41 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         result.hidden = false;
     }
 
+    function areaRange(filter) {
+        return `${formatPercent(filter.min_box_area)}–${formatPercent(filter.max_box_area)}`;
+    }
+
+    function classFilterText(filter) {
+        return `${filter.class_name} · box area ${areaRange(filter)} · confidence ≥${formatPercent(filter.confidence)}`;
+    }
+
+    function showClassFilters(item, filters, count) {
+        const summary = item.row.querySelector('.file-rules');
+        if (filters.length === 1) {
+            summary.textContent = classFilterText(filters[0]);
+        } else if (filters.length && !item.classFiltersShown) {
+            const details = item.row.querySelector('.applied-filters');
+            for (const filter of filters) {
+                const li = document.createElement('li');
+                li.textContent = classFilterText(filter);
+                details.querySelector('ul').append(li);
+            }
+            details.hidden = false;
+            item.classFiltersShown = true;
+        } else if (!filters.length) {
+            summary.textContent = count ? `${count} class ${count === 1 ? 'rule' : 'rules'}` : '';
+        }
+    }
+
     function applyJob(item, job) {
         item.job = job;
+        const defaultLabel = job.class_rules ? 'Default ' : '';
         item.row.querySelector('.file-device').textContent = formatJobDevices(job);
         item.row.querySelector('.file-confidence').textContent = typeof job.confidence === 'number'
-            ? `Confidence ${formatPercent(job.confidence)}` : '';
+            ? (defaultLabel ? 'Default confidence ' : 'Confidence ') + formatPercent(job.confidence) : '';
         item.row.querySelector('.file-area').textContent = typeof job.min_box_area === 'number'
-            ? `Box area ${formatPercent(job.min_box_area)}–${formatPercent(job.max_box_area)}` : '';
+            ? (defaultLabel ? 'Default box area ' : 'Box area ') + areaRange(job) : '';
+        showClassFilters(item, job.applied_filters?.classes ?? [], job.class_rules);
         if (!item.kind) updateFileDetails(item, job.filename || (job.kind === 'video' ? 'Video inference' : 'Image inference'), job.size, job.kind);
         if (job.status === 'completed') {
             const frames = job.frames ? `${job.frames.toLocaleString()} frames processed` : '';
@@ -967,7 +1064,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         };
         try {
             const saved = localStorage.getItem(confidenceStorageKey);
-            if (saved !== null && /^\d{1,3}$/.test(saved) && Number(saved) <= 100) confidenceSelect.value = saved;
+            if (saved !== null && /^\d{1,3}(?:\.\d)?$/.test(saved) && Number(saved) <= 100) confidenceSelect.value = saved;
         } catch {
             // The default is available when browser storage is disabled.
         }
@@ -1024,6 +1121,177 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
             numbers[index].addEventListener('change', () => setAreaLimit(index, numbers[index].valueAsNumber));
         });
     }
+
+    async function setupClassRules(form) {
+        const fields = form.elements;
+        const selectedClass = form.querySelector('#rule-class');
+        const classFields = form.querySelector('#class-fields');
+        const styleFields = form.querySelector('#style-fields');
+        const fontFields = form.querySelector('#label-font-fields');
+        const status = form.querySelector('#rule-status');
+        const save = form.querySelector('#save-settings');
+        const limits = ['confidence', 'min_box_area', 'max_box_area'];
+        const defaultStyle = {shape: 'rectangle', color: '#2979ff', thickness: 2, label: true};
+        const styles = ['shape', 'color', 'thickness', 'label'];
+        const fontKeys = ['font_family', 'font_size'];
+        let fonts = {};
+        if (fontFields) {
+            defaultStyle.font_family = 'sans';
+            defaultStyle.font_size = fields.namedItem('font_size').valueAsNumber;
+            styles.push(...fontKeys);
+        }
+        let rules = {};
+
+        function report(message, error = false) {
+            status.textContent = message;
+            status.dataset.error = error;
+        }
+
+        function defaults() {
+            return {
+                confidence: confidenceSelect.valueAsNumber / 100,
+                min_box_area: areaSliders[0].valueAsNumber / 100,
+                max_box_area: areaSliders[1].valueAsNumber / 100,
+            };
+        }
+
+        function preview() {
+            const rule = rules[selectedClass.value] || {};
+            const current = defaults();
+            for (const key of limits) fields.namedItem(key).placeholder = formatPercent(current[key]);
+            for (const [key, selector] of [['min_box_area', '.class-area-min'], ['max_box_area', '.class-area-max']]) {
+                const box = form.querySelector(selector);
+                const area = rule[key] ?? current[key];
+                box.style.setProperty('--side', `${Math.sqrt(area) * 100}%`);
+                box.hidden = area === 0;
+            }
+
+            const style = {...defaultStyle, ...rule.box_style};
+            const sample = form.querySelector('.style-preview');
+            sample.parentElement.hidden = !rule.box_style;
+            const label = sample.querySelector('.style-preview-label');
+            sample.querySelector('.style-outline').dataset.shape = style.shape;
+            sample.style.setProperty('--box-color', style.color);
+            sample.style.setProperty('--stroke', `${style.thickness}px`);
+            const [red, green, blue] = [1, 3, 5].map(index => parseInt(style.color.slice(index, index + 2), 16));
+            sample.style.setProperty('--text-color', red * 0.299 + green * 0.587 + blue * 0.114 > 145 ? '#0b172a' : '#fff');
+            label.textContent = selectedClass.selectedOptions[0]?.textContent ?? '';
+            label.hidden = !style.label;
+            if (fontFields) {
+                sample.style.setProperty('--label-size', `${style.font_size}px`);
+                sample.style.setProperty('--label-font', JSON.stringify(fonts[style.font_family].name));
+            }
+        }
+
+        function editClass() {
+            const rule = rules[selectedClass.value] || {};
+            for (const key of limits) {
+                fields.namedItem(key).value = key in rule ? Number((rule[key] * 100).toFixed(3)) : '';
+            }
+            fields.namedItem('custom_style').checked = Boolean(rule.box_style);
+            const style = {...defaultStyle, ...rule.box_style};
+            for (const key of styles) {
+                const field = fields.namedItem(key);
+                if (key === 'label') field.checked = style[key];
+                else field.value = style[key];
+                field.disabled = !rule.box_style || classFields.disabled || (fontKeys.includes(key) && !style.label);
+            }
+            styleFields.hidden = !rule.box_style;
+            if (fontFields) fontFields.hidden = !rule.box_style || !style.label;
+            preview();
+        }
+
+        function readClass() {
+            const rule = {};
+            for (const key of limits) {
+                const field = fields.namedItem(key);
+                if (field.value !== '' && field.validity.valid) rule[key] = field.valueAsNumber / 100;
+            }
+            if (fields.namedItem('custom_style').checked) {
+                const thickness = fields.namedItem('thickness');
+                rule.box_style = {
+                    shape: fields.namedItem('shape').value,
+                    color: fields.namedItem('color').value,
+                    thickness: thickness.validity.valid && thickness.value ? thickness.valueAsNumber : defaultStyle.thickness,
+                    label: fields.namedItem('label').checked,
+                };
+                if (fontFields) {
+                    const size = fields.namedItem('font_size');
+                    rule.box_style.font_family = fields.namedItem('font_family').value;
+                    rule.box_style.font_size = size.validity.valid && size.value ? size.valueAsNumber : defaultStyle.font_size;
+                }
+            }
+            if (Object.keys(rule).length) rules[selectedClass.value] = rule;
+            else delete rules[selectedClass.value];
+        }
+
+        function applySavedDefaults(values) {
+            confidenceSelect.value = values.confidence * 100;
+            areaSliders[0].value = values.min_box_area * 100;
+            areaSliders[1].value = values.max_box_area * 100;
+            for (const field of [confidenceSelect, ...areaSliders]) field.dispatchEvent(new Event('input'));
+        }
+
+        try {
+            const response = await fetch('/api/inference-settings', {cache: 'no-store'});
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error);
+            rules = data.settings.classes;
+            if (data.saved) applySavedDefaults(data.settings.defaults);
+            for (const {id, name} of data.classes) selectedClass.add(new Option(name, id));
+            for (const [value, name] of Object.entries(data.shapes)) fields.namedItem('shape').add(new Option(name, value));
+            if (fontFields) {
+                fonts = data.label_fonts;
+                for (const [value, font] of Object.entries(fonts)) fields.namedItem('font_family').add(new Option(font.name, value));
+            }
+            classFields.hidden = !data.classes.length;
+            classFields.disabled = !data.editable;
+            if (!data.editable) report('Open the demo on the inference server to edit settings.');
+            else if (!data.classes.length) report('The model did not report any box classes.');
+            form.querySelector('#settings-toolbar').hidden = !data.editable;
+            editClass();
+        } catch (error) {
+            report(error.message || 'Could not load inference settings.', true);
+            return;
+        }
+
+        selectedClass.addEventListener('change', editClass);
+        classFields.addEventListener('input', event => {
+            if (event.target === selectedClass) return;
+            readClass();
+            if (['custom_style', 'label'].includes(event.target.name)) editClass();
+            else preview();
+            report('Unsaved changes.');
+        });
+        for (const field of [confidenceSelect, ...areaSliders]) field.addEventListener('input', preview);
+        form.addEventListener('submit', async event => {
+            event.preventDefault();
+            if (uploading) {
+                report('Wait for the current uploads to finish before saving.', true);
+                return;
+            }
+            save.disabled = true;
+            classFields.disabled = true;
+            try {
+                const response = await fetch('/api/inference-settings', {
+                    method: 'PUT', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({defaults: defaults(), classes: rules}),
+                });
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.error);
+                rules = data.settings.classes;
+                report('Saved for the demo and inference API.');
+            } catch (error) {
+                report(error.message || 'Could not save inference settings.', true);
+            } finally {
+                save.disabled = false;
+                classFields.disabled = false;
+            }
+        });
+    }
+
+    const inferenceSettings = document.querySelector('#inference-settings');
+    if (inferenceSettings) void setupClassRules(inferenceSettings);
     if (!document.body.hasAttribute('data-monitor')) void loadDevices();
 
     const linkedJob = new URLSearchParams(window.location.search).get('job');

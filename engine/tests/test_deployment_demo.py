@@ -1,5 +1,6 @@
 """Check GPU worker reservation without requiring a CUDA device."""
 
+import json
 from io import BytesIO
 from queue import SimpleQueue
 from threading import Event, Lock
@@ -13,6 +14,7 @@ pytest.importorskip("flask")
 np = pytest.importorskip("numpy")
 
 from engine.runners import deployment_demo  # noqa: E402
+from engine.runners.deployment_rules import BoxStyle, InferenceRules, RulesStore, draw_label, draw_outline  # noqa: E402
 
 
 class DummyRuntimes:
@@ -46,7 +48,7 @@ def test_image_queue_spreads_workers_across_selected_gpus(tmp_path, monkeypatch)
     started = SimpleQueue()
     jobs = deployment_demo.InferenceJobs(tmp_path / "uploads", tmp_path / "outputs", DummyRuntimes)
 
-    def annotate(runtime, source, output, confidence, box_area):
+    def annotate(runtime, source, output, confidence, box_area, *, rules):
         started.put(runtime)
         assert gate.wait(5)
         output.write_text(f"{runtime.device}/{runtime.worker}/{confidence}")
@@ -79,7 +81,7 @@ def test_video_can_reserve_multiple_workers_on_one_gpu(tmp_path, monkeypatch):
     started = Event()
     jobs = deployment_demo.InferenceJobs(tmp_path / "uploads", tmp_path / "outputs", DummyRuntimes)
 
-    def annotate(runtimes, source, output, update, confidence, box_area):
+    def annotate(runtimes, source, output, update, confidence, box_area, *, rules):
         assert [(runtime.device, runtime.worker) for runtime in runtimes] == [("cuda:1", 0), ("cuda:1", 1)]
         started.set()
         assert gate.wait(5)
@@ -124,7 +126,7 @@ def test_invalid_confidence_is_rejected_before_upload(tmp_path, confidence):
 @pytest.mark.parametrize("fields,expected", [({}, 0.25), ({"conf": "0"}, 0), ({"conf": "1"}, 1)])
 def test_multipart_job_reports_filters(tmp_path, monkeypatch, fields, expected):
     app = deployment_demo.create_demo_app(tmp_path, DummyRuntimes)
-    monkeypatch.setattr(deployment_demo, "annotate_image", lambda runtime, source, output, confidence, box_area: None)
+    monkeypatch.setattr(deployment_demo, "annotate_image", lambda *args, **kwargs: None)
     with app.test_client() as client:
         assert client.get("/api/jobs").json["default_confidence"] == 0.25
         response = client.post("/api/jobs", data={"file": (BytesIO(b"image"), "frame.jpg"),
@@ -166,17 +168,20 @@ def test_classification_uses_confidence_without_box_area_controls(tmp_path):
 def test_forwarded_job_keeps_the_filters_and_timeline(tmp_path, monkeypatch):
     from flask import Flask, send_from_directory
 
-    outputs = tmp_path / "server_outputs"
+    outputs = tmp_path / "remote" / "server_outputs"
     server = Flask(__name__)
-    deployment_demo.register_job_routes(server, tmp_path / "server_uploads", outputs, DummyRuntimes)
+    deployment_demo.register_job_routes(server, outputs.parent / "server_uploads", outputs, DummyRuntimes)
+    stored = RulesStore(tmp_path)
+    stored.write(InferenceRules.parse({"classes": {"1": {"confidence": 0.4, "box_style": {"shape": "corners"}}}}))
     timeline = {"fps": 10, "frames": 2, "matched_frames": 1, "ranges": [[1, 2]]}
 
     @server.get("/outputs/<filename>")
     def download(filename):
         return send_from_directory(outputs, filename)
 
-    def annotate(runtimes, source, output, update, confidence, box_area):
+    def annotate(runtimes, source, output, update, confidence, box_area, *, rules):
         assert confidence == 0.7 and box_area == deployment_demo.BoxArea(0.05, 0.15)
+        assert rules.candidate_confidence == 0.4 and rules.classes[1]["box_style"]["shape"] == "corners"
         update(frames=2, total_frames=2, timeline=timeline)
         output = output.with_suffix(".mp4")
         output.write_bytes(b"annotated")
@@ -191,7 +196,8 @@ def test_forwarded_job_keeps_the_filters_and_timeline(tmp_path, monkeypatch):
     thread = Thread(target=http.serve_forever, daemon=True)
     thread.start()
     try:
-        app = deployment_demo.create_demo_app(tmp_path, DummyRuntimes, server_url=f"http://127.0.0.1:{http.server_port}")
+        app = deployment_demo.create_demo_app(tmp_path, DummyRuntimes, server_url=f"http://127.0.0.1:{http.server_port}",
+                                              rules_store=stored)
         with app.test_client() as client:
             queued = client.post("/api/jobs?filename=clip.mp4&conf=0.7&min_box_area=0.05&max_box_area=0.15",
                                  data=b"video", content_type="application/octet-stream")
@@ -204,6 +210,7 @@ def test_forwarded_job_keeps_the_filters_and_timeline(tmp_path, monkeypatch):
                 sleep(0.01)
             assert job["status"] == "completed", job
             assert job["timeline"] == timeline
+            assert job["applied_filters"]["classes"][0]["max_box_area"] == 0.15
             assert client.get(job["output_url"]).data == b"annotated"
     finally:
         http.shutdown()
@@ -224,6 +231,113 @@ def test_integration_guide_uses_the_current_demo_and_prediction_addresses(tmp_pa
         monitor = client.get("/?job=" + "a" * 32).get_data(as_text=True)
         assert "<body data-monitor>" in monitor
         assert "Back to demo" in monitor
+
+
+@pytest.mark.parametrize("shape,marked,clear", [
+    ("rectangle", (50, 20), (40, 40)), ("rounded", (50, 20), (20, 20)),
+    ("ellipse", (50, 20), (20, 20)), ("corners", (25, 20), (50, 20)),
+])
+def test_class_box_shapes_render_in_the_requested_color(shape, marked, clear):
+    image = np.zeros((100, 100, 3), np.uint8)
+    draw_outline(image, (20, 20, 80, 80), {"shape": shape, "color": "#ff0000", "thickness": 2})
+    assert image[marked[1], marked[0]].tolist() == [0, 0, 255]
+    assert not image[clear[1], clear[0]].any()
+
+
+def test_label_fonts_change_the_rendered_text_and_default_to_compact_size():
+    style = BoxStyle.parse({"shape": "ellipse"})
+    assert (style.font_family, style.font_size) == ("sans", 18)
+    boxes = (32, 100, 65, 130)
+    small, large, serif = (np.zeros((160, 360, 3), np.uint8) for _ in range(3))
+    for image, family, size in ((small, "sans", 12), (large, "sans", 30), (serif, "serif", 30)):
+        draw_label(image, boxes, "goleirão 0.75", (0, 216, 255), {"font_family": family, "font_size": size})
+    assert np.count_nonzero(large) > 3 * np.count_nonzero(small)
+    assert not np.array_equal(large, serif)
+    assert not large[100:].any(), "the label should sit above the box when space permits"
+    for invalid in ({"font_family": "unknown"}, {"font_size": 0}, {"font_size": 97}, {"font_size": True}):
+        with pytest.raises(ValueError, match="label font|Label size"):
+            BoxStyle.parse(invalid)
+
+
+def test_saved_class_rules_apply_to_the_demo_and_prediction_api(tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from ultralytics.engine.results import Results
+
+    names = {0: "Goalkeeper", 1: "Ball"}
+    (tmp_path / "model.json").write_text(json.dumps({"classes": names}), encoding="utf-8")
+    frame = np.zeros((100, 100, 3), np.uint8)
+    _, encoded = deployment_demo.cv2.imencode(".jpg", frame)
+    raw = torch.tensor([
+        [10, 10, 60, 30, 0.60, 0],  # 10%, allowed by the class's lower confidence.
+        [10, 10, 60, 40, 0.95, 0],  # 15%, above the class's maximum.
+        [10, 10, 30, 30, 0.95, 0],  # 4%, below the inherited minimum.
+        [20, 35, 60, 85, 0.85, 1],  # 20%, allowed by the class's higher maximum.
+        [20, 35, 40, 85, 0.85, 1],  # 10%, below the class's minimum.
+        [20, 35, 60, 85, 0.65, 1],  # 20%, below the inherited confidence.
+    ])
+    confidences = []
+
+    class Runtime:
+        device = "cpu"
+
+        def predict(self, source, conf, **kwargs):
+            confidences.append(conf)
+            return [Results(frame, "frame.jpg", names, boxes=raw[raw[:, 4] >= conf])]
+
+    class Runtimes(DummyRuntimes):
+        @classmethod
+        def get(cls, device, worker):
+            return Runtime()
+
+    demo = deployment_demo.create_demo_app(tmp_path, Runtimes, model_task="detect").test_client()
+    config = {
+        "defaults": {"confidence": 0.7, "min_box_area": 0.05, "max_box_area": 0.15},
+        "classes": {
+            "0": {"confidence": 0.4, "max_box_area": 0.12,
+                  "box_style": {"shape": "ellipse", "color": "#ff0000", "thickness": 3, "label": False,
+                                "font_family": "serif", "font_size": 16}},
+            "1": {"min_box_area": 0.15, "max_box_area": 0.35,
+                  "box_style": {"shape": "corners", "color": "#00ff00", "thickness": 3, "label": False,
+                                "font_family": "mono", "font_size": 24}},
+        },
+    }
+    assert demo.get("/api/inference-settings").json["classes"] == [{"id": key, "name": name} for key, name in names.items()]
+    fonts = demo.get("/api/inference-settings").json["label_fonts"]
+    assert demo.get("/fonts/" + fonts["serif"]["file"]).data.startswith(b"\x00\x01\x00\x00")
+    assert demo.put("/api/inference-settings", json=config, headers={"Origin": "https://other.invalid"}).status_code == 403
+    assert demo.put("/api/inference-settings", json={"classes": {"9": {"confidence": 0.3}}}).status_code == 400
+    saved = demo.put("/api/inference-settings", json=config)
+    assert saved.status_code == 200 and saved.json["settings"] == config
+
+    # A separate Flask app reads the persisted file rather than the demo's state.
+    api = deployment_demo.create_inference_app(tmp_path, Runtimes, Runtime, "detect").test_client()
+    result = api.post("/predict", data={"file": (BytesIO(encoded.tobytes()), "frame.jpg")})
+    assert result.status_code == 200, result.json
+    assert [(p["class_id"], p["box_style"]["shape"]) for p in result.json["predictions"]] == [(1, "corners"), (0, "ellipse")]
+    assert [(p["box_style"]["font_family"], p["box_style"]["font_size"]) for p in result.json["predictions"]] == [
+        ("mono", 24), ("serif", 16),
+    ]
+    assert [p["box_area_ratio"] for p in result.json["predictions"]] == pytest.approx([0.2, 0.1])
+    assert result.json["applied_filters"]["classes"][0] == {
+        "class_id": 0, "class_name": "Goalkeeper", "confidence": 0.4, "min_box_area": 0.05, "max_box_area": 0.12,
+    }
+    assert confidences == [0.4]
+    annotated = deployment_demo.cv2.imdecode(np.frombuffer(api.get(result.json["output_url"]).data, np.uint8), 1)
+    assert int(annotated[10, 35, 2]) > 150 and int(annotated[35, 24, 1]) > 150
+    upload = demo.post("/api/jobs", data={"file": (BytesIO(encoded.tobytes()), "frame.jpg")})
+    assert upload.status_code == 202 and upload.json["class_rules"] == 2
+    config["classes"]["0"]["max_box_area"] = 0.08
+    assert demo.put("/api/inference-settings", json=config).status_code == 200
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        job = demo.get(f"/api/jobs/{upload.json['id']}").json
+        if job["status"] in {"completed", "failed"}:
+            break
+        sleep(0.01)
+    assert job["status"] == "completed", job
+    assert job["applied_filters"] == result.json["applied_filters"]
+    assert demo.get(job["output_url"]).data == api.get(result.json["output_url"]).data
 
 
 class FrameRuntime:
@@ -315,19 +429,20 @@ def test_parallel_video_job_reports_ranges_for_the_boxes_actually_drawn(tmp_path
     class Runtime:
         def predict(self, source, **kwargs):
             index = round(int(source[0, 0, 0]) / 24)
-            width = 16 if index != 3 else 32
+            width = 20 if index != 3 else 20.01
             confidence = 0.8 if index in considered_matches or index == 3 else 0.6
-            boxes = torch.tensor([[0, 0, width, 19, confidence, 0]])
+            boxes = torch.tensor([[0, 0, width, 20, confidence, 0]])
             return [Results(source, "frame.jpg", {0: "example"}, boxes=boxes)]
 
     # Encode a detectable marker only into the frames actually plotted with a box.
     monkeypatch.setattr(Results, "plot", lambda self: np.full_like(self.orig_img, 230 if len(self.boxes) else 20))
     source = tmp_path / "clip.avi"
-    write_clip(source, 8, step=24)
+    write_clip(source, 8, size=(100, 100), step=24)
     updates = {}
+    rules = InferenceRules.parse({"defaults": {"confidence": 0.7}, "classes": {"0": {"max_box_area": 0.04}}})
     output = deployment_demo.annotate_video(
         [Runtime() for _ in range(3)], source, tmp_path / "out", lambda **values: updates.update(values),
-        confidence=0.7, box_area=deployment_demo.BoxArea(0.05, 0.15),
+        rules=rules,
     )
     assert updates["timeline"] == {"fps": 10, "frames": 8, "matched_frames": 4, "ranges": [[0, 2], [4, 5], [7, 8]]}
     capture = deployment_demo.cv2.VideoCapture(str(output))
@@ -414,7 +529,7 @@ def test_job_reports_the_workers_that_fit(tmp_path, monkeypatch):
     jobs = deployment_demo.InferenceJobs(tmp_path / "uploads", tmp_path / "outputs", lambda: pool)
     used = []
 
-    def annotate(runtimes, source, output, update, confidence, box_area):
+    def annotate(runtimes, source, output, update, confidence, box_area, *, rules):
         used.extend(runtimes)
         result = output.with_suffix(".mp4")
         result.write_bytes(b"annotated")
