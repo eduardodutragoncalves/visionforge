@@ -180,6 +180,18 @@
         .result { margin-top: 7px; display: flex; flex-direction: column; align-items: flex-start; gap: 7px; }
         .result img, .result video { display: block; max-width: 100%; max-height: min(49dvh, 640px); object-fit: contain; border-radius: 7px; background: #111b2b; }
         .result a { font-weight: 650; font-size: .87rem; }
+        .clip-export { align-self: stretch; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
+        .clip-export fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+        .clip-export legend { font-size: .9rem; font-weight: 700; }
+        .clip-export p { color: var(--muted); font-size: .8rem; margin-top: 4px; }
+        .clip-export [data-error="true"] { color: #9f251f; }
+        .clip-options { display: flex; flex-wrap: wrap; gap: 6px 16px; max-height: 9rem; overflow-y: auto; margin-top: 8px; }
+        .clip-options label { display: inline-flex; align-items: baseline; gap: 5px; font-size: .84rem; overflow-wrap: anywhere; }
+        .clip-options input { accent-color: var(--accent); }
+        .clip-format { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 10px; font-size: .84rem; }
+        .clip-format select { max-width: 100%; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: white; color: inherit; }
+        .clip-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 8px; }
+        .clip-export .clip-status:empty { margin: 0; }
         .timeline { align-self: stretch; display: grid; gap: 4px; padding: 7px 0 2px; }
         .timeline-caption, .timeline-times { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; font-size: .8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
         .timeline-caption strong { color: #15233b; }
@@ -467,6 +479,7 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
                 <p>Replace <code>JOB_ID</code> with the job ID and <code>/OUTPUT_PATH</code> with the returned <code>output_url</code> after completion. Stop polling when the job is <code>completed</code> or <code>failed</code>. Read <code>message</code> on failure.</p>
                 <p>Use <code>GET /api/jobs</code> to discover available devices and the worker limit. In the upload query, repeat <code>device</code> to select multiple available GPUs. Use <code>workers_per_gpu</code> for explicit CUDA devices and <code>split_video=1</code> to share a video across selected workers.</p>
                 <p>Each job records the filters used at submission in <code>applied_filters</code>. Completed video jobs also include <code>timeline</code> with the frame rate, frame counts and matching ranges. Each range uses zero-based frame indices and excludes its end.</p>
+                <p>When a video lists <code>clip_classes</code>, send <code>{"class_ids":[0,1],"format":"images"}</code> to <code>POST /api/jobs/JOB_ID/clips</code> and poll <code>GET /api/jobs/JOB_ID/clips/EXPORT_ID</code>. Use <code>video</code> for an unannotated clip or <code>yolo</code> for images and YOLO box labels when <code>clip_yolo</code> is available.</p>
             </section>
         </div>
         <p class="guide-feedback" id="copy-feedback" role="status"></p>
@@ -498,6 +511,30 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         <div class="timeline-track"><canvas aria-hidden="true"></canvas><input type="range" min="0" value="0" step="1"></div>
         <div class="timeline-times"><output></output><span class="timeline-duration"></span></div>
     </div>
+</template>
+
+<template id="clip-export-template">
+    <form class="clip-export">
+        <fieldset>
+            <legend>Export original frames by class</legend>
+            <p>Keep each frame that matches any selected class. Video clips have no annotations or audio.</p>
+            <p class="clip-select-all" hidden><label><input type="checkbox"> Select all classes</label></p>
+            <div class="clip-options"></div>
+            <label class="clip-format">Export format
+                <select>
+                    <option value="video">Unannotated video</option>
+                    <option value="images">Images (ZIP)</option>
+                    <option value="yolo">Images + YOLO labels (ZIP)</option>
+                </select>
+            </label>
+            <p class="clip-yolo-note" hidden>YOLO box labels are unavailable for this inference.</p>
+        </fieldset>
+        <div class="clip-actions">
+            <button type="submit" class="button secondary" disabled>Generate clip</button>
+            <a hidden>Download unannotated clip</a>
+        </div>
+        <p class="clip-status" role="status"></p>
+    </form>
 </template>
 
 <script>
@@ -801,6 +838,98 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         }).observe(track);
     }
 
+    function addClipExport(result, item) {
+        if (item.job.clip_error) {
+            const message = document.createElement('p');
+            message.className = 'feedback';
+            message.textContent = item.job.clip_error;
+            result.append(message);
+        }
+        const classes = item.job.clip_classes;
+        if (!classes?.length) return;
+
+        const form = document.querySelector('#clip-export-template').content.firstElementChild.cloneNode(true);
+        const options = form.querySelector('.clip-options');
+        const all = form.querySelector('.clip-select-all input');
+        const format = form.querySelector('select');
+        const yolo = format.querySelector('[value="yolo"]');
+        const fields = form.querySelector('fieldset');
+        const button = form.querySelector('button');
+        const status = form.querySelector('.clip-status');
+        const link = form.querySelector('a');
+        const selection = () => Array.from(options.querySelectorAll('input:checked'), input => Number(input.value));
+        yolo.disabled = !item.job.clip_yolo;
+        form.querySelector('.clip-yolo-note').hidden = !yolo.disabled;
+        all.closest('p').hidden = classes.length <= 1;
+        for (const entry of classes) {
+            const label = document.createElement('label');
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.value = entry.class_id;
+            label.append(checkbox, `${entry.class_name} (${entry.matched_frames.toLocaleString()})`);
+            options.append(label);
+        }
+        function updateSelection() {
+            const count = selection().length;
+            all.checked = count === classes.length;
+            all.indeterminate = count > 0 && count < classes.length;
+            button.disabled = !count;
+            button.textContent = format.value === 'video' ? 'Generate clip' : 'Generate ZIP';
+            link.hidden = true;
+            status.textContent = '';
+        }
+        options.addEventListener('change', updateSelection);
+        format.addEventListener('change', updateSelection);
+        all.addEventListener('change', () => {
+            for (const checkbox of options.querySelectorAll('input')) checkbox.checked = all.checked;
+            updateSelection();
+        });
+
+        async function requestClip(url, init) {
+            const response = await fetch(url, init);
+            const clip = await response.json();
+            if (!response.ok) throw new Error(clip.error || 'Could not generate the clip.');
+            return clip;
+        }
+
+        form.addEventListener('submit', async event => {
+            event.preventDefault();
+            const classIds = selection();
+            if (!classIds.length || fields.disabled) return;
+            const mode = format.value;
+            const isVideo = mode === 'video';
+            button.disabled = true;
+            fields.disabled = true;
+            link.hidden = true;
+            status.dataset.error = 'false';
+            status.textContent = 'Preparing export…';
+            const endpoint = `/api/jobs/${item.jobId}/clips`;
+            try {
+                let clip = await requestClip(endpoint, {method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({class_ids: classIds, format: mode})});
+                while (clip.status === 'queued' || clip.status === 'processing') {
+                    status.textContent = clip.status === 'queued' ? 'Preparing export…' :
+                        `Exporting ${clip.frames.toLocaleString()} / ${clip.total_frames.toLocaleString()} ${isVideo ? 'frames' : 'images'}…`;
+                    await new Promise(resolve => setTimeout(resolve, 750));
+                    clip = await requestClip(`${endpoint}/${clip.id}`);
+                }
+                if (clip.status !== 'completed') throw new Error(clip.message || 'Could not export the selected frames.');
+                link.href = clip.download_url || clip.output_url;
+                link.download = '';
+                link.textContent = {video: 'Download unannotated clip', images: 'Download images ZIP', yolo: 'Download YOLO ZIP'}[mode];
+                link.hidden = false;
+                status.textContent = `${clip.frames.toLocaleString()} ${isVideo ? 'frames in the clip' : 'images in the ZIP'}.`;
+            } catch (error) {
+                status.dataset.error = 'true';
+                status.textContent = error.message || 'Could not export the selected frames.';
+            } finally {
+                fields.disabled = false;
+                button.disabled = !selection().length;
+            }
+        });
+        result.append(form);
+    }
+
     function showResult(item, url) {
         const result = item.row.querySelector('.result');
         const suffix = url.slice(url.lastIndexOf('.'));
@@ -826,7 +955,10 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
             }
             result.append(preview);
         }
-        if (item.kind === 'video' && item.job.timeline?.frames) addTimeline(result, item, preview);
+        if (item.kind === 'video') {
+            if (item.job.timeline?.frames) addTimeline(result, item, preview);
+            addClipExport(result, item);
+        }
         result.hidden = false;
     }
 
@@ -1301,6 +1433,20 @@ curl -f -O "{{ demo_address }}/OUTPUT_PATH"</code></pre>
         display(item, 'restoring', 'Checking inference status');
     }
     if (restoredJobs.size) startPolling();
+
+    async function loadRetainedResults() {
+        try {
+            const response = await fetch('/api/jobs/results', {cache: 'no-store'});
+            if (!response.ok) return;
+            for (const job of await response.json()) {
+                if (Array.from(entries).some(item => item.jobId === job.id)) continue;
+                applyJob(createEntry({jobId: job.id, name: job.filename, size: job.size, kind: job.kind}), job);
+            }
+        } catch {
+            // Saved results can still be reopened by their individual job links.
+        }
+    }
+    if (!document.body.hasAttribute('data-monitor')) void loadRetainedResults();
 </script>
 </body>
 </html>

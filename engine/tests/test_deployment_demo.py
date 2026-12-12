@@ -2,10 +2,12 @@
 
 import json
 from io import BytesIO
+from pathlib import Path
 from queue import SimpleQueue
 from threading import Event, Lock
 from time import monotonic, sleep
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 import pytest
 
@@ -81,7 +83,7 @@ def test_video_can_reserve_multiple_workers_on_one_gpu(tmp_path, monkeypatch):
     started = Event()
     jobs = deployment_demo.InferenceJobs(tmp_path / "uploads", tmp_path / "outputs", DummyRuntimes)
 
-    def annotate(runtimes, source, output, update, confidence, box_area, *, rules):
+    def annotate(runtimes, source, output, update, confidence, box_area, *, rules, annotations_path):
         assert [(runtime.device, runtime.worker) for runtime in runtimes] == [("cuda:1", 0), ("cuda:1", 1)]
         started.set()
         assert gate.wait(5)
@@ -179,10 +181,12 @@ def test_forwarded_job_keeps_the_filters_and_timeline(tmp_path, monkeypatch):
     def download(filename):
         return send_from_directory(outputs, filename)
 
-    def annotate(runtimes, source, output, update, confidence, box_area, *, rules):
+    def annotate(runtimes, source, output, update, confidence, box_area, *, rules, annotations_path):
         assert confidence == 0.7 and box_area == deployment_demo.BoxArea(0.05, 0.15)
         assert rules.candidate_confidence == 0.4 and rules.classes[1]["box_style"]["shape"] == "corners"
-        update(frames=2, total_frames=2, timeline=timeline)
+        update(frames=2, total_frames=2, timeline=timeline,
+               class_index=[{"class_id": 1, "class_name": "Goalkeeper", "ranges": [[1, 2]]}])
+        annotations_path.write_text(json.dumps({"frame": 1, "boxes": [[1, 0.25, 0.25, 0.5, 0.5]]}) + "\n")
         output = output.with_suffix(".mp4")
         output.write_bytes(b"annotated")
         return output
@@ -212,6 +216,12 @@ def test_forwarded_job_keeps_the_filters_and_timeline(tmp_path, monkeypatch):
             assert job["timeline"] == timeline
             assert job["applied_filters"]["classes"][0]["max_box_area"] == 0.15
             assert client.get(job["output_url"]).data == b"annotated"
+            assert job["clip_classes"] == [{"class_id": 1, "class_name": "Goalkeeper", "matched_frames": 1}]
+            assert job["clip_yolo"] is True
+            assert not list((outputs.parent / "server_uploads").glob("*.mp4"))
+            assert (tmp_path / "demo_uploads" / f"{job['id']}.mp4").read_bytes() == b"video"
+            annotations = client.get(f"/api/jobs/{job['id']}/class-index/annotations")
+            assert json.loads(annotations.data) == {"frame": 1, "boxes": [[1, 0.25, 0.25, 0.5, 0.5]]}
     finally:
         http.shutdown()
         thread.join()
@@ -371,7 +381,7 @@ def test_parallel_frames_keep_order_and_share_every_runtime():
     runtimes = [FrameRuntime() for _ in range(4)]
     frames = [np.full((2, 2, 3), index, np.uint8) for index in range(50)]
     result = list(deployment_demo.annotated_frames(runtimes, iter(frames), confidence=0.81))
-    assert [int(frame[0, 0, 0]) for frame, _ in result] == list(range(50))
+    assert [int(frame[0, 0, 0]) for frame, _, _ in result] == list(range(50))
     assert sum(runtime.calls for runtime in runtimes) == 50
     assert all(runtime.calls for runtime in runtimes)
     assert all(runtime.confidences == {0.81} for runtime in runtimes)
@@ -445,12 +455,128 @@ def test_parallel_video_job_reports_ranges_for_the_boxes_actually_drawn(tmp_path
         rules=rules,
     )
     assert updates["timeline"] == {"fps": 10, "frames": 8, "matched_frames": 4, "ranges": [[0, 2], [4, 5], [7, 8]]}
+    assert updates["class_index"] == [{"class_id": 0, "class_name": "example", "ranges": [[0, 2], [4, 5], [7, 8]]}]
     capture = deployment_demo.cv2.VideoCapture(str(output))
     try:
         encoded = [capture.read()[1] for _ in range(8)]
         assert {index for index, frame in enumerate(encoded) if frame.mean() > 100} == considered_matches
     finally:
         capture.release()
+
+
+def test_saved_clip_uses_original_frames_once_in_source_order(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from ultralytics.engine.results import Results
+
+    names = {0: "Goalkeeper", 1: "Referee", 2: "Bottle"}
+
+    class Runtime:
+        device = "cpu"
+
+        def predict(self, source, **kwargs):
+            index = round(int(source[0, 0, 0]) / 24)
+            boxes = []
+            if index in {1, 2, 4}:
+                boxes.append([0, 0, 20, 20, 0.8, 0])
+            if index in {2, 5, 7}:
+                boxes.append([-5, 10, 40 if index == 7 else 20, 30, 0.85, 1])
+            if index in {0, 6}:
+                boxes.append([0, 0, 20, 20, 0.6 if index == 6 else 0.85, 2])
+            return [Results(source, "frame.jpg", names, boxes=torch.tensor(boxes).reshape(-1, 6))]
+
+    class Runtimes(DummyRuntimes):
+        @classmethod
+        def get(cls, device, worker):
+            return Runtime()
+
+    monkeypatch.setattr(Results, "plot", lambda self: np.full_like(self.orig_img, 230))
+    (tmp_path / "model.json").write_text(json.dumps({"classes": names}), encoding="utf-8")
+    clip = tmp_path / "input.avi"
+    write_clip(clip, 8, size=(100, 100), step=24)
+
+    def wait_for(client, path):
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            result = client.get(path).json
+            if result["status"] in {"completed", "failed"}:
+                assert result["status"] == "completed", result
+                return result
+            sleep(0.01)
+        pytest.fail(f"Job did not complete: {path}")
+
+    def first_pixels(payload, suffix):
+        path = tmp_path / ("downloaded" + suffix)
+        path.write_bytes(payload)
+        capture = deployment_demo.cv2.VideoCapture(str(path))
+        values = []
+        try:
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    return values
+                values.append(round(float(frame.mean()) / 24))
+        finally:
+            capture.release()
+
+    app = deployment_demo.create_demo_app(tmp_path, Runtimes, model_task="detect")
+    with app.test_client() as client:
+        settings = {"defaults": {"confidence": 0.7}, "classes": {"1": {"max_box_area": 0.04}}}
+        assert client.put("/api/inference-settings", json=settings).status_code == 200
+        submitted = client.post("/api/jobs", data={"file": (BytesIO(clip.read_bytes()), "input.avi")})
+        assert submitted.status_code == 202
+        location = f"/api/jobs/{submitted.json['id']}"
+        job = wait_for(client, location)
+        assert [(item["class_name"], item["matched_frames"]) for item in job["clip_classes"]] == [
+            ("Goalkeeper", 3), ("Referee", 2), ("Bottle", 1),
+        ]
+        assert job["timeline"]["matched_frames"] == 5
+        assert job["clip_yolo"] is True
+        annotated = first_pixels(client.get(job["output_url"]).data, Path(job["output_url"]).suffix)
+        assert len(annotated) == 8 and min(annotated) >= 9
+
+    # A new demo instance can list and export the saved video after the original process has closed.
+    app = deployment_demo.create_demo_app(tmp_path, Runtimes, model_task="detect")
+    with app.test_client() as client:
+        assert client.get("/api/jobs/results").json[0]["id"] == job["id"]
+        assert client.get("/api/jobs/results", base_url="http://other.invalid").status_code == 403
+        assert client.post(location + "/clips", json={"class_ids": []}).status_code == 400
+        assert client.post(location + "/clips", json={"class_ids": [9]}).status_code == 400
+        query = client.post(location + "/clips", json={"class_ids": [1, 0, 1]})
+        assert query.status_code == 202
+        exported = wait_for(client, f"{location}/clips/{query.json['id']}")
+        assert exported["frames"] == 4
+        suffix = Path(exported["output_url"]).suffix
+        download = client.get(exported["download_url"])
+        assert download.headers["Content-Disposition"] == f"attachment; filename=input-selected-frames{suffix}"
+        assert first_pixels(download.data, suffix) == [1, 2, 4, 5]
+        repeated = client.post(location + "/clips", json={"class_ids": [0, 1]})
+        assert repeated.status_code == 200 and repeated.json["output_url"] == exported["output_url"]
+
+        def download_archive(mode, selected):
+            response = client.post(location + "/clips", json={"class_ids": selected, "format": mode})
+            assert response.status_code == 202
+            archive = wait_for(client, f"{location}/clips/{response.json['id']}")
+            downloaded = client.get(archive["download_url"])
+            assert downloaded.headers["Content-Disposition"] == f"attachment; filename=input-{mode}.zip"
+            return ZipFile(BytesIO(downloaded.data))
+
+        with download_archive("images", [0, 1]) as archive:
+            image_names = [f"images/frame_{index:08d}.jpg" for index in (2, 3, 5, 6)]
+            assert archive.namelist() == image_names
+            images = [deployment_demo.cv2.imdecode(np.frombuffer(archive.read(name), np.uint8), 1) for name in image_names]
+            assert [round(float(image.mean()) / 24) for image in images] == [1, 2, 4, 5]
+        with download_archive("yolo", [2, 1]) as archive:
+            assert archive.read("classes.txt").decode().splitlines() == ["Referee", "Bottle"]
+            assert [name for name in archive.namelist() if name.startswith("images/")] == [
+                f"images/frame_{index:08d}.jpg" for index in (1, 3, 6)
+            ]
+            assert archive.read("labels/frame_00000001.txt") == b"1 0.10000000 0.10000000 0.20000000 0.20000000\n"
+            assert archive.read("labels/frame_00000003.txt") == b"0 0.10000000 0.20000000 0.20000000 0.20000000\n"
+            assert archive.read("labels/frame_00000006.txt") == archive.read("labels/frame_00000003.txt")
+        (tmp_path / "demo_uploads" / (job["id"] + ".detections.jsonl")).unlink()
+        assert client.post(location + "/clips", json={"class_ids": [0], "format": "yolo"}).status_code == 400
+        assert client.post(location + "/clips", json={"class_ids": [0, 1], "format": "images"}).status_code == 200
 
 
 def test_video_reports_encoder_failure(tmp_path, monkeypatch):
@@ -529,7 +655,7 @@ def test_job_reports_the_workers_that_fit(tmp_path, monkeypatch):
     jobs = deployment_demo.InferenceJobs(tmp_path / "uploads", tmp_path / "outputs", lambda: pool)
     used = []
 
-    def annotate(runtimes, source, output, update, confidence, box_area, *, rules):
+    def annotate(runtimes, source, output, update, confidence, box_area, *, rules, annotations_path):
         used.extend(runtimes)
         result = output.with_suffix(".mp4")
         result.write_bytes(b"annotated")

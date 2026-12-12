@@ -99,6 +99,7 @@ def test_export_packages_the_demo_and_training_metadata(isolated_workspace, monk
         assert b"run_demo" in archive.read("demo_app.py")
         assert b"create_inference_app" in archive.read("inference_server.py")
         assert b"class RulesStore" in archive.read("deployment_rules.py")
+        assert b"class ClipExports" in archive.read("deployment_clips.py")
         assert archive.read("deployment_fonts/DejaVuSans.ttf").startswith(b"\x00\x01\x00\x00")
         assert "deployment_fonts/LICENSE.txt" in archive.namelist()
         assert b'min_box_area' in archive.read("deployment_demo.py")

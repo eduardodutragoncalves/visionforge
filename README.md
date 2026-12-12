@@ -39,6 +39,8 @@ The workflow is local by default. Use your own CPU or GPU, rent compute on Runpo
 
 In **Ingest**, import mixed folders or multiple videos. Frame extraction uses the chosen interval for each video, and import errors are reported alongside successful files. For detection, **Review suggestions** opens model-assisted annotations for review. **Use model classes** preserves matching annotations and checks for incompatible classes in use. The Football detector provides ball, goalkeeper, player and referee classes.
 
+To reuse detections from a demo video, select the classes and export **Images + YOLO labels (ZIP)**. In a new or existing **Object Detection** project, open **Dataset → Ingest → Labeled archive**, select the ZIP, then inspect the archive and review the class mapping before importing. The import adds images and boxes to the project and skips exact image duplicates. Review the imported predictions in **Labeling** before using them for training.
+
 ![Labeling workspace with bounding boxes around soccer players and the ball, plus annotation progress](docs/screenshots/labeling.png)
 
 ### Train locally or use cloud GPUs

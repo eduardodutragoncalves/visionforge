@@ -601,7 +601,7 @@ def _build_readme(
         "- `inference_server.py` (HTTP inference endpoint)\n"
         "- `integration_example.py` (example script for image/video inference)\n"
         "- `demo_app.py` (web UI for image/video batches and inference progress)\n"
-        "- `deployment_demo.py`, `deployment_demo.html`, `deployment_rules.py` (demo, inference API and saved rules)\n"
+        "- `deployment_demo.py`, `deployment_demo.html`, `deployment_rules.py`, `deployment_clips.py` (demo, inference API and clip exports)\n"
         "- `deployment_fonts/` (fonts for detection labels and their license)\n"
         "- `model.json` (model and recorded training details)\n"
         "- `requirements.runtime.txt` (runtime deps for Conda/Docker)\n"
@@ -1483,7 +1483,7 @@ def _write_runner_scripts(package_dir: Path, model_filename: str, target_id: str
     )
     example_py.write_text(example_content, encoding="utf-8")
 
-    for filename in ("deployment_demo.py", "deployment_demo.html", "deployment_rules.py"):
+    for filename in ("deployment_demo.py", "deployment_demo.html", "deployment_rules.py", "deployment_clips.py"):
         shutil.copyfile(Path(__file__).with_name(filename), package_dir / filename)
     shutil.copytree(Path(__file__).with_name("deployment_fonts"), package_dir / "deployment_fonts", dirs_exist_ok=True)
     demo_py.write_text(

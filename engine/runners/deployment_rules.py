@@ -193,14 +193,29 @@ def detection_boxes(result):
     return boxes if boxes is not None else getattr(result, "obb", None)
 
 
-def box_area_ratios(boxes, image_shape):
-    """Area of each box visible within the original frame, as a fraction of that frame."""
+def clipped_box_edges(boxes, image_shape):
     height, width = image_shape
     xyxy = boxes.xyxy
     xyxy = xyxy.float() if hasattr(xyxy, "float") else xyxy.astype("float32", copy=False)
     x = xyxy[:, (0, 2)].clip(0, width)
     y = xyxy[:, (1, 3)].clip(0, height)
+    return x, y
+
+
+def box_area_ratios(boxes, image_shape):
+    """Area of each box visible within the original frame, as a fraction of that frame."""
+    height, width = image_shape
+    x, y = clipped_box_edges(boxes, image_shape)
     return ((x[:, 1] - x[:, 0]) * (y[:, 1] - y[:, 0])) / (width * height)
+
+
+def yolo_box_rows(boxes, class_ids, image_shape):
+    height, width = image_shape
+    x, y = clipped_box_edges(boxes, image_shape)
+    return [[int(class_id), (x1 + x2) / (2 * width), (y1 + y2) / (2 * height),
+             (x2 - x1) / width, (y2 - y1) / height]
+            for class_id, (x1, x2), (y1, y2) in zip(class_ids, x.tolist(), y.tolist(), strict=True)
+            if x2 > x1 and y2 > y1]
 
 
 def filter_detections(result, rules):
